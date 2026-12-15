@@ -1,0 +1,655 @@
+import AppKit
+import Foundation
+import MachShared
+
+public enum RouteTier: String, Sendable {
+    case shortcut, experience, tracked, accessibility, ocr, holo, cloud, unresolved
+
+    var dashboardID: String? {
+        switch self {
+        case .shortcut: return "shortcut"
+        case .experience: return "known-pos"
+        case .tracked: return "known-ui"
+        case .accessibility: return "ax-resolve"
+        case .ocr: return "ocr-assist"
+        case .holo: return "local-ai"
+        case .cloud, .unresolved: return nil
+        }
+    }
+}
+
+/// All resolved click coordinates are global top-left Quartz screen points.
+/// Confidence is a routing heuristic, not a calibrated probability.
+public struct RouteDecision: Sendable {
+    public let tier: RouteTier
+    public let action: DesktopAction
+    public let latencyMs: Double
+    public let confidence: Double
+    public let resolvedLocally: Bool
+    public let detail: String
+    public let localResolutionPct: Double
+    public let experienceHits: Int
+    /// Original (uncached) route time divided by this verified lookup's time.
+    public let experienceSpeedup: Double?
+    public let ttftMs: Double?
+    public let totalMs: Double?
+    public let firstActionMs: Double?
+    public let elementID: Int?
+    public let holoMode: GroundingMode?
+    public let coarseMs: Double?
+    public let fineMs: Double?
+    fileprivate let observation: UUID
+    fileprivate let context: DesktopContext?
+    fileprivate let object: TrackedObject?
+    var targetRole: String? { object?.role }
+    package var targetFrame: CGRect? { object?.frame }
+    // Never project a free-form prompt or typed value into the overlay.
+    package var targetLabel: String? {
+        guard let object, ["AXButton", "AXLink", "AXMenuItem", "AXCheckBox", "OCR"].contains(object.role),
+              !object.text.isEmpty, !object.text.contains(where: { $0.isNewline }) else { return nil }
+        return String(object.text.prefix(48))
+    }
+    fileprivate let experience: ExperienceCache.Entry?
+    fileprivate let visualHash: String?
+}
+
+private extension TrackedObject {
+    // Fast Vision can report 0.5 for clear, correctly spelled text. An
+    // unambiguous whole-label match provides evidence beyond OCR alone.
+    var routingConfidence: Double {
+        if role == "OCR", text.count >= 3 {
+            return 0.5 + 0.5 * Double(confidence)
+        }
+        if role == "Grounded" { return min(0.8, Double(confidence)) }
+        return Double(confidence)
+    }
+}
+
+private struct Proposal {
+    let tier: RouteTier
+    let action: DesktopAction
+    let confidence: Double
+    let detail: String
+    var context: DesktopContext?
+    var object: TrackedObject?
+    var ttftMs: Double?
+    var totalMs: Double?
+    var firstActionMs: Double?
+    var elementID: Int?
+    var remoteGrounding = false
+    var experience: ExperienceCache.Entry?
+    var visualHash: String?
+    var grounding: GroundingResult?
+
+    static func point(_ point: CGPoint) -> DesktopAction {
+        .click(Int(point.x.rounded()), Int(point.y.rounded()))
+    }
+
+    static func target(_ item: TrackedObject, tier: RouteTier, context: DesktopContext) -> Self {
+        Proposal(tier: tier, action: point(item.activationPoint), confidence: item.routingConfidence,
+                 detail: "Matched \(item.role)", context: context, object: item)
+    }
+
+    static func unresolved(_ detail: String) -> Self {
+        Proposal(tier: .unresolved, action: .done, confidence: 0, detail: detail)
+    }
+}
+
+/// One router per interaction session. Each decision represents exactly one
+/// action. After execution the next command starts from a new observation.
+public actor AdaptiveRouter {
+    private let state: PersistentDesktopState
+    private var cache: ExperienceCache
+    private var preview: VisualPreview?
+    public private(set) var experienceHits = 0
+    private var follow: GroundFollow?
+    // A goal reopens capture after each step. Keep the small Metal reference
+    // across observations rather than tying it to a long-running SCStream.
+    private var trackedGoal: (key: ExperienceCache.Key, match: (CapturedFrame) throws -> GroundedMatch?)?
+    private var previousAction: String?
+    private var currentID: UUID?
+    private var requests = 0
+    private var local = 0
+    private let reporting = DispatchQueue(label: "mach.route.telemetry", qos: .utility)
+
+    public init(state: PersistentDesktopState = PersistentDesktopState(),
+                experienceCache: ExperienceCache = ExperienceCache()) {
+        self.state = state
+        self.cache = experienceCache
+    }
+
+    deinit {
+        if let follow { Task { await follow.stop() } }
+    }
+
+    public var localResolutionPct: Double {
+        requests == 0 ? 0 : Double(local) * 100 / Double(requests)
+    }
+
+    public func close() async {
+        currentID = nil
+        trackedGoal = nil
+        let old = follow
+        follow = nil
+        preview = nil
+        state.invalidate()
+        await old?.stop()
+        do { try cache.flush() }
+        catch {
+            FileHandle.standardError.write(Data("Could not save experience cache: \(error.localizedDescription)\n".utf8))
+        }
+        await withCheckedContinuation { continuation in
+            reporting.async { continuation.resume() }
+        }
+    }
+
+    private static let shortcuts: [String: String] = [
+        "save": "CMD+S", "copy": "CMD+C", "paste": "CMD+V", "undo": "CMD+Z",
+        "redo": "CMD+SHIFT+Z", "select all": "CMD+A", "find": "CMD+F", "new tab": "CMD+T",
+        "close": "CMD+W", "close tab": "CMD+W", "print": "CMD+P", "spotlight": "CMD+SPACE"
+    ]
+
+    public nonisolated static func shortcut(for prompt: String) -> DesktopAction? {
+        let text = prompt.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        if text == "scroll up" { return .scroll(540) }
+        if text == "scroll down" { return .scroll(-540) }
+        if let chord = shortcuts[text] { return .shortcut(chord) }
+        let explicit = text.hasPrefix("press ")
+        let chord = explicit ? String(text.dropFirst(6)) : text
+        if (explicit || chord.contains("+")) && NativeInputController.isValidShortcut(chord) {
+            return .shortcut(chord.uppercased())
+        }
+        return nil
+    }
+
+    /// Preserve literal labels first. Only strip natural-language decoration
+    /// after a targeting verb, so "Close" and "Click Close" are distinct.
+    private static func labels(for prompt: String) -> [String] {
+        var label = prompt
+        for prefix in ["click on ", "click ", "press ", "tap ", "select ", "choose ", "open "] {
+            if label.lowercased().hasPrefix(prefix) {
+                label.removeFirst(prefix.count)
+                break
+            }
+        }
+        let quotes = CharacterSet(charactersIn: " \"'“”")
+        var labels = [label.trimmingCharacters(in: quotes)]
+        if label.lowercased().hasPrefix("the ") { label.removeFirst(4) }
+        for suffix in [" button", " link", " text field", " field", " checkbox", " menu item", " tab", " icon"] {
+            if label.lowercased().hasSuffix(suffix) {
+                label.removeLast(suffix.count)
+                break
+            }
+        }
+        label = label.trimmingCharacters(in: quotes)
+        if !label.isEmpty, label != labels.first { labels.append(label) }
+        return labels
+    }
+
+    public func route(prompt: String, localOnly: Bool = false, thinking: Bool = false,
+                      shareScreen: Bool = false, pushDashboard: Bool = false,
+                      holoMode: GroundingMode = .defaultMode, pushPipeline: Bool = false) async throws -> RouteDecision {
+        try await decide(prompt: prompt, localOnly: localOnly, thinking: thinking, shareScreen: shareScreen,
+                         pushDashboard: pushDashboard, holoMode: holoMode, pushPipeline: pushPipeline, turn: nil)
+    }
+
+    func decide(prompt: String, localOnly: Bool, thinking: Bool, shareScreen: Bool, pushDashboard: Bool,
+                holoMode: GroundingMode, pushPipeline: Bool, turn: GoalTurn?) async throws -> RouteDecision {
+        let start = MachClock.nowNanos()
+        let id = UUID()
+        currentID = id
+        try Task.checkCancellation()
+        let input = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        let selected: Proposal
+        if input.isEmpty {
+            selected = .unresolved("Empty instruction")
+        } else if let action = Self.shortcut(for: input) {
+            selected = Proposal(tier: .shortcut, action: action, confidence: 1, detail: "Known macOS command",
+                                context: turn?.observation.context)
+        } else if let turn, let text = try GoalPlan.literalText(input) {
+            selected = Proposal(tier: .shortcut, action: .type(text), confidence: 1,
+                                detail: "Literal text entry", context: turn.observation.context)
+        } else {
+            selected = try await resolve(input, id: id, localOnly: localOnly, thinking: thinking,
+                                         share: shareScreen, push: pushPipeline, mode: holoMode, turn: turn)
+        }
+        try check(id)
+        let latency = MachClock.elapsedMs(since: start)
+        var speedup: Double?
+        if let entry = selected.experience {
+            experienceHits += 1
+            if latency > 0 { speedup = entry.originalLatencyMs / latency }
+        } else if selected.tier != .tracked, !(turn != nil && selected.tier == .cloud), let context = selected.context,
+                  case .click(let x, let y) = selected.action {
+            let point = selected.object?.activationPoint ?? CGPoint(x: x, y: y)
+            cache.remember(prompt: input, context: context, point: point, item: selected.object,
+                           visualHash: selected.visualHash, latencyMs: latency)
+        }
+        let isLocal = selected.tier != .cloud && selected.tier != .unresolved && !selected.remoteGrounding
+        requests += 1
+        if isLocal { local += 1 }
+        let result = RouteDecision(tier: selected.tier, action: selected.action, latencyMs: latency,
+                                   confidence: selected.confidence, resolvedLocally: isLocal, detail: selected.detail,
+                                   localResolutionPct: localResolutionPct, experienceHits: experienceHits,
+                                   experienceSpeedup: speedup, ttftMs: selected.ttftMs,
+                                   totalMs: selected.totalMs, firstActionMs: selected.firstActionMs,
+                                   elementID: selected.elementID, holoMode: selected.grounding?.mode,
+                                   coarseMs: selected.grounding?.coarseMs, fineMs: selected.grounding?.fineMs,
+                                   observation: id, context: selected.context, object: selected.object,
+                                   experience: selected.experience, visualHash: selected.visualHash)
+        if pushDashboard || pushPipeline {
+            reporting.async { [requests] in
+                Self.publish(result, thinking: thinking, requests: requests, pipeline: pushPipeline)
+            }
+        }
+        return result
+    }
+
+    private func check(_ id: UUID) throws {
+        try Task.checkCancellation()
+        guard currentID == id else { throw CancellationError() }
+    }
+
+    private func latestFrame(in context: DesktopContext) -> CapturedFrame? {
+        let a = preview?.context == context ? preview?.latest : nil
+        let b = follow?.context == context ? follow?.latest : nil
+        guard let a, let b else { return a ?? b }
+        return a.captureNs > b.captureNs ? a : b
+    }
+
+    private func reuse(_ prompt: String, in context: DesktopContext, id: UUID,
+                       observed: CapturedFrame?) async throws -> Proposal? {
+        let key = ExperienceCache.Key(context: context, prompt: prompt)
+        guard let entry = cache[key] else { return nil }
+        var live: TrackedObject?
+        var hash: String?
+        if let point = entry.point(in: context) {
+            if entry.visualHash != nil {
+                if observed == nil, latestFrame(in: context) == nil, let capture = try? await SemanticCapture.open(context) {
+                    let lease = VisualPreview(capture.stream, in: context)
+                    try check(id)
+                    preview = lease
+                }
+                hash = (observed ?? latestFrame(in: context)).flatMap {
+                    ExperienceCache.fingerprint($0, at: point, in: context)
+                }
+            } else {
+                live = DesktopStateEngine.liveControl(at: point, in: context, role: entry.role)
+            }
+        }
+        try check(id)
+        guard let verified = cache.reuse(key, in: context, live: live, hash: hash) else {
+            // A failed verification must not fall through to the same stale
+            // item in the faster, label-based tracking table.
+            state.invalidate()
+            return nil
+        }
+        let proof = live == nil ? "visual patch" : "AX control"
+        return Proposal(tier: .experience, action: verified.action, confidence: live == nil ? 0.8 : 1,
+                        detail: "PastForward verified \(proof)", context: context, object: live,
+                        experience: verified)
+    }
+
+    private func resolve(_ prompt: String, id: UUID, localOnly: Bool, thinking: Bool,
+                         share: Bool, push: Bool, mode: GroundingMode, turn: GoalTurn?) async throws -> Proposal {
+        let labels = Self.labels(for: prompt)
+        let scene = turn?.observation
+        let context: DesktopContext?
+        if let scene {
+            context = scene.context
+        } else if let observed = state.observedContext, DesktopStateEngine.isCurrent(observed) {
+            context = observed
+        } else {
+            context = try? DesktopStateEngine.frontmost()
+        }
+        if preview?.context != context { preview = nil }
+        if let old = follow, old.context != context {
+            follow = nil
+            await old.stop()
+            try check(id)
+        }
+        guard let context else {
+            state.invalidate()
+            if localOnly { return .unresolved("No focused window available for local resolution") }
+            return try await cloud(prompt, id: id, context: nil, items: [], frame: nil, thinking: thinking)
+        }
+
+        if state.observedContext != context { state.invalidate() }
+        if let experience = try await reuse(prompt, in: context, id: id, observed: scene?.capture.frame) {
+            return experience
+        }
+        if let scene, let tracker = trackedGoal,
+           tracker.key == ExperienceCache.Key(context: context, prompt: prompt) {
+            let frame = scene.capture.frame
+            if let match = try? tracker.match(frame), match.confidence >= 0.8,
+               let hash = ExperienceCache.fingerprint(frame, at: match.screenPoint, in: context) {
+                return Proposal(tier: .tracked, action: Proposal.point(match.screenPoint), confidence: match.confidence,
+                                detail: "Verified Metal template", context: context, visualHash: hash)
+            }
+            trackedGoal = nil
+        }
+        for label in labels {
+            if let hit = state.resolve(label, in: context), hit.routingConfidence >= 0.72 {
+                if let scene {
+                    let items = hit.role == "OCR" ? scene.words : scene.controls
+                    guard let current = DesktopStateEngine.match(label, among: items),
+                          current.role == hit.role, current.frame.intersects(hit.frame),
+                          current.routingConfidence >= 0.72 else { continue }
+                    return .target(current, tier: .tracked, context: context)
+                }
+                return .target(hit, tier: .tracked, context: context)
+            }
+        }
+        var controls = [TrackedObject]()
+        if AXIsProcessTrusted() {
+            controls = scene?.controls ?? (try? DesktopStateEngine.accessibilityTargets(in: context, budgetMs: 100)) ?? []
+            try check(id)
+            state.observe(controls, in: context, source: .accessibility)
+            for label in labels {
+                if let target = DesktopStateEngine.match(label, among: controls) {
+                    return .target(target, tier: .accessibility, context: context)
+                }
+            }
+        }
+
+        // Pixel acquisition happens only after the local semantic tiers miss.
+        let capture: SemanticCapture?
+        if let scene { capture = scene.capture }
+        else { capture = try? await SemanticCapture.open(context) }
+        // A goal step owns the stream through its post-dispatch change wait.
+        var transferred = scene != nil
+        defer {
+            if let stream = capture?.stream, !transferred { Task { await stream.stop() } }
+        }
+        try check(id)
+        var reason = "Screen capture unavailable"
+        if let capture {
+            let frame = capture.frame
+            let words = scene?.words ?? (try? DesktopStateEngine.recognizeText(frame.pixelBuffer, in: context,
+                                                               level: .fast, screenRect: frame.screenRect)) ?? []
+            try check(id)
+            guard try DesktopStateEngine.frontmost() == context else { throw DesktopStateEngine.Failure.staleWindow }
+            state.observe(words, in: context, source: .ocr)
+            for label in labels {
+                if let item = DesktopStateEngine.match(label, among: words), item.routingConfidence >= 0.72 {
+                    var proposal = Proposal.target(item, tier: .ocr, context: context)
+                    proposal.visualHash = ExperienceCache.fingerprint(frame, at: item.activationPoint, in: context)
+                    if scene == nil, proposal.visualHash != nil {
+                        preview = VisualPreview(capture.stream, in: context)
+                        transferred = true
+                    }
+                    return proposal
+                }
+            }
+            controls.append(contentsOf: words.filter { $0.routingConfidence >= 0.72 })
+            reason = "No confident label match"
+            // Holo always returns a point. Never coerce typing, multi-step
+            // instructions or general reasoning into an arbitrary mouse click.
+            let verb = prompt.lowercased().split(separator: " ").first ?? ""
+            let pointing = ["click", "tap", "press", "select", "open", "choose", "locate"].contains(verb)
+            if pointing && turn?.compound != true && !prompt.lowercased().contains(" then ") {
+                let client = LocalGroundingClient(localOnly: localOnly || !share)
+                if await client.health() {
+                    try check(id)
+                    do {
+                        let result = try await client.ground(prompt: prompt, frame: frame, mode: mode)
+                        try check(id)
+                        guard try DesktopStateEngine.frontmost() == context else { throw DesktopStateEngine.Failure.staleWindow }
+                        let point = frame.screenPoint(result.pixelPoint)
+                        let description = "Holo " + result.mode.rawValue + (result.usedCoarseFallback ? " (coarse fallback)" : "")
+                        if scene != nil, context.frame.contains(point) {
+                            var anchor = point
+                            if #available(macOS 26.0, *) {
+                                let engine = try MetalPerceptionEngine(device: frame.texture.device)
+                                let refined = try GroundFollow.refined(result.pixelPoint, frame: frame, engine: engine)
+                                anchor = frame.screenPoint(refined)
+                                let tracker = GroundedTemplateTracker(engine: engine)
+                                try tracker.register(frame: frame, pixelPoint: refined)
+                                trackedGoal = (ExperienceCache.Key(context: context, prompt: prompt), { try tracker.track(frame: $0) })
+                            }
+                            let rounded = CGPoint(x: anchor.x.rounded(), y: anchor.y.rounded())
+                            if let digest = ExperienceCache.fingerprint(frame, at: rounded, in: context),
+                               let latest = capture.stream.latest,
+                               digest == ExperienceCache.fingerprint(latest, at: rounded, in: context) {
+                                return Proposal(tier: .holo, action: Proposal.point(rounded), confidence: 0.8,
+                                                detail: description, context: context, ttftMs: result.ttftMs,
+                                                totalMs: result.serverMs, remoteGrounding: !client.isLoopback,
+                                                visualHash: digest, grounding: result)
+                            }
+                        } else if context.frame.contains(point), #available(macOS 26.0, *) {
+                            let tracker = GroundFollow(context: context, capture: capture.stream)
+                            if let old = follow {
+                                follow = nil
+                                await old.stop()
+                                try check(id)
+                            }
+                            if let (item, hash) = try tracker.begin(frame: frame, pixel: result.pixelPoint,
+                                                                   label: labels.last ?? prompt, state: state, push: push) {
+                                follow = tracker
+                                transferred = true
+                                preview = nil
+                                return Proposal(tier: .holo, action: Proposal.point(item.activationPoint),
+                                                confidence: min(0.8, Double(item.confidence)),
+                                                detail: description + " with a tracked visual template",
+                                                context: context, object: item,
+                                                ttftMs: result.ttftMs, totalMs: result.serverMs,
+                                                remoteGrounding: !client.isLoopback, visualHash: hash, grounding: result)
+                            }
+                        }
+                        reason = "Holo target could not be verified"
+                    } catch is CancellationError { throw CancellationError() }
+                    catch let error as DesktopStateEngine.Failure { throw error }
+                    catch { reason = "Local grounding failed" }
+                } else { reason = "No matched label and Holo is not ready" }
+            }
+        }
+        try check(id)
+        if localOnly { return .unresolved(reason) }
+        guard try DesktopStateEngine.frontmost() == context else { throw DesktopStateEngine.Failure.staleWindow }
+        if share, let anchor = state.grounded(in: context) { controls.insert(anchor, at: 0) }
+        var result = try await cloud(prompt, id: id, context: context, items: share ? controls : [],
+                                     frame: share ? capture?.frame : nil, thinking: thinking)
+        if let capture, share, case .click(let x, let y) = result.action,
+           result.object?.role.hasPrefix("AX") != true {
+            let point = result.object?.activationPoint ?? CGPoint(x: x, y: y)
+            if let digest = ExperienceCache.fingerprint(capture.frame, at: point, in: context),
+               let current = capture.stream.latest,
+               ExperienceCache.fingerprint(current, at: point, in: context) == digest {
+                result.visualHash = digest
+                preview = VisualPreview(capture.stream, in: context)
+                transferred = true
+            }
+        }
+        return result
+    }
+
+    private func cloud(_ prompt: String, id: UUID, context: DesktopContext?,
+                       items: [TrackedObject], frame: CapturedFrame?, thinking: Bool,
+                       history: [String]? = nil) async throws -> Proposal {
+        // Keep the object table in this request. A later observation can reuse
+        // its integer IDs without redirecting a pending response.
+        let objects = Array(items.lazy.filter { !$0.text.isEmpty }.prefix(120))
+        var structured: StructuredDesktopContext?
+        if let context, frame != nil || !objects.isEmpty {
+            let elements: [StructuredDesktopContext.VisibleElement] = objects.enumerated().map { index, item in
+                (index + 1, String(item.text.prefix(160)), item.role, item.frame, true)
+            }
+            structured = StructuredDesktopContext(objective: prompt, application: context.appName,
+                         window: context.title, observationId: id.uuidString,
+                         visibleElements: elements, previousAction: previousAction, stepHistory: history)
+        }
+        var crop: DeepSeekCloudBrain.Crop?
+        if let frame {
+            let damage = history == nil ? frame.dirtyRects.map { $0.intersection(frame.contentPixels) } : [frame.contentPixels]
+            crop = try await DeepSeekCloudBrain.dirtyJPEG(frame.pixelBuffer, dirtyRects: damage)
+        }
+        try check(id)
+        let reply = try await DeepSeekCloudBrain().collect(prompt: prompt, context: structured,
+                                                            crop: crop, thinking: thinking)
+        try check(id)
+        if let context, try DesktopStateEngine.frontmost() != context { throw DesktopStateEngine.Failure.staleWindow }
+        let first = reply.actions.first ?? .done
+        var result = Proposal(tier: .cloud, action: first, confidence: 0.7,
+                              detail: "Cloud proposal", context: context, ttftMs: reply.ttftMs,
+                              totalMs: reply.totalMs, firstActionMs: reply.firstActionMs)
+        switch first {
+        case .element(let index):
+            guard let element = structured?.element(index), element.enabled,
+                  objects.indices.contains(index-1), let context else { throw DesktopStateEngine.Failure.staleWindow }
+            var item = objects[index-1]
+            if item.role == "Grounded" {
+                guard let live = state.grounded(in: context), live.id == item.id else {
+                    throw DesktopStateEngine.Failure.staleWindow
+                }
+                item = live
+            }
+            result = Proposal(tier: .cloud, action: Proposal.point(item.activationPoint), confidence: 0.9,
+                              detail: "Resolved observation element \(element.id)", context: context,
+                              object: item, ttftMs: reply.ttftMs, totalMs: reply.totalMs,
+                              firstActionMs: reply.firstActionMs, elementID: index)
+        case .click(let x, let y):
+            let p = CGPoint(x: x, y: y)
+            guard let frame, frame.contentPixels.contains(p), let context else {
+                return Proposal(tier: .unresolved, action: .done, confidence: 0,
+                                detail: "No shared pixels to verify the proposed coordinate",
+                                ttftMs: reply.ttftMs, totalMs: reply.totalMs, firstActionMs: reply.firstActionMs)
+            }
+            result = Proposal(tier: .cloud, action: Proposal.point(frame.screenPoint(p)), confidence: 0.7,
+                              detail: "Mapped cloud pixel to screen points", context: context,
+                              ttftMs: reply.ttftMs, totalMs: reply.totalMs, firstActionMs: reply.firstActionMs)
+        case .done:
+            result = Proposal(tier: history == nil ? .unresolved : .cloud, action: .done, confidence: 0,
+                              detail: history == nil ? "No cloud action" : "Planner returned DONE",
+                              ttftMs: reply.ttftMs, totalMs: reply.totalMs, firstActionMs: reply.firstActionMs)
+        default: break
+        }
+        return result
+    }
+
+    /// Re-read the selected control at dispatch time. A replacement command,
+    /// app switch, lost template or a covering window invalidates the click.
+    private func point(for decision: RouteDecision, proposed: CGPoint) async throws -> CGPoint {
+        guard let ctx = decision.context, ctx.windowID != kCGNullWindowID else {
+            throw DesktopStateEngine.Failure.staleWindow
+        }
+        var point = proposed
+        if let entry = decision.experience {
+            var live: TrackedObject?
+            var hash: String?
+            guard let anchor = entry.point(in: ctx) else { throw DesktopStateEngine.Failure.staleWindow }
+            if entry.visualHash != nil {
+                // A quiet desktop may have no recent updates. At dispatch,
+                // force fresh pixels if the surface predates the last refresh.
+                var frame = latestFrame(in: ctx)
+                if frame.map({ MachClock.elapsedMs(since: $0.captureNs) > 16 }) ?? true {
+                    let fresh = try await SemanticCapture.open(ctx)
+                    frame = fresh.frame
+                    await fresh.stream.stop()
+                }
+                hash = frame.flatMap { ExperienceCache.fingerprint($0, at: anchor, in: ctx) }
+            } else {
+                live = DesktopStateEngine.liveControl(at: anchor, in: ctx, role: entry.role)
+            }
+            try check(decision.observation)
+            guard entry.verifies(in: ctx, live: live, hash: hash) else {
+                cache.invalidate(entry.key)
+                state.invalidate()
+                throw DesktopStateEngine.Failure.staleWindow
+            }
+        } else if decision.object == nil, let hash = decision.visualHash {
+            let image = try await SemanticCapture.open(ctx)
+            let live = ExperienceCache.fingerprint(image.frame, at: point, in: ctx)
+            await image.stream.stop()
+            guard live == hash else { throw DesktopStateEngine.Failure.staleWindow }
+        } else if let object = decision.object {
+            // An explicit element ID can distinguish identical labels. Bind
+            // such references to the original bounds on the fresh observation.
+            func matchesReference(_ candidate: TrackedObject) -> Bool {
+                candidate.role == object.role && (decision.elementID == nil || candidate.frame.intersects(object.frame))
+            }
+            let live: TrackedObject?
+            switch object.role {
+            case "Grounded":
+                live = state.grounded(in: ctx)
+                guard live?.id == object.id else { throw DesktopStateEngine.Failure.staleWindow }
+            case "OCR":
+                let image = try await SemanticCapture.open(ctx)
+                await image.stream.stop()
+                let fresh = try DesktopStateEngine.recognizeText(image.frame.pixelBuffer, in: ctx,
+                                                                 screenRect: image.frame.screenRect)
+                live = DesktopStateEngine.match(object.text, among: fresh.filter {
+                    matchesReference($0) && $0.routingConfidence >= 0.72
+                })
+            default:
+                let fresh = try DesktopStateEngine.accessibilityTargets(in: ctx)
+                live = DesktopStateEngine.match(object.text, among: fresh.filter(matchesReference))
+            }
+            guard let live else { throw DesktopStateEngine.Failure.staleWindow }
+            point = live.activationPoint
+        }
+        // NativeInputController checks the actual hit window immediately before posting.
+        guard ctx.frame.contains(point), try DesktopStateEngine.frontmost() == ctx
+        else { throw DesktopStateEngine.Failure.staleWindow }
+        return point
+    }
+
+    @discardableResult
+    public func execute(_ decision: RouteDecision, using input: NativeInputController,
+                        expectedContext: DesktopContext? = nil) async throws -> Bool {
+        try check(decision.observation)
+        guard !input.aborted, decision.action != .done else { return false }
+        guard let context = expectedContext ?? decision.context, context.windowID != kCGNullWindowID,
+              decision.context == nil || decision.context == context,
+              try DesktopStateEngine.frontmost() == context else {
+            throw DesktopStateEngine.Failure.staleWindow
+        }
+        var action = decision.action
+        if case .click(let x, let y) = action {
+            let verified = try await point(for: decision, proposed: CGPoint(x: x, y: y))
+            action = Proposal.point(verified)
+        }
+        try check(decision.observation)
+        currentID = nil
+        guard !input.aborted else { return false }
+        switch action {
+        case .shortcut(let chord):
+            try input.shortcut(chord, expectedPID: context.appPID, expectedWindowID: context.windowID)
+        case .type(let text):
+            try input.typeText(text, expectedPID: context.appPID, expectedWindowID: context.windowID)
+        case .scroll(let dy):
+            try input.scroll(by: dy, expectedPID: context.appPID, expectedWindowID: context.windowID)
+        case .click(let x, let y):
+            // Each explicit command permits a fresh click after the cooldown.
+            guard try input.click(at: CGPoint(x: x, y: y), newCommand: true, expectedPID: context.appPID,
+                                  expectedWindowID: context.windowID, expectedWindowFrame: context.frame,
+                                  targetLabel: decision.targetLabel) else { return false }
+        // Extended actions require a fresh goal observation and the coherent
+        // engine's verification loop. Never accept them on a legacy route.
+        default: return false
+        }
+        if case .type = action { previousAction = "T [redacted]" }
+        else { previousAction = action.description }
+        return true
+    }
+
+    private nonisolated static func publish(_ result: RouteDecision, thinking: Bool, requests: Int, pipeline: Bool) {
+        let client = DashboardClient.shared
+        let ratio = result.localResolutionPct
+        var note = String(format: "Route %.3f ms, %.1f%% resolved locally across %d requests, %d experience hits",
+                          result.latencyMs, ratio, requests, result.experienceHits)
+        if let speedup = result.experienceSpeedup {
+            note += String(format: ", %.2fx vs original route", speedup)
+        }
+        if let mode = result.holoMode { note += ", Holo " + mode.rawValue }
+        client.postSync(path: "/api/log", payload: [
+            "agent": "mach-agent", "kind": "info", "title": "Route · " + result.tier.rawValue, "message": note
+        ])
+        guard pipeline else { return }
+        if let stage = result.tier.dashboardID {
+            client.recordPipelineStage(id: stage, measuredMs: result.latencyMs, note: note)
+        } else if let first = result.firstActionMs, let ttft = result.ttftMs, let total = result.totalMs {
+            client.recordPipelineStage(id: thinking ? "cloud-complex" : "cloud-simple", measuredMs: first,
+                note: String(format: "TTFT %.2f ms, total %.2f ms. ", ttft, total) + note)
+        }
+    }
+}

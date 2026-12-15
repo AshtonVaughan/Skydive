@@ -1,0 +1,276 @@
+{
+  "avgDurationSec" : 5.726,
+  "benchmark" : "Project Mach — Real macOS Application Benchmarks (real-apps)",
+  "completionPct" : 80,
+  "driver" : "reference",
+  "environment" : {
+    "Calculator" : "12.0",
+    "Finder" : "27.2",
+    "Preview" : "11.0",
+    "Safari" : "27.2",
+    "TextEdit" : "1.21",
+    "macOS" : "Version 27.2.1 (Build 26B131)",
+    "model" : "Mac18,5"
+  },
+  "methodology" : [
+    "Real apps only: Safari, Finder, TextEdit, Preview, Calculator. Fixtures under \/tmp\/skydive-real-bench; clipboard snapshotted and restored; apps not running beforehand are quit afterwards.",
+    "Outcomes are verified from ground truth: the JSON body received by the local HTTP server (task 1), entries listed by \/usr\/bin\/zipinfo (task 2), PDFKit text and page count (task 3), file contents on disk (tasks 4–5), plus AX state of the apps.",
+    "Driver = reference: scripted live-AX lookups + CGEvent clicks, drags and keystrokes; menu items via AXPress. Every click requires the topmost window under the point to belong to the target app; every keystroke requires that app frontmost with the expected window focused, and no foreign modal window on screen. Typed fields are read back via AX. This measures the primitives, not a planner, and is not an agent score.",
+    "Misclicks (task 5) = clicks whose AX hit-test at the click point resolved to a different process than intended.",
+    "durationSec = wall time for the whole task including app launch, verification and cleanup."
+  ],
+  "runTag" : "hypothesis",
+  "suite" : "D",
+  "tasks" : [
+    {
+      "apps" : [
+        "Safari"
+      ],
+      "checks" : {
+        "noWrongOrdersSubmitted" : true,
+        "orderPostedMatches" : true,
+        "searched" : true,
+        "visitedItemTC320" : true
+      },
+      "clicks" : 8,
+      "details" : {
+        "expectedSKU" : "TC-320",
+        "httpRequests" : "6",
+        "ordersSubmitted" : "1",
+        "postedJSON" : "{\"notes\":\"Restock before Q1 audit\",\"priority\":\"High\",\"quantity\":25,\"requester\":\"ops@mach.dev\",\"sku\":\"TC-320\"}",
+        "safariTabsLeftOpen" : "Mach Inventory — Order confirmed",
+        "url" : "http:\/\/127.0.0.1:57878\/"
+      },
+      "durationSec" : 7.152,
+      "id" : 1,
+      "keystrokes" : 49,
+      "misclicks" : 0,
+      "name" : "Safari web app: search → detail → order form POST",
+      "status" : "pass",
+      "steps" : [
+        {
+          "ms" : 1000.102,
+          "step" : "search"
+        },
+        {
+          "ms" : 854.264,
+          "step" : "open-item"
+        },
+        {
+          "ms" : 840.754,
+          "step" : "open-order-form"
+        },
+        {
+          "ms" : 1098.234,
+          "step" : "fill-form"
+        },
+        {
+          "ms" : 355.05,
+          "step" : "submit"
+        }
+      ],
+      "verification" : "server received POST \/api\/orders with sku TC-320 ×25, ops@mach.dev, High, notes"
+    },
+    {
+      "apps" : [
+        "Finder"
+      ],
+      "checks" : {
+
+      },
+      "clicks" : 5,
+      "details" : {
+        "dragRetry.roadmap.md" : "1",
+        "newFolderRetry.data" : "1"
+      },
+      "durationSec" : 21.214,
+      "error" : "rows for sales-q3.csv \/ data not visible or not stable",
+      "id" : 2,
+      "keystrokes" : 27,
+      "misclicks" : 0,
+      "name" : "Finder: organise 12 files into folders + Compress to deliverable.zip",
+      "status" : "fail",
+      "steps" : [
+        {
+          "ms" : 17.001,
+          "step" : "list-view"
+        },
+        {
+          "ms" : 614.403,
+          "step" : "new-folder-docs"
+        },
+        {
+          "ms" : 4252.312,
+          "step" : "new-folder-data"
+        },
+        {
+          "ms" : 688.675,
+          "step" : "new-folder-assets"
+        },
+        {
+          "ms" : 1541.203,
+          "step" : "drag-meeting-notes.md"
+        },
+        {
+          "ms" : 5309.583,
+          "step" : "drag-roadmap.md"
+        },
+        {
+          "ms" : 1559.159,
+          "step" : "drag-release-notes.md"
+        },
+        {
+          "ms" : 1559.627,
+          "step" : "drag-onboarding.md"
+        }
+      ],
+      "verification" : ""
+    },
+    {
+      "apps" : [
+        "TextEdit",
+        "Preview"
+      ],
+      "checks" : {
+        "atLeastOnePage" : true,
+        "pdfContains '1. Reflex Layer'" : true,
+        "pdfContains '2. Semantic Grounding'" : true,
+        "pdfContains '2.3 ms'" : true,
+        "pdfContains '3. Next Steps'" : true,
+        "pdfContains '83 percent'" : true,
+        "pdfContains 'Project Mach Performance Summary'" : true,
+        "pdfReadable" : true,
+        "previewOpenedPDF" : true,
+        "typedTextMatches" : true
+      },
+      "clicks" : 0,
+      "details" : {
+        "pdfPages" : "1",
+        "previewWindow" : "report – 1 page"
+      },
+      "durationSec" : 8.663,
+      "id" : 3,
+      "keystrokes" : 285,
+      "misclicks" : 0,
+      "name" : "TextEdit multi-section report → Export as PDF → open in Preview",
+      "status" : "pass",
+      "steps" : [
+        {
+          "ms" : 3934.948,
+          "step" : "type-report"
+        },
+        {
+          "ms" : 15.859,
+          "step" : "save"
+        },
+        {
+          "ms" : 3819.224,
+          "step" : "export-pdf"
+        },
+        {
+          "ms" : 423.273,
+          "step" : "open-in-preview"
+        }
+      ],
+      "verification" : "PDFKit: 1 page(s), all 3 sections + key figures present"
+    },
+    {
+      "apps" : [
+        "Calculator",
+        "TextEdit"
+      ],
+      "checks" : {
+        "calculatorShows7518.75" : true,
+        "clipboardHolds7518.75" : true,
+        "summaryHasQuarterlyFeeTotal7518.75" : true
+      },
+      "clicks" : 0,
+      "details" : {
+        "calculatorDisplay" : "7,518.75",
+        "clipboard" : "7,518.75",
+        "summary" : "Quarterly fee total: 7,518.75\nSource: Calculator 18450 x 0.175 + 4290\n"
+      },
+      "durationSec" : 2.513,
+      "id" : 4,
+      "keystrokes" : 86,
+      "misclicks" : 0,
+      "name" : "Calculator 18450 × 0.175 + 4290 → clipboard → TextEdit summary",
+      "status" : "pass",
+      "steps" : [
+        {
+          "ms" : 39.844,
+          "step" : "clear"
+        },
+        {
+          "ms" : 278.179,
+          "step" : "compute"
+        },
+        {
+          "ms" : 18.426,
+          "step" : "copy"
+        },
+        {
+          "ms" : 1017.352,
+          "step" : "paste-into-summary"
+        }
+      ],
+      "verification" : "Calculator → clipboard → TextEdit; summary.txt on disk has 'Quarterly fee total: 7518.75'"
+    },
+    {
+      "apps" : [
+        "Finder",
+        "TextEdit",
+        "Calculator"
+      ],
+      "checks" : {
+        "calculatorShows480" : true,
+        "finderSelectedLedger" : true,
+        "ledgerHasBatchTotal480" : true,
+        "windowsAtRequestedPositions" : true,
+        "zeroMisclicks" : true
+      },
+      "clicks" : 2,
+      "details" : {
+        "activationAssist.finder" : "click did not activate; raised via AX",
+        "activationAssist.textedit" : "click did not activate; raised via AX",
+        "calculatorDisplay" : "480",
+        "finderSelection" : "ledger.txt",
+        "staleTextEditPointStillInside" : "false",
+        "windowMoves" : "6"
+      },
+      "durationSec" : 4.574,
+      "id" : 5,
+      "keystrokes" : 34,
+      "misclicks" : 0,
+      "name" : "Cross-app context switching with window relocation",
+      "status" : "pass",
+      "steps" : [
+        {
+          "ms" : 337.336,
+          "step" : "arrange-windows"
+        },
+        {
+          "ms" : 211.111,
+          "step" : "calculator-compute"
+        },
+        {
+          "ms" : 401.834,
+          "step" : "relocate-windows"
+        },
+        {
+          "ms" : 1376.819,
+          "step" : "textedit-paste"
+        },
+        {
+          "ms" : 1619.96,
+          "step" : "finder-select-ledger"
+        }
+      ],
+      "verification" : "ledger has 'Batch total: 480'; 6 window moves; 0 misclicks"
+    }
+  ],
+  "timestamp" : "2026-12-15T18:22:06Z",
+  "totalClicks" : 15,
+  "totalKeystrokes" : 481,
+  "totalMisclicks" : 0
+}

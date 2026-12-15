@@ -1,0 +1,427 @@
+{
+  "iterations" : 300,
+  "machine" : {
+    "cpu" : "Apple M6",
+    "gpu" : "Apple M6",
+    "gpuUnifiedMemory" : true,
+    "logicalCores" : 12,
+    "mainDisplay" : "1920x1080@75Hz",
+    "memoryGB" : 24,
+    "model" : "Mac18,5",
+    "os" : "Version 27.2.1 (Build 26B131)",
+    "perfLevels" : [
+      "Super×2",
+      "Performance×4",
+      "Efficiency×6"
+    ]
+  },
+  "methodology" : [
+    "All timings: MachClock.nowNanos() (mach_continuous_time) around the measured call; stats via LatencyStats.compute.",
+    "gpu-diff: 5 warmup + N dispatches; each = new command buffer + encode + commit + waitUntilCompleted (CPU round-trip). Secondary 'gpu-kernel' = MTLCommandBuffer gpuEndTime − gpuStartTime.",
+    "input-disp: CGEvent create + post(.cghidEventTap) of mouseMoved at the live cursor position; measures enqueue cost only, NOT delivery to the target app. 2 ms spacing between posts.",
+    "ax-resolve: full chain systemWide → focusedApplication → focusedWindow → children, fresh lookups each iteration (no caching).",
+    "frame-acq: SCStream 60 FPS BGRA at native resolution, queueDepth 5, cursor hidden; a 64 px flicker window (120 Hz) guarantees content changes. Primary = CVMetalTextureCache conversion; secondary = complete-frame interval and signed (callback − SCStreamFrameInfo.displayTime); negative means the frame was handed over before its scheduled display time.",
+    "ocr-assist: VNRecognizeTextRequest on one 1920×1080 frame, new VNImageRequestHandler per iteration, 1 warmup + 15 timed per level."
+  ],
+  "results" : [
+    {
+      "id" : "gpu-diff",
+      "note" : "validated: 2304 px \/ 16 tiles changed (exact)",
+      "primaryMetric" : "CPU round-trip: encode+commit+waitUntilCompleted",
+      "secondary" : {
+        "gpu-kernel" : {
+          "count" : 300,
+          "maxMs" : 1.38,
+          "meanMs" : 0.23,
+          "medianMs" : 0.18,
+          "minMs" : 0.11,
+          "p90Ms" : 0.33,
+          "p95Ms" : 0.46,
+          "p99Ms" : 1.14,
+          "stdDevMs" : 0.18
+        }
+      },
+      "secondaryUs" : {
+        "gpu-kernel" : {
+          "count" : 300,
+          "maxMs" : 1384,
+          "meanMs" : 233.34,
+          "medianMs" : 175.71,
+          "minMs" : 107.62,
+          "p90Ms" : 329.72,
+          "p95Ms" : 463.44,
+          "p99Ms" : 1135.51,
+          "stdDevMs" : 178.3
+        }
+      },
+      "stats" : {
+        "count" : 300,
+        "maxMs" : 1.54,
+        "meanMs" : 0.39,
+        "medianMs" : 0.33,
+        "minMs" : 0.22,
+        "p90Ms" : 0.56,
+        "p95Ms" : 0.76,
+        "p99Ms" : 1.27,
+        "stdDevMs" : 0.2
+      },
+      "statsUs" : {
+        "count" : 300,
+        "maxMs" : 1538.13,
+        "meanMs" : 389.64,
+        "medianMs" : 330.02,
+        "minMs" : 218.67,
+        "p90Ms" : 562.63,
+        "p95Ms" : 762.96,
+        "p99Ms" : 1265.57,
+        "stdDevMs" : 197.18
+      },
+      "status" : "ok",
+      "title" : "Metal tile-diff 1920×1080 BGRA (runtime MSL)",
+      "values" : {
+        "changedPixels" : 2304,
+        "changedTiles16px" : 16,
+        "expectedChangedPixels" : 2304,
+        "expectedChangedTiles16px" : 16,
+        "shaderCompileMs" : 1.453,
+        "validated" : 1
+      }
+    },
+    {
+      "id" : "input-disp",
+      "note" : "post-event access granted",
+      "primaryMetric" : "create + post enqueue cost",
+      "secondary" : {
+        "create" : {
+          "count" : 300,
+          "maxMs" : 0,
+          "meanMs" : 0,
+          "medianMs" : 0,
+          "minMs" : 0,
+          "p90Ms" : 0,
+          "p95Ms" : 0,
+          "p99Ms" : 0,
+          "stdDevMs" : 0
+        },
+        "post" : {
+          "count" : 300,
+          "maxMs" : 0.11,
+          "meanMs" : 0.02,
+          "medianMs" : 0.01,
+          "minMs" : 0,
+          "p90Ms" : 0.07,
+          "p95Ms" : 0.08,
+          "p99Ms" : 0.1,
+          "stdDevMs" : 0.03
+        }
+      },
+      "secondaryUs" : {
+        "create" : {
+          "count" : 300,
+          "maxMs" : 0.46,
+          "meanMs" : 0.14,
+          "medianMs" : 0.13,
+          "minMs" : 0.04,
+          "p90Ms" : 0.21,
+          "p95Ms" : 0.25,
+          "p99Ms" : 0.33,
+          "stdDevMs" : 0.06
+        },
+        "post" : {
+          "count" : 300,
+          "maxMs" : 113,
+          "meanMs" : 20.65,
+          "medianMs" : 9.42,
+          "minMs" : 4,
+          "p90Ms" : 67.9,
+          "p95Ms" : 84.26,
+          "p99Ms" : 102.56,
+          "stdDevMs" : 25.66
+        }
+      },
+      "stats" : {
+        "count" : 300,
+        "maxMs" : 0.11,
+        "meanMs" : 0.02,
+        "medianMs" : 0.01,
+        "minMs" : 0,
+        "p90Ms" : 0.07,
+        "p95Ms" : 0.08,
+        "p99Ms" : 0.1,
+        "stdDevMs" : 0.03
+      },
+      "statsUs" : {
+        "count" : 300,
+        "maxMs" : 113.25,
+        "meanMs" : 20.8,
+        "medianMs" : 9.56,
+        "minMs" : 4.08,
+        "p90Ms" : 68.02,
+        "p95Ms" : 84.43,
+        "p99Ms" : 102.69,
+        "stdDevMs" : 25.67
+      },
+      "status" : "ok",
+      "title" : "CGEvent mouseMoved create+post (.cghidEventTap)",
+      "values" : {
+        "postEventAccess" : 1
+      }
+    },
+    {
+      "id" : "ax-resolve",
+      "note" : "focused app: Antigravity via frontmost pid (systemWide err -25212); 4 children; 0 failed iterations",
+      "primaryMetric" : "full chain latency",
+      "secondary" : {
+        "children" : {
+          "count" : 300,
+          "maxMs" : 0.18,
+          "meanMs" : 0.07,
+          "medianMs" : 0.07,
+          "minMs" : 0.05,
+          "p90Ms" : 0.09,
+          "p95Ms" : 0.1,
+          "p99Ms" : 0.14,
+          "stdDevMs" : 0.02
+        },
+        "focused-app" : {
+          "count" : 300,
+          "maxMs" : 0,
+          "meanMs" : 0,
+          "medianMs" : 0,
+          "minMs" : 0,
+          "p90Ms" : 0,
+          "p95Ms" : 0,
+          "p99Ms" : 0,
+          "stdDevMs" : 0
+        },
+        "focused-window" : {
+          "count" : 300,
+          "maxMs" : 0.08,
+          "meanMs" : 0.02,
+          "medianMs" : 0.02,
+          "minMs" : 0.01,
+          "p90Ms" : 0.03,
+          "p95Ms" : 0.03,
+          "p99Ms" : 0.05,
+          "stdDevMs" : 0.01
+        }
+      },
+      "secondaryUs" : {
+        "children" : {
+          "count" : 300,
+          "maxMs" : 180.63,
+          "meanMs" : 71.52,
+          "medianMs" : 67.67,
+          "minMs" : 52.38,
+          "p90Ms" : 88.53,
+          "p95Ms" : 95.73,
+          "p99Ms" : 135.63,
+          "stdDevMs" : 16.46
+        },
+        "focused-app" : {
+          "count" : 300,
+          "maxMs" : 1.96,
+          "meanMs" : 0.3,
+          "medianMs" : 0.25,
+          "minMs" : 0.17,
+          "p90Ms" : 0.46,
+          "p95Ms" : 0.71,
+          "p99Ms" : 1.42,
+          "stdDevMs" : 0.22
+        },
+        "focused-window" : {
+          "count" : 300,
+          "maxMs" : 83.5,
+          "meanMs" : 20.51,
+          "medianMs" : 18.48,
+          "minMs" : 13.17,
+          "p90Ms" : 27,
+          "p95Ms" : 31.46,
+          "p99Ms" : 48.68,
+          "stdDevMs" : 7.33
+        }
+      },
+      "stats" : {
+        "count" : 300,
+        "maxMs" : 0.21,
+        "meanMs" : 0.09,
+        "medianMs" : 0.09,
+        "minMs" : 0.07,
+        "p90Ms" : 0.11,
+        "p95Ms" : 0.12,
+        "p99Ms" : 0.17,
+        "stdDevMs" : 0.02
+      },
+      "statsUs" : {
+        "count" : 300,
+        "maxMs" : 213.88,
+        "meanMs" : 92.34,
+        "medianMs" : 88.04,
+        "minMs" : 65.83,
+        "p90Ms" : 114.7,
+        "p95Ms" : 123.56,
+        "p99Ms" : 171.16,
+        "stdDevMs" : 21.46
+      },
+      "status" : "ok",
+      "title" : "AX focused app → window → children",
+      "values" : {
+        "childrenOfFocusedWindow" : 4,
+        "failures" : 0,
+        "lastAXError" : 0,
+        "systemWideFocusedAppError" : -25212,
+        "usedSystemWidePath" : 0
+      }
+    },
+    {
+      "id" : "frame-acq",
+      "note" : "60 complete frames @ 55.2 fps effective; frame interval p50 17.52 ms",
+      "primaryMetric" : "CVMetalTextureCache conversion overhead per frame",
+      "secondary" : {
+        "callback-displayTime" : {
+          "count" : 60,
+          "maxMs" : 0.3,
+          "meanMs" : -5.14,
+          "medianMs" : -4.82,
+          "minMs" : -13.21,
+          "p90Ms" : -0.72,
+          "p95Ms" : 0.11,
+          "p99Ms" : 0.29,
+          "stdDevMs" : 3.45
+        },
+        "frame-interval" : {
+          "count" : 59,
+          "maxMs" : 40.42,
+          "meanMs" : 18.11,
+          "medianMs" : 17.52,
+          "minMs" : 14.22,
+          "p90Ms" : 19.41,
+          "p95Ms" : 20.67,
+          "p99Ms" : 29.1,
+          "stdDevMs" : 3.15
+        }
+      },
+      "secondaryUs" : {
+        "callback-displayTime" : {
+          "count" : 60,
+          "maxMs" : 301.42,
+          "meanMs" : -5141.9,
+          "medianMs" : -4824.98,
+          "minMs" : -13210.54,
+          "p90Ms" : -717.53,
+          "p95Ms" : 113.71,
+          "p99Ms" : 290.4,
+          "stdDevMs" : 3449.69
+        },
+        "frame-interval" : {
+          "count" : 59,
+          "maxMs" : 40424.38,
+          "meanMs" : 18111.13,
+          "medianMs" : 17523.63,
+          "minMs" : 14215.79,
+          "p90Ms" : 19413.5,
+          "p95Ms" : 20669.24,
+          "p99Ms" : 29097.22,
+          "stdDevMs" : 3154.38
+        }
+      },
+      "stats" : {
+        "count" : 60,
+        "maxMs" : 0.16,
+        "meanMs" : 0.02,
+        "medianMs" : 0.01,
+        "minMs" : 0,
+        "p90Ms" : 0.04,
+        "p95Ms" : 0.08,
+        "p99Ms" : 0.13,
+        "stdDevMs" : 0.03
+      },
+      "statsUs" : {
+        "count" : 60,
+        "maxMs" : 163.42,
+        "meanMs" : 21.07,
+        "medianMs" : 10.77,
+        "minMs" : 2.29,
+        "p90Ms" : 44.7,
+        "p95Ms" : 77.76,
+        "p99Ms" : 129.37,
+        "stdDevMs" : 27.43
+      },
+      "status" : "ok",
+      "title" : "ScreenCaptureKit 60 FPS → MTLTexture",
+      "values" : {
+        "captureHeight" : 1080,
+        "captureWidth" : 1920,
+        "completeFrames" : 60,
+        "displayTimeAfterCallback" : 56,
+        "effectiveFps" : 55.218,
+        "idleFrames" : 1,
+        "otherFrames" : 0,
+        "startCaptureMs" : 32.261
+      }
+    },
+    {
+      "id" : "ocr-assist",
+      "note" : "source: captured SCStream frame; fast 110 \/ accurate 117 text observations",
+      "primaryMetric" : ".fast recognition latency",
+      "secondary" : {
+        "accurate" : {
+          "count" : 15,
+          "maxMs" : 91.28,
+          "meanMs" : 88.68,
+          "medianMs" : 88.43,
+          "minMs" : 86.55,
+          "p90Ms" : 90.23,
+          "p95Ms" : 90.68,
+          "p99Ms" : 91.16,
+          "stdDevMs" : 1.23
+        }
+      },
+      "secondaryUs" : {
+        "accurate" : {
+          "count" : 15,
+          "maxMs" : 91275.79,
+          "meanMs" : 88681.41,
+          "medianMs" : 88425.5,
+          "minMs" : 86554.83,
+          "p90Ms" : 90230.3,
+          "p95Ms" : 90681.17,
+          "p99Ms" : 91156.87,
+          "stdDevMs" : 1230.57
+        }
+      },
+      "stats" : {
+        "count" : 15,
+        "maxMs" : 42.05,
+        "meanMs" : 41.05,
+        "medianMs" : 41.02,
+        "minMs" : 40.34,
+        "p90Ms" : 41.36,
+        "p95Ms" : 41.58,
+        "p99Ms" : 41.95,
+        "stdDevMs" : 0.4
+      },
+      "statsUs" : {
+        "count" : 15,
+        "maxMs" : 42048.38,
+        "meanMs" : 41053.59,
+        "medianMs" : 41020.54,
+        "minMs" : 40340.13,
+        "p90Ms" : 41363.83,
+        "p95Ms" : 41578.12,
+        "p99Ms" : 41954.32,
+        "stdDevMs" : 396.16
+      },
+      "status" : "ok",
+      "title" : "Vision VNRecognizeTextRequest 1920×1080",
+      "values" : {
+        "accurateObservations" : 117,
+        "fastObservations" : 110,
+        "imageHeight" : 1080,
+        "imageWidth" : 1920
+      }
+    }
+  ],
+  "timestamp" : "2026-12-15T16:27:15Z",
+  "tool" : "mach-bench micro"
+}

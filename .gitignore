@@ -1,0 +1,26 @@
+# Build & local environments
+.build/
+.swiftpm/
+.venv-mlx/
+__pycache__/
+*.pyc
+.DS_Store
+
+# Internal scratch & session logs (never commit)
+research/
+dashboard/data/events.jsonl
+dashboard/data/benchmarks.jsonl
+dashboard/data/state.json
+benchmarks/*.log
+benchmarks/smoke*
+benchmarks/holo-crop-probe*
+benchmarks/*-scenes/
+
+# Secrets & local caches
+*.key
+*.pem
+.env
+.env.*
+benchmarks/opus*
+benchmarks/benchC-*
+benchmarks/benchF-*

@@ -1,0 +1,508 @@
+import AppKit
+import MachShared
+
+package struct GoalConfiguration: Sendable {
+    package var maxSteps = 25
+    package var execute = false
+    package var localOnly = false
+    package var proEscalation = true
+    package var thinking = false
+    package var windowTitle: String?
+    package var mode = GroundingMode.defaultMode
+    package var pushDashboard = false
+    package var pushPipeline = false
+    package var reportURL: URL?
+    package var initialOwner: pid_t?
+    package init() {}
+}
+
+package enum GoalStop: String, Codable, Sendable {
+    case preview, dispatched, done, unresolved, noProgress, maxSteps, takeover, blocked, failed
+}
+
+package struct PlanningPolicy {
+    package static func initialReason(goal: String, apps: [String]) -> String? {
+        let text = goal.lowercased()
+        let parts = GoalPlan(goal).clauses
+        let words = text.split(whereSeparator: \.isWhitespace)
+        let names = apps.filter { $0.count > 1 && text.localizedCaseInsensitiveContains($0) }
+        let switching = ["switch to ", " in another ", " across ", "launch ", "open ", "paste into "]
+        if names.count >= 2 || (switching.contains(where: text.contains) &&
+            (parts.count > 1 || words.count >= 7 || text.contains(" and "))) ||
+            (text.contains("copy") && text.contains("paste")) ||
+            (text.contains(" from ") && (text.contains(" into ") || text.contains(" to "))) {
+            return "Multi-app planning"
+        }
+        if parts.count >= 3 || (parts.count > 1 && text.contains(" in ")) || words.count >= 20 ||
+            [" if ", " unless ", " until ", " except ", " compare ", " where ", " without "].contains(where: text.contains) {
+            return "Multiple constraints"
+        }
+        return nil
+    }
+
+    package static func model(pro: Bool, thinking: Bool, stuck: Bool, reason: String?) -> PlanningModel {
+        if stuck || reason != nil { return pro ? .pro : .thinking }
+        return thinking ? .thinking : .flash
+    }
+
+    /// Only editing a known field may carry a command into the next observation.
+    /// All point proposals and element IDs expire with the frame that supplied them.
+    package static func safePrefix(_ actions: [DesktopAction]) -> [DesktopAction] {
+        guard let first = actions.first else { return [] }
+        var accepted = [first]
+        if case .element = first, actions.count > 1, case .type = actions[1] {
+            accepted.append(actions[1])
+        }
+        if case .type = accepted.last, actions.count > accepted.count,
+           actions[accepted.count] == .shortcut("RETURN") {
+            accepted.append(.shortcut("RETURN"))
+        }
+        return accepted
+    }
+
+    package static func canContinue(after prior: DesktopAction, with next: DesktopAction,
+                                    before: UniversalAppObserver.Snapshot,
+                                    after: UniversalAppObserver.Snapshot) -> Bool {
+        guard before.pid == after.pid, before.windowID == after.windowID, before.windowFrame == after.windowFrame,
+              before.windowTitle == after.windowTitle, !after.modal, !after.secureFocus,
+              after.openMenuItems.isEmpty, let field = after.focused, field.focused,
+              ["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField"].contains(field.role)
+        else { return false }
+        switch (prior, next) {
+        case (.element(let id), .type):
+            guard let selected = before.element(id) else { return false }
+            return selected.id == field.id && selected.role == field.role &&
+                   selected.frame == field.frame && selected.label == field.label
+        case (.type(let typed), .shortcut("RETURN")):
+            // An ordinary form submission always needs a fresh planner decision.
+            guard let old = before.focused, old.id == field.id, old.frame == field.frame,
+                  field.role == "AXSearchField", old.role == field.role,
+                  let updated = field.value, old.value != updated else { return false }
+            return updated.contains(typed)
+        default: return false
+        }
+    }
+
+    package static func grounded(_ claim: String, visible: [String]) -> Bool {
+        let normalized = claim.replacingOccurrences(of: "“", with: "\"").replacingOccurrences(of: "”", with: "\"")
+        let parts = normalized.components(separatedBy: "\"")
+        guard parts.count >= 3, parts.count % 2 == 1 else { return false }
+        return stride(from: 1, to: parts.count, by: 2).allSatisfy { index in
+            let evidence = parts[index].trimmingCharacters(in: .whitespaces)
+            return !evidence.isEmpty && visible.contains {
+                $0 == evidence || (evidence.count >= 3 && $0.localizedCaseInsensitiveContains(evidence))
+            }
+        }
+    }
+}
+
+private struct Turn {
+    var action: DesktopAction
+    var tier: String
+    var decision: RouteDecision?
+    var model: PlanningModel?
+    var reason: String?
+    var directives: [DesktopAction] = []
+    var tail: [DesktopAction] = []
+    var latencyMs = 0.0
+    var ttftMs: Double?
+    var totalMs: Double?
+    var detail: String?
+    var metadataOnly = false
+}
+
+/// A single task owns the session and its observation lease. Concurrent goals
+/// never share notes, element handles, pending actions or report files.
+package final class CoherentAgentEngine {
+    private let options: GoalConfiguration
+    private let observer = UniversalAppObserver()
+    private let router: AdaptiveRouter
+    private let input: NativeInputController
+    private let onStep: @Sendable (AgentStep) -> Void
+    private let uncover: @MainActor @Sendable (CGPoint) -> Void
+    private var memory: AgentSessionMemory
+    private var snapshots: [UniversalAppObserver.Snapshot] = []
+    private var pinned: DesktopContext?
+    private var scene: GoalObservation?
+    private var observingMs = 0.0
+    private var planning = false
+    private var pending: Turn?
+    private var metaTurns = 0
+    private var requesting: (model: PlanningModel, reason: String?)?
+    private let started = MachClock.nowNanos()
+
+    private init(goal: String, options: GoalConfiguration, router: AdaptiveRouter, input: NativeInputController,
+                 onStep: @escaping @Sendable (AgentStep) -> Void,
+                 uncover: @escaping @MainActor @Sendable (CGPoint) -> Void) {
+        self.options = options
+        self.router = router
+        self.input = input
+        self.onStep = onStep
+        self.uncover = uncover
+        memory = AgentSessionMemory(objective: goal)
+    }
+
+    package static func run(goal: String, options: GoalConfiguration, router: AdaptiveRouter,
+                            input: NativeInputController,
+                            uncover: @escaping @MainActor @Sendable (CGPoint) -> Void = { _ in },
+                            onStep: @escaping @Sendable (AgentStep) -> Void) async throws -> GoalStop {
+        let session = CoherentAgentEngine(goal: goal, options: options, router: router, input: input,
+                                          onStep: onStep, uncover: uncover)
+        let stop: GoalStop
+        do {
+            stop = try await session.loop()
+        } catch {
+            await session.scene?.close()
+            if input.aborted || error is CancellationError {
+                try session.report(.takeover)
+                return .takeover
+            }
+            try session.report(error is InputGuardBlocked ? .blocked : .failed, error: error.localizedDescription)
+            throw error
+        }
+        await session.scene?.close()
+        let result = input.aborted ? GoalStop.takeover : stop
+        try session.report(result)
+        return result
+    }
+
+    private func check() throws {
+        try Task.checkCancellation()
+        if input.aborted { throw CancellationError() }
+    }
+
+    private func observe() async throws -> GoalObservation {
+        try check()
+        let start = MachClock.nowNanos()
+        let observed = try await GoalObservation.open(windowTitle: pinned == nil ? options.windowTitle : nil, observer: observer)
+        scene = observed
+        observingMs = MachClock.elapsedMs(since: start)
+        let ctx = observed.context
+        if snapshots.isEmpty, let initial = options.initialOwner, initial != ctx.appPID {
+            throw DesktopStateEngine.Failure.staleWindow
+        }
+        if pinned == nil, options.windowTitle != nil { pinned = ctx }
+        snapshots.append(observed.snapshot)
+        return observed
+    }
+
+    private func validateScope(_ observation: GoalObservation) throws {
+        try check()
+        let context = observation.context
+        if let pinned, pinned.appPID != context.appPID || pinned.windowID != context.windowID {
+            throw DesktopStateEngine.Failure.staleWindow
+        }
+        guard !observation.snapshot.secureFocus else {
+            throw InputGuardBlocked(reason: "A secure text field has focus.", occludingPID: context.appPID)
+        }
+        try TopmostWindowGuard.validateFocus(pid: context.appPID, owner: context.appName, expectedPID: context.appPID)
+    }
+
+    private func loop() async throws -> GoalStop {
+        guard !memory.plan.isEmpty, options.maxSteps > 0 else { return .unresolved }
+        var before = try await observe()
+        for number in 1...options.maxSteps {
+            requesting = nil
+            let start = MachClock.nowNanos(), observationMs = observingMs, index = snapshots.count - 1
+            let context = before.context
+            var turn = Turn(action: .done, tier: "observation")
+            var sent = false, outcome = "Not dispatched"
+            var verification: PostActionVerification?
+            var waitMs: Double?
+            var next: GoalObservation?
+            defer {
+                if let requesting, turn.model == nil {
+                    turn.model = requesting.model
+                    turn.reason = requesting.reason
+                    turn.tier = requesting.model.thinkingEnabled ? "deep" : "cloud"
+                    turn.latencyMs = MachClock.elapsedMs(since: start)
+                }
+                let record = AgentStep(step: number, app: context.appName, window: context.title,
+                    action: turn.action.safeDescription, tier: turn.tier, model: turn.model?.modelName,
+                    thinking: turn.model?.thinkingEnabled ?? false, escalation: turn.reason,
+                    resolvedLocally: turn.model == nil && turn.tier != "unresolved" && turn.tier != "observation",
+                    latencyMs: turn.latencyMs, ttftMs: turn.ttftMs ?? turn.decision?.ttftMs,
+                    totalMs: turn.totalMs ?? turn.decision?.totalMs, observationMs: observationMs, waitMs: waitMs,
+                    elapsedMs: MachClock.elapsedMs(since: start), executed: sent,
+                    beforeIndex: index, afterIndex: next == nil ? nil : snapshots.count - 1,
+                    directives: turn.directives.map(\.safeDescription), verification: verification,
+                    outcome: outcome, stuck: memory.stuck)
+                memory.record(record)
+                onStep(record)
+            }
+            do {
+                try validateScope(before)
+                turn = try await propose(before)
+                try check()
+                for directive in turn.directives {
+                    memory.apply(directive)
+                    if case let .plan(summary) = directive { input.showIntent(summary) }
+                }
+                if turn.metadataOnly {
+                    outcome = "Updated working memory"
+                    if !options.execute { return .preview }
+                    if turn.model == nil {
+                        memory.advanceLocal()
+                    } else {
+                        metaTurns += 1
+                        if metaTurns >= 2 { memory.flagStuck() }
+                        if metaTurns >= 3 { return .noProgress }
+                    }
+                    if !planning && memory.subgoal.isEmpty { return .dispatched }
+                    await before.close()
+                    before = try await observe()
+                    next = before
+                    continue
+                }
+                metaTurns = 0
+                if case .completed(let summary) = turn.action {
+                    // Re-read after model latency. Require independent, current
+                    // desktop evidence for all quoted parts of the claim.
+                    input.showIntent("Verifying result…")
+                    await before.close()
+                    let live = try await observe()
+                    next = live
+                    try validateScope(live)
+                    if live.context == context, corroborated(summary, in: live) {
+                        outcome = summary
+                        if !options.execute { return .preview }
+                        memory.verified()
+                        return .done
+                    }
+                    outcome = "Completion claim lacks current evidence"
+                    if memory.stuck || !options.execute { return .unresolved }
+                    memory.flagStuck()
+                    before = live
+                    continue
+                }
+                if turn.action == .done {
+                    outcome = turn.detail ?? "No verified completion or safe action"
+                    return memory.stuck ? .noProgress : .unresolved
+                }
+                guard options.execute else { outcome = "Preview only"; return .preview }
+                let destination = before.destination(for: turn.action)
+                guard !memory.stuck || !memory.repeats(turn.action, pid: context.appPID, window: context.windowID,
+                                                       point: destination) else {
+                    outcome = "Repeated ineffective action suppressed"
+                    return .noProgress
+                }
+                if let destination { await uncover(destination) }
+                try check()
+                if case .open = turn.action, pinned != nil {
+                    throw InputGuardBlocked(reason: "App activation is outside the pinned window.")
+                }
+                let dispatchStart = MachClock.nowNanos()
+                if let decision = turn.decision {
+                    sent = try await router.execute(decision, using: input, expectedContext: context)
+                } else {
+                    sent = try await before.dispatch(turn.action, input: input)
+                }
+                guard sent else { outcome = "Input refused"; return input.aborted ? .takeover : .noProgress }
+                try check()
+                let waiting = MachClock.nowNanos()
+                let event: Bool
+                if case .wait = turn.action {
+                    event = false
+                } else {
+                    event = try await before.waitForChange(after: input.lastDispatchNs ?? dispatchStart, timeoutMs: 800)
+                }
+                if case .wait = turn.action { waitMs = MachClock.elapsedMs(since: dispatchStart) }
+                else { waitMs = MachClock.elapsedMs(since: waiting) }
+                await before.close()
+                let after = try await observe()
+                next = after
+                let proof = PostActionVerification(before: before, after: after, action: turn.action, event: event)
+                verification = proof
+                outcome = proof.verifiedOutcome
+                memory.observe(turn.action, pid: context.appPID, window: context.windowID, verification: proof, point: destination)
+                // Do not type the next clause into the old app after a failed
+                // launch, or continue a script across an unexpected dialog.
+                if proof.activationConfirmed == false {
+                    memory.flagStuck()
+                }
+                if proof.modalAppeared && turn.model == nil && memory.plan.contains(where: { $0.status == "pending" }) {
+                    if options.localOnly { return .unresolved }
+                    planning = true
+                }
+                if turn.model == nil && !memory.stuck { memory.advanceLocal() }
+                if !planning && !memory.stuck && memory.subgoal.isEmpty { return .dispatched }
+                if memory.stuck && options.localOnly { return .noProgress }
+                if !memory.stuck, let nextAction = turn.tail.first,
+                   PlanningPolicy.canContinue(after: turn.action, with: nextAction,
+                                              before: before.snapshot, after: after.snapshot) {
+                    pending = Turn(action: nextAction, tier: turn.tier, model: turn.model, reason: turn.reason,
+                                   tail: Array(turn.tail.dropFirst()))
+                }
+                before = after
+            } catch DesktopStateEngine.Failure.staleWindow where !sent && !input.aborted && !options.localOnly && !memory.stuck {
+                // Replan a changed control once. A different application or
+                // window, a guard rejection or takeover always stops the turn.
+                let current = try DesktopStateEngine.frontmostOrDesktop()
+                guard current.appPID == context.appPID, current.windowID == context.windowID else {
+                    outcome = "Destination changed"
+                    throw DesktopStateEngine.Failure.staleWindow
+                }
+                outcome = "Stale target discarded before input"
+                memory.flagStuck()
+                await before.close()
+                before = try await observe()
+                next = before
+            } catch {
+                outcome = input.aborted || error is CancellationError ? "Cancelled" : error.localizedDescription
+                throw error
+            }
+        }
+        return .maxSteps
+    }
+
+    private func propose(_ observed: GoalObservation) async throws -> Turn {
+        if let next = pending {
+            pending = nil
+            return next
+        }
+        let start = MachClock.nowNanos()
+        let snapshot = observed.snapshot
+        var reason = memory.stuck ? "Recovery after ineffective or repeated actions" : nil
+        if reason == nil && memory.ledger.isEmpty {
+            reason = PlanningPolicy.initialReason(goal: memory.objective, apps: snapshot.runningApps)
+        }
+        if !planning && (reason == nil || options.localOnly) {
+            if var local = try await localTurn(observed) {
+                local.latencyMs = MachClock.elapsedMs(since: start)
+                return local
+            }
+        }
+        guard !options.localOnly else {
+            return Turn(action: .done, tier: "unresolved", latencyMs: MachClock.elapsedMs(since: start),
+                        detail: "No confident local action")
+        }
+        let available = snapshot.elements.filter { !$0.menu }.count
+        let newWindow = !snapshots.dropLast().contains { $0.pid == snapshot.pid && $0.windowID == snapshot.windowID }
+        if reason == nil, (newWindow && available >= 42) || (available < 2 && snapshot.ocr.count < 3) || snapshot.modal {
+            reason = "Dense, modal or unfamiliar interface"
+        }
+        let model = PlanningPolicy.model(pro: options.proEscalation, thinking: options.thinking,
+                                         stuck: memory.stuck, reason: reason)
+        planning = true
+        requesting = (model, reason)
+        input.showIntent(memory.stuck ? "Replanning…" : (model.thinkingEnabled ? "Planning…" : "Checking progress…"))
+        let context = StructuredDesktopContext(objective: memory.objective, application: snapshot.appName,
+            window: snapshot.windowTitle, observationId: UUID().uuidString, visibleElements: observed.plannerElements)
+        let json = try memory.stateJSON(snapshot: snapshot, reason: reason ?? "Next step")
+        let reply = try await DeepSeekCloudBrain().plan(prompt: memory.objective, context: context, crop: observed.crop,
+                                                        model: model, stateJSON: json)
+        try check()
+        guard try DesktopStateEngine.frontmostOrDesktop() == observed.context else {
+            throw DesktopStateEngine.Failure.staleWindow
+        }
+        let directives = reply.actions.prefix { action in
+            switch action { case .note, .plan: true; default: false }
+        }
+        let actions = PlanningPolicy.safePrefix(Array(reply.actions.dropFirst(directives.count)))
+        let first = try observed.mapPixels(actions.first ?? directives.last ?? .done)
+        return Turn(action: first, tier: model.thinkingEnabled ? "deep" : "cloud", model: model,
+                    reason: reason, directives: Array(directives), tail: Array(actions.dropFirst()),
+                    latencyMs: MachClock.elapsedMs(since: start), ttftMs: reply.ttftMs, totalMs: reply.totalMs,
+                    metadataOnly: actions.isEmpty && !directives.isEmpty)
+    }
+
+    private func localTurn(_ observed: GoalObservation) async throws -> Turn? {
+        let prompt = memory.subgoal
+        let lower = prompt.lowercased()
+        let context = observed.context
+        // Explicit protocol input uses the exact same validation and image
+        // coordinate conversion as a planner reply. DONE is a claim, not input.
+        if let command = prompt.split(separator: " ").first,
+           ["C", "DC", "RC", "DRAG", "E", "T", "K", "S", "OPEN", "WAIT", "NOTE", "PLAN"].contains(command) {
+            let parsed = try DesktopAction.parse(prompt)
+            switch parsed {
+            case .note, .plan: return Turn(action: parsed, tier: "memory", directives: [parsed], metadataOnly: true)
+            default: break
+            }
+            let table = StructuredDesktopContext(objective: prompt, application: context.appName, window: context.title,
+                observationId: UUID().uuidString, visibleElements: observed.plannerElements)
+            let pixels = try DeepSeekCloudBrain.resolveModelAction(parsed, context: table, imageRect: observed.crop.pixelRect)
+            return Turn(action: try observed.mapPixels(pixels), tier: "command")
+        }
+        let compound = [" and ", " followed by ", " until ", " if ", " unless "].contains(where: lower.contains)
+        if !compound, let prefix = ["open ", "launch ", "switch to "].first(where: lower.hasPrefix) {
+            let name = String(prompt.dropFirst(prefix.count)).trimmingCharacters(in: CharacterSet(charactersIn: " \""))
+            if await NativeInputController.installedApp(named: name) { return Turn(action: .open(name), tier: "application") }
+            if prefix != "open " { return nil }
+        }
+        if let action = AdaptiveRouter.shortcut(for: prompt) { return Turn(action: action, tier: "shortcut") }
+        if let text = try GoalPlan.literalText(prompt) { return Turn(action: .type(text), tier: "shortcut") }
+        guard !compound, !lower.hasPrefix("type ") else { return nil }
+        if !observed.snapshot.openMenuItems.isEmpty || lower.hasPrefix("open menu ") {
+            let query = ["open menu ", "choose ", "click ", "select "].first(where: lower.hasPrefix)
+                .map { String(prompt.dropFirst($0.count)) } ?? prompt
+            let targets = observed.snapshot.elements.filter { $0.menu && $0.label.caseInsensitiveCompare(query) == .orderedSame }
+            if let target = targets.first, targets.count == 1 { return Turn(action: .element(target.id), tier: "accessibility") }
+        }
+        guard context.windowID != 0 else { return nil }
+        let decision = try await router.decide(prompt: prompt, localOnly: true, thinking: false, shareScreen: false,
+            pushDashboard: false, holoMode: options.mode, pushPipeline: false,
+            turn: GoalTurn(observation: observed, compound: compound))
+        guard decision.tier != .unresolved else { return nil }
+        // Rebind AX targets to this observation's stable live handles. This
+        // also covers controls unsupported by the legacy flat AX resolver.
+        if let rect = decision.targetFrame, let role = decision.targetRole, role.hasPrefix("AX"),
+           let item = observed.snapshot.elements.first(where: { $0.frame == rect && $0.role == role && !$0.menu }) {
+            return Turn(action: .element(item.id), tier: decision.tier.rawValue)
+        }
+        return Turn(action: decision.action, tier: decision.tier.rawValue, decision: decision)
+    }
+
+    private func corroborated(_ summary: String, in observed: GoalObservation) -> Bool {
+        let s = observed.snapshot
+        // After attempting a state-changing task, an unchanged app title or a
+        // pre-existing command label by itself is not evidence of success.
+        let attempted = memory.ledger.filter { $0.executed && !$0.action.hasPrefix("WAIT ") }
+        if !attempted.isEmpty && !attempted.contains(where: {
+            $0.verification?.meaningful == true || $0.verification?.activationConfirmed == true
+        }) { return false }
+        var visible = [s.windowTitle] + s.elements.filter { !$0.menu }.flatMap { [$0.label, $0.value ?? ""] }
+        if attempted.isEmpty || attempted.last?.verification?.activationConfirmed == true { visible.append(s.appName) }
+        if let value = s.focused?.value { visible.append(value) }
+        visible += s.ocr.map(\.label)
+        if PlanningPolicy.grounded(summary, visible: visible) { return true }
+        if s.ocr.isEmpty, let words = try? observed.verificationWords() { visible += words }
+        return PlanningPolicy.grounded(summary, visible: visible)
+    }
+
+    private func report(_ stop: GoalStop, error: String? = nil) throws {
+        if options.pushDashboard || options.pushPipeline {
+            let client = DashboardClient.shared
+            let sent = memory.ledger.filter(\.executed).count
+            client.postSync(path: "/api/log", payload: ["agent": "mach-agent", "kind": "info",
+                "title": "Goal · " + stop.rawValue, "message": "\(memory.ledger.count) steps, \(sent) dispatched"])
+            if options.pushPipeline, let last = memory.ledger.last {
+                let id = last.model == nil ? RouteTier(rawValue: last.tier)?.dashboardID :
+                    (last.thinking ? "cloud-complex" : "cloud-simple")
+                if let id { client.recordPipelineStage(id: id, measuredMs: last.latencyMs, note: "Goal routing") }
+            }
+        }
+        guard let url = options.reportURL else { return }
+        struct Report: Encodable {
+            let status: GoalStop
+            let error: String?
+            let elapsedMs: Double
+            let observations: [UniversalAppObserver.Snapshot]
+            let memory: AgentSessionMemory
+        }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        let data = try encoder.encode(Report(status: stop, error: error, elapsedMs: MachClock.elapsedMs(since: started),
+                                             observations: snapshots, memory: memory))
+        // Reports may include window contents. Use a private sibling and an
+        // atomic rename, without following an existing destination symlink.
+        var path = Array((url.path + ".XXXXXX").utf8CString)
+        let fd = mkstemp(&path)
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { unlink(path) }
+        try file.write(contentsOf: data)
+        try file.close()
+        guard rename(path, url.path) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+    }
+}

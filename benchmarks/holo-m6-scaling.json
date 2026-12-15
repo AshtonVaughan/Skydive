@@ -1,0 +1,61 @@
+{
+  "model": "mlx-community/Holo-3.1-0.8B-8bit",
+  "health": {
+    "ok": true,
+    "ready": true,
+    "model": "mlx-community/Holo-3.1-0.8B-8bit",
+    "load_ms": 209202.1,
+    "active_memory_gb": 0.93,
+    "peak_memory_gb": 2.16
+  },
+  "scaling": [
+    {
+      "resolution": "512px",
+      "width": 512,
+      "height": 288,
+      "trials": 6,
+      "hits": 0,
+      "accuracy_pct": 0.0,
+      "ttft_p50_ms": 54.3,
+      "total_p50_ms": 130.8,
+      "total_mean_ms": 131.3,
+      "sample_raw": "Click(870, 911)"
+    },
+    {
+      "resolution": "768px",
+      "width": 768,
+      "height": 432,
+      "trials": 6,
+      "hits": 6,
+      "accuracy_pct": 100.0,
+      "ttft_p50_ms": 95.7,
+      "total_p50_ms": 172.9,
+      "total_mean_ms": 173.1,
+      "sample_raw": "Click(770, 715)"
+    },
+    {
+      "resolution": "720p",
+      "width": 1280,
+      "height": 720,
+      "trials": 6,
+      "hits": 6,
+      "accuracy_pct": 100.0,
+      "ttft_p50_ms": 225.5,
+      "total_p50_ms": 304.6,
+      "total_mean_ms": 305.3,
+      "sample_raw": "Click(770, 703)"
+    },
+    {
+      "resolution": "1080p",
+      "width": 1920,
+      "height": 1080,
+      "trials": 6,
+      "hits": 6,
+      "accuracy_pct": 100.0,
+      "ttft_p50_ms": 614.3,
+      "total_p50_ms": 694.4,
+      "total_mean_ms": 694.8,
+      "sample_raw": "Click(770, 691)"
+    }
+  ]
+}

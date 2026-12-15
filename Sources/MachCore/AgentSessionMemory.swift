@@ -1,0 +1,204 @@
+import AppKit
+import Foundation
+
+/// Evidence for an individual action. A redraw is weaker evidence than a
+/// value change, and neither alone establishes completion of the objective.
+package struct PostActionVerification: Codable, Sendable {
+    package let visualDeltaPct: Double
+    package let axChanged: Bool
+    package let focusChanged: Bool
+    package let valueChanged: Bool
+    package let applicationChanged: Bool
+    package let windowChanged: Bool
+    package let modalAppeared: Bool
+    package let eventObserved: Bool
+    package let activationConfirmed: Bool?
+    package let verifiedOutcome: String
+
+    package var meaningful: Bool {
+        applicationChanged || windowChanged || modalAppeared || axChanged || focusChanged || valueChanged || visualDeltaPct >= 0.02
+    }
+
+    package init(visualDeltaPct: Double, axChanged: Bool, focusChanged: Bool = false, valueChanged: Bool = false,
+                 applicationChanged: Bool = false, windowChanged: Bool = false, modalAppeared: Bool = false,
+                 eventObserved: Bool = false, activationConfirmed: Bool? = nil, verifiedOutcome: String) {
+        self.visualDeltaPct = visualDeltaPct
+        self.axChanged = axChanged
+        self.focusChanged = focusChanged
+        self.valueChanged = valueChanged
+        self.applicationChanged = applicationChanged
+        self.windowChanged = windowChanged
+        self.modalAppeared = modalAppeared
+        self.eventObserved = eventObserved
+        self.activationConfirmed = activationConfirmed
+        self.verifiedOutcome = verifiedOutcome
+    }
+
+    init(before: GoalObservation, after: GoalObservation, action: DesktopAction, event: Bool) {
+        let a = before.snapshot, b = after.snapshot
+        let app = before.context.appPID != after.context.appPID
+        let window = app || before.context.windowID != after.context.windowID ||
+            before.context.frame != after.context.frame || before.context.title != after.context.title
+        let focus = a.focused?.id != b.focused?.id || a.focused?.frame != b.focused?.frame ||
+            a.focused?.role != b.focused?.role
+        let value = a.focused?.value != b.focused?.value
+        let modal = !a.modal && b.modal
+        let ax = b.axChanged(from: a)
+        let delta = after.visualDeltaPct(from: before)
+        let outcome: String
+        var activation: Bool?
+        if case .open(let name) = action {
+            let requested = name.lowercased().hasSuffix(".app") ? String(name.dropLast(4)) : name
+            let bundleName = NSRunningApplication(processIdentifier: b.pid)?.bundleURL?.deletingPathExtension().lastPathComponent
+            let matches = [b.appName, bundleName ?? ""].contains { $0.localizedCaseInsensitiveCompare(requested) == .orderedSame }
+            activation = matches
+            outcome = matches ? "Application is frontmost" : "Activation unconfirmed"
+        } else if modal { outcome = "Modal appeared" }
+        else if app { outcome = "Application changed" }
+        else if window { outcome = "Window changed" }
+        else if case .type(let text) = action, value, b.focused?.value?.contains(text) == true {
+            outcome = "Entered text visible in focused control"
+        } else if focus { outcome = "Focus changed" }
+        else if value { outcome = "Focused value changed" }
+        else if ax { outcome = "Accessibility state changed" }
+        else if delta >= 0.02 { outcome = "Visual change only" }
+        else { outcome = "No meaningful change observed" }
+        self.init(visualDeltaPct: delta, axChanged: ax, focusChanged: focus, valueChanged: value,
+                  applicationChanged: app, windowChanged: window, modalAppeared: modal,
+                  eventObserved: event, activationConfirmed: activation, verifiedOutcome: outcome)
+    }
+}
+
+package struct AgentStep: Encodable, Sendable {
+    package let step: Int
+    package let app: String
+    package let window: String
+    package let action: String
+    package let tier: String
+    package let model: String?
+    package let thinking: Bool
+    package let escalation: String?
+    package let resolvedLocally: Bool
+    package let latencyMs: Double
+    package let ttftMs: Double?
+    package let totalMs: Double?
+    package let observationMs: Double
+    package let waitMs: Double?
+    package let elapsedMs: Double
+    package let executed: Bool
+    package let beforeIndex: Int
+    package let afterIndex: Int?
+    package let directives: [String]
+    package let verification: PostActionVerification?
+    package let outcome: String
+    package let stuck: Bool
+}
+
+extension DesktopAction {
+    package var safeDescription: String {
+        if case .type = self { return "T [redacted]" }
+        return description
+    }
+
+    var primaryPoint: CGPoint? {
+        switch self {
+        case let .click(x, y), let .rightClick(x, y), let .doubleClick(x, y),
+             let .drag(x, y, _, _), let .scrollAt(x, y, _): return CGPoint(x: x, y: y)
+        default: return nil
+        }
+    }
+}
+
+/// One task owns this value. Only an explicit report serializes its contents.
+/// Persist facts across observations without ingesting the system clipboard.
+package struct AgentSessionMemory: Encodable, Sendable {
+    package struct Item: Codable, Sendable {
+        package let text: String
+        package var status: String
+    }
+    package let objective: String
+    package private(set) var plan: [Item]
+    package private(set) var subgoal: String
+    package private(set) var notes: [String: String] = [:]
+    package private(set) var stuck = false
+    package private(set) var ledger: [AgentStep] = []
+    private var prior: (action: DesktopAction, point: CGPoint?, pid: pid_t, window: CGWindowID)?
+    private var unchanged = 0
+    private enum CodingKeys: String, CodingKey { case objective, plan, subgoal, notes, stuck, ledger }
+
+    package init(objective: String) {
+        self.objective = objective
+        let clauses = GoalPlan(objective).clauses
+        plan = clauses.enumerated().map { Item(text: $1, status: $0 == 0 ? "active" : "pending") }
+        subgoal = clauses.first ?? objective
+    }
+
+    package mutating func apply(_ directive: DesktopAction) {
+        switch directive {
+        case let .note(key, value): notes[key] = value
+        case let .plan(summary):
+            guard summary != subgoal else { return }
+            if let active = plan.firstIndex(where: { $0.status == "active" }) {
+                plan[active].status = ledger.last?.verification?.meaningful == true ? "observed" : "revised"
+            }
+            if let next = plan.firstIndex(where: { $0.text == summary && $0.status == "pending" }) {
+                plan[next].status = "active"
+            } else {
+                plan.insert(Item(text: summary, status: "active"),
+                            at: plan.firstIndex(where: { $0.status == "pending" }) ?? plan.endIndex)
+            }
+            subgoal = summary
+        default: break
+        }
+    }
+
+    mutating func advanceLocal() {
+        if let active = plan.firstIndex(where: { $0.status == "active" }) {
+            plan[active].status = "dispatched"
+        }
+        if let next = plan.firstIndex(where: { $0.status == "pending" }) {
+            plan[next].status = "active"
+            subgoal = plan[next].text
+        } else { subgoal = "" }
+    }
+
+    mutating func verified() {
+        for index in plan.indices where plan[index].status == "active" {
+            plan[index].status = "verified"
+        }
+        subgoal = ""
+    }
+
+    package func repeats(_ action: DesktopAction, pid: pid_t, window: CGWindowID, point: CGPoint? = nil) -> Bool {
+        guard let prior, prior.pid == pid, prior.window == window else { return false }
+        if prior.action == action { return true }
+        guard let a = prior.point, let b = point ?? action.primaryPoint else { return false }
+        return hypot(a.x - b.x, a.y - b.y) <= 3
+    }
+
+    package mutating func observe(_ action: DesktopAction, pid: pid_t, window: CGWindowID,
+                                  verification: PostActionVerification, point: CGPoint? = nil) {
+        unchanged = verification.meaningful ? 0 : unchanged + 1
+        stuck = unchanged >= 2 || repeats(action, pid: pid, window: window, point: point)
+        prior = (action, point ?? action.primaryPoint, pid, window)
+    }
+
+    mutating func flagStuck() { stuck = true }
+    mutating func record(_ step: AgentStep) { ledger.append(step) }
+
+    func stateJSON(snapshot: UniversalAppObserver.Snapshot, reason: String) throws -> String {
+        struct State: Encodable {
+            let snapshot: UniversalAppObserver.Snapshot
+            let objective: String
+            let plan: [Item]
+            let subgoal: String
+            let notes: [String: String]
+            let recent: [AgentStep]
+            let stuck: Bool
+            let reason: String
+        }
+        let state = State(snapshot: snapshot, objective: objective, plan: plan, subgoal: subgoal,
+                          notes: notes, recent: Array(ledger.suffix(8)), stuck: stuck, reason: reason)
+        return String(decoding: try JSONEncoder().encode(state), as: UTF8.self)
+    }
+}

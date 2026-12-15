@@ -1,0 +1,324 @@
+{
+  "avgDurationSec" : 10.834,
+  "benchmark" : "Project Mach — Real macOS Application Benchmarks (real-apps)",
+  "completionPct" : 100,
+  "driver" : "reference",
+  "environment" : {
+    "Calculator" : "12.0",
+    "Finder" : "27.2",
+    "Preview" : "11.0",
+    "Safari" : "27.2",
+    "TextEdit" : "1.21",
+    "macOS" : "Version 27.2.1 (Build 26B131)",
+    "model" : "Mac18,5"
+  },
+  "methodology" : [
+    "Real apps only: Safari, Finder, TextEdit, Preview, Calculator. Fixtures under \/tmp\/skydive-real-bench; clipboard snapshotted and restored; apps not running beforehand are quit afterwards.",
+    "Outcomes are verified from ground truth: the JSON body received by the local HTTP server (task 1), entries listed by \/usr\/bin\/zipinfo (task 2), PDFKit text and page count (task 3), file contents on disk (tasks 4–5), plus AX state of the apps.",
+    "Driver = reference: scripted live-AX lookups + CGEvent clicks, drags and keystrokes; menu items via AXPress. Every click requires the topmost window under the point to belong to the target app; every keystroke requires that app frontmost with the expected window focused, and no foreign modal window on screen. Typed fields are read back via AX. This measures the primitives, not a planner, and is not an agent score.",
+    "Misclicks (task 5) = clicks whose AX hit-test at the click point resolved to a different process than intended.",
+    "durationSec = wall time for the whole task including app launch, verification and cleanup."
+  ],
+  "runTag" : "hypothesis",
+  "suite" : "D",
+  "tasks" : [
+    {
+      "apps" : [
+        "Safari"
+      ],
+      "checks" : {
+        "noWrongOrdersSubmitted" : true,
+        "orderPostedMatches" : true,
+        "searched" : true,
+        "visitedItemTC320" : true
+      },
+      "clicks" : 8,
+      "details" : {
+        "expectedSKU" : "TC-320",
+        "httpRequests" : "6",
+        "ordersSubmitted" : "1",
+        "postedJSON" : "{\"notes\":\"Restock before Q1 audit\",\"priority\":\"High\",\"quantity\":25,\"requester\":\"ops@mach.dev\",\"sku\":\"TC-320\"}",
+        "safariTabsLeftOpen" : "Mach Inventory — Order confirmed",
+        "url" : "http:\/\/127.0.0.1:57841\/"
+      },
+      "durationSec" : 6.33,
+      "id" : 1,
+      "keystrokes" : 49,
+      "misclicks" : 0,
+      "name" : "Safari web app: search → detail → order form POST",
+      "status" : "pass",
+      "steps" : [
+        {
+          "ms" : 769.137,
+          "step" : "search"
+        },
+        {
+          "ms" : 643.34,
+          "step" : "open-item"
+        },
+        {
+          "ms" : 615.605,
+          "step" : "open-order-form"
+        },
+        {
+          "ms" : 1128.199,
+          "step" : "fill-form"
+        },
+        {
+          "ms" : 355.303,
+          "step" : "submit"
+        }
+      ],
+      "verification" : "server received POST \/api\/orders with sku TC-320 ×25, ops@mach.dev, High, notes"
+    },
+    {
+      "apps" : [
+        "Finder"
+      ],
+      "checks" : {
+        "allFilesInCorrectFolder" : true,
+        "deliverableZipExists" : true,
+        "noLooseFilesInInbox" : true,
+        "zipContainsAll12AtFolderPaths" : true
+      },
+      "clicks" : 16,
+      "details" : {
+        "alreadyInPlace.screenshot-01.png" : "true",
+        "dragRetry.logo.png" : "1",
+        "dragRetry.roadmap.md" : "1",
+        "selection" : "click"
+      },
+      "durationSec" : 32.111,
+      "id" : 2,
+      "keystrokes" : 34,
+      "misclicks" : 0,
+      "name" : "Finder: organise 12 files into folders + Compress to deliverable.zip",
+      "status" : "pass",
+      "steps" : [
+        {
+          "ms" : 15.376,
+          "step" : "list-view"
+        },
+        {
+          "ms" : 864.334,
+          "step" : "new-folder-docs"
+        },
+        {
+          "ms" : 811.447,
+          "step" : "new-folder-data"
+        },
+        {
+          "ms" : 853.181,
+          "step" : "new-folder-assets"
+        },
+        {
+          "ms" : 1930.14,
+          "step" : "drag-meeting-notes.md"
+        },
+        {
+          "ms" : 5345.95,
+          "step" : "drag-roadmap.md"
+        },
+        {
+          "ms" : 1574.751,
+          "step" : "drag-release-notes.md"
+        },
+        {
+          "ms" : 1560.297,
+          "step" : "drag-onboarding.md"
+        },
+        {
+          "ms" : 1529.373,
+          "step" : "drag-sales-q3.csv"
+        },
+        {
+          "ms" : 1929.177,
+          "step" : "drag-users-export.csv"
+        },
+        {
+          "ms" : 1524.337,
+          "step" : "drag-metrics.json"
+        },
+        {
+          "ms" : 1539.846,
+          "step" : "drag-config.json"
+        },
+        {
+          "ms" : 5313.177,
+          "step" : "drag-logo.png"
+        },
+        {
+          "ms" : 1533.899,
+          "step" : "drag-hero-banner.png"
+        },
+        {
+          "ms" : 1880.037,
+          "step" : "drag-icon-512.png"
+        },
+        {
+          "ms" : 0.13,
+          "step" : "drag-screenshot-01.png"
+        },
+        {
+          "ms" : 190.065,
+          "step" : "select-folders"
+        },
+        {
+          "ms" : 109.258,
+          "step" : "compress"
+        },
+        {
+          "ms" : 1854.899,
+          "step" : "rename-archive"
+        }
+      ],
+      "verification" : "12\/12 files organised; zip deliverable.zip: 12 files with docs\/, data\/, assets\/ paths"
+    },
+    {
+      "apps" : [
+        "TextEdit",
+        "Preview"
+      ],
+      "checks" : {
+        "atLeastOnePage" : true,
+        "pdfContains '1. Reflex Layer'" : true,
+        "pdfContains '2. Semantic Grounding'" : true,
+        "pdfContains '2.3 ms'" : true,
+        "pdfContains '3. Next Steps'" : true,
+        "pdfContains '83 percent'" : true,
+        "pdfContains 'Project Mach Performance Summary'" : true,
+        "pdfReadable" : true,
+        "previewOpenedPDF" : true,
+        "typedTextMatches" : true
+      },
+      "clicks" : 0,
+      "details" : {
+        "pdfPages" : "1",
+        "previewWindow" : "report – 1 page"
+      },
+      "durationSec" : 8.625,
+      "id" : 3,
+      "keystrokes" : 285,
+      "misclicks" : 0,
+      "name" : "TextEdit multi-section report → Export as PDF → open in Preview",
+      "status" : "pass",
+      "steps" : [
+        {
+          "ms" : 3892.403,
+          "step" : "type-report"
+        },
+        {
+          "ms" : 15.156,
+          "step" : "save"
+        },
+        {
+          "ms" : 3809.312,
+          "step" : "export-pdf"
+        },
+        {
+          "ms" : 434.459,
+          "step" : "open-in-preview"
+        }
+      ],
+      "verification" : "PDFKit: 1 page(s), all 3 sections + key figures present"
+    },
+    {
+      "apps" : [
+        "Calculator",
+        "TextEdit"
+      ],
+      "checks" : {
+        "calculatorShows7518.75" : true,
+        "clipboardHolds7518.75" : true,
+        "summaryHasQuarterlyFeeTotal7518.75" : true
+      },
+      "clicks" : 0,
+      "details" : {
+        "calculatorDisplay" : "7,518.75",
+        "clipboard" : "7,518.75",
+        "summary" : "Quarterly fee total: 7,518.75\nSource: Calculator 18450 x 0.175 + 4290\n"
+      },
+      "durationSec" : 2.549,
+      "id" : 4,
+      "keystrokes" : 86,
+      "misclicks" : 0,
+      "name" : "Calculator 18450 × 0.175 + 4290 → clipboard → TextEdit summary",
+      "status" : "pass",
+      "steps" : [
+        {
+          "ms" : 37.988,
+          "step" : "clear"
+        },
+        {
+          "ms" : 278.646,
+          "step" : "compute"
+        },
+        {
+          "ms" : 15.719,
+          "step" : "copy"
+        },
+        {
+          "ms" : 1004.993,
+          "step" : "paste-into-summary"
+        }
+      ],
+      "verification" : "Calculator → clipboard → TextEdit; summary.txt on disk has 'Quarterly fee total: 7518.75'"
+    },
+    {
+      "apps" : [
+        "Finder",
+        "TextEdit",
+        "Calculator"
+      ],
+      "checks" : {
+        "calculatorShows480" : true,
+        "finderSelectedLedger" : true,
+        "ledgerHasBatchTotal480" : true,
+        "windowsAtRequestedPositions" : true,
+        "zeroMisclicks" : true
+      },
+      "clicks" : 2,
+      "details" : {
+        "activationAssist.finder" : "click did not activate; raised via AX",
+        "activationAssist.textedit" : "click did not activate; raised via AX",
+        "calculatorDisplay" : "480",
+        "finderSelection" : "ledger.txt",
+        "staleTextEditPointStillInside" : "false",
+        "windowMoves" : "6"
+      },
+      "durationSec" : 4.554,
+      "id" : 5,
+      "keystrokes" : 34,
+      "misclicks" : 0,
+      "name" : "Cross-app context switching with window relocation",
+      "status" : "pass",
+      "steps" : [
+        {
+          "ms" : 344.29,
+          "step" : "arrange-windows"
+        },
+        {
+          "ms" : 202.481,
+          "step" : "calculator-compute"
+        },
+        {
+          "ms" : 405.682,
+          "step" : "relocate-windows"
+        },
+        {
+          "ms" : 1405.995,
+          "step" : "textedit-paste"
+        },
+        {
+          "ms" : 1561.574,
+          "step" : "finder-select-ledger"
+        }
+      ],
+      "verification" : "ledger has 'Batch total: 480'; 6 window moves; 0 misclicks"
+    }
+  ],
+  "timestamp" : "2026-12-15T18:21:01Z",
+  "totalClicks" : 26,
+  "totalKeystrokes" : 488,
+  "totalMisclicks" : 0
+}

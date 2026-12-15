@@ -1,0 +1,186 @@
+import CoreVideo
+import Foundation
+
+/// One local routing pass against the immutable observation owned by the engine.
+struct GoalTurn {
+    let observation: GoalObservation
+    let compound: Bool
+}
+
+package struct GoalPlan {
+    package let clauses: [String]
+    /// Honor explicit ordering outside quoted text. Free-form objectives stay
+    /// intact for the planner, including commas in field contents.
+    package init(_ goal: String) {
+        var parts = [String]()
+        var current = ""
+        var quote: Character?
+        var remaining = goal[...]
+        while let first = remaining.first {
+            if quote == nil {
+                if let separator = [" and then ", ", then ", " then ", ";", "\n"].first(where: {
+                    remaining.prefix($0.count).lowercased() == $0
+                }) {
+                    let clause = current.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !clause.isEmpty { parts.append(clause) }
+                    current = ""
+                    remaining = remaining.dropFirst(separator.count)
+                    continue
+                }
+                if first == "\"" || first == "“" { quote = first == "“" ? "”" : first }
+                if first == "'", current.last?.isWhitespace ?? true { quote = first }
+            } else if quote == first { quote = nil }
+            current.append(first)
+            remaining = remaining.dropFirst()
+        }
+        let last = current.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !last.isEmpty { parts.append(last) }
+        clauses = parts
+    }
+
+    package static func literalText(_ prompt: String) throws -> String? {
+        guard prompt.lowercased().hasPrefix("type ") else { return nil }
+        var value = String(prompt.dropFirst(5)).trimmingCharacters(in: .whitespacesAndNewlines)
+        if let start = value.first, let end = ["\"": "\"", "“": "”", "'": "'"][String(start)] {
+            guard value.count > 2, value.hasSuffix(end), !value.dropFirst().dropLast().contains(end) else { return nil }
+            value = String(value.dropFirst().dropLast())
+        } else if [" into ", " in the ", " and ", " followed by "].contains(where: value.lowercased().contains) {
+            return nil
+        }
+        guard !value.isEmpty else { return nil }
+        _ = try DesktopAction.parse("T " + value)
+        return value
+    }
+
+}
+
+/// Commands supplied by a planner are in the original capture's pixels
+/// after decoding. Local router decisions are already in screen points.
+extension GoalObservation {
+    var plannerElements: [StructuredDesktopContext.VisibleElement] {
+        snapshot.elements.map { ($0.id, $0.label, $0.role, $0.frame, true) }
+    }
+
+    func mapPixels(_ action: DesktopAction) throws -> DesktopAction {
+        func point(_ x: Int, _ y: Int) throws -> (Int, Int) {
+            guard context.windowID != 0, capture.frame.contentPixels.contains(CGPoint(x: x, y: y)) else {
+                throw DesktopStateEngine.Failure.staleWindow
+            }
+            let p = screenPoint(x: x, y: y)
+            let px = min(Int(ceil(context.frame.maxX)) - 1, Int(p.x.rounded()))
+            let py = min(Int(ceil(context.frame.maxY)) - 1, Int(p.y.rounded()))
+            guard context.frame.contains(CGPoint(x: px, y: py)) else { throw DesktopStateEngine.Failure.staleWindow }
+            return (px, py)
+        }
+        switch action {
+        case let .click(x, y):
+            let (x, y) = try point(x, y)
+            return .click(x, y)
+        case let .doubleClick(x, y):
+            let (x, y) = try point(x, y)
+            return .doubleClick(x, y)
+        case let .rightClick(x, y):
+            let (x, y) = try point(x, y)
+            return .rightClick(x, y)
+        case let .drag(a, b, c, d):
+            let start = try point(a, b), end = try point(c, d)
+            return .drag(start.0, start.1, end.0, end.1)
+        case let .scrollAt(x, y, dy):
+            let (x, y) = try point(x, y)
+            return .scrollAt(x, y, dy)
+        default: return action
+        }
+    }
+
+    /// Reject coordinates if the destination changed during inference. A
+    /// flat canvas has no patch identity, so compare the patch bytes directly.
+    private func unchanged(at p: CGPoint) -> Bool {
+        let frame = capture.frame
+        guard context.windowID != 0, context.frame.contains(p), let latest = capture.stream.latest,
+              latest.screenFrame == frame.screenFrame, latest.windowID == frame.windowID,
+              latest.contentPixels == frame.contentPixels else { return false }
+        if latest.sequence == frame.sequence { return true }
+        if let hash = ExperienceCache.fingerprint(frame, at: p, in: context) {
+            return hash == ExperienceCache.fingerprint(latest, at: p, in: context)
+        }
+        let area = frame.contentPixels
+        let x = area.minX + (p.x - context.frame.minX) * area.width / context.frame.width
+        let y = area.minY + (p.y - context.frame.minY) * area.height / context.frame.height
+        let box = CGRect(x: x - 24, y: y - 24, width: 48, height: 48).intersection(area).integral
+        let a = frame.pixelBuffer, b = latest.pixelBuffer
+        guard !box.isEmpty, box.minX >= 0, box.minY >= 0, Int(box.maxX) <= min(CVPixelBufferGetWidth(a), CVPixelBufferGetWidth(b)),
+              Int(box.maxY) <= min(CVPixelBufferGetHeight(a), CVPixelBufferGetHeight(b)),
+              CVPixelBufferLockBaseAddress(a, .readOnly) == kCVReturnSuccess else { return false }
+        defer { CVPixelBufferUnlockBaseAddress(a, .readOnly) }
+        guard CVPixelBufferLockBaseAddress(b, .readOnly) == kCVReturnSuccess else { return false }
+        defer { CVPixelBufferUnlockBaseAddress(b, .readOnly) }
+        guard let left = CVPixelBufferGetBaseAddress(a), let right = CVPixelBufferGetBaseAddress(b) else { return false }
+        let offset = Int(box.minX) * 4
+        for y in Int(box.minY)..<Int(box.maxY) {
+            if memcmp(left + y * CVPixelBufferGetBytesPerRow(a) + offset,
+                      right + y * CVPixelBufferGetBytesPerRow(b) + offset, 4 * Int(box.width)) != 0 { return false }
+        }
+        return true
+    }
+
+    func destination(for action: DesktopAction) -> CGPoint? {
+        if case .element(let id) = action, let item = snapshot.element(id), !item.menu {
+            return CGPoint(x: item.frame.midX, y: item.frame.midY)
+        }
+        return action.primaryPoint
+    }
+
+    func dispatch(_ action: DesktopAction, input: NativeInputController) async throws -> Bool {
+        try Task.checkCancellation()
+        guard !input.aborted, try DesktopStateEngine.frontmostOrDesktop() == context else {
+            throw DesktopStateEngine.Failure.staleWindow
+        }
+        let pid = context.appPID, id = context.windowID, frame = context.frame
+        let window: CGWindowID? = id == 0 ? nil : id
+        if let p = action.primaryPoint, !unchanged(at: p) { throw DesktopStateEngine.Failure.staleWindow }
+        switch action {
+        case let .element(key):
+            if snapshot.element(key)?.menu == true {
+                try input.pressMenuItem(verifiedMenuItem(key), expectedPID: pid, expectedWindowID: window)
+            } else {
+                let item = try verifiedElement(key)
+                guard id != 0, frame.contains(item.activationPoint) else { throw DesktopStateEngine.Failure.staleWindow }
+                return try input.click(at: item.activationPoint, newCommand: true, expectedPID: pid,
+                                       expectedWindowID: id, expectedWindowFrame: frame,
+                                       targetLabel: item.role == "AXButton" ? String(item.text.prefix(48)) : nil)
+            }
+        case let .click(x, y):
+            return try input.click(at: CGPoint(x: x, y: y), newCommand: true, expectedPID: pid,
+                                   expectedWindowID: id, expectedWindowFrame: frame)
+        case let .doubleClick(x, y):
+            return try input.doubleClick(at: CGPoint(x: x, y: y), expectedPID: pid, expectedWindowID: id,
+                                         expectedWindowFrame: frame)
+        case let .rightClick(x, y):
+            return try input.rightClick(at: CGPoint(x: x, y: y), expectedPID: pid, expectedWindowID: id,
+                                        expectedWindowFrame: frame)
+        case let .drag(x, y, u, v):
+            let end = CGPoint(x: u, y: v)
+            guard unchanged(at: end) else { throw DesktopStateEngine.Failure.staleWindow }
+            return try await input.drag(from: CGPoint(x: x, y: y), to: end, expectedPID: pid,
+                                        expectedWindowID: id, expectedWindowFrame: frame)
+        case .type(let text):
+            try verifyFocus()
+            try input.typeText(text, expectedPID: pid, expectedWindowID: window)
+        case .shortcut(let chord):
+            try verifyFocus()
+            try input.shortcut(chord, expectedPID: pid, expectedWindowID: window)
+        case .scroll(let dy):
+            guard id != 0 else { throw DesktopStateEngine.Failure.staleWindow }
+            try input.scroll(by: dy, expectedPID: pid, expectedWindowID: id, expectedWindowFrame: frame)
+        case let .scrollAt(x, y, dy):
+            try input.scroll(by: dy, at: CGPoint(x: x, y: y), expectedPID: pid,
+                             expectedWindowID: id, expectedWindowFrame: frame)
+        case .open(let name):
+            try await input.openApplication(named: name, expectedPID: pid, expectedWindowID: window)
+        case .wait(let ms):
+            try await Task.sleep(for: .milliseconds(min(2_000, max(0, ms))))
+        default: return false
+        }
+        return true
+    }
+}

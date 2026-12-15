@@ -1,0 +1,778 @@
+{
+  "benchmark" : "Project Mach — Benchmark C (Held-Out Semantic GUI Grounding)",
+  "imageSize" : "1280x720",
+  "methodology" : [
+    "Scenes are rendered offscreen from real AppKit controls (NSButton push\/toolbar\/checkbox, NSSlider) plus a drawn File ▸ Export submenu; light and dark appearance alternate per trial. Layout, button subset, order and states derive from SplitMix64(--seed) and are never reused across trials (held-out).",
+    "Ground truth = control alignmentRect (visible bezel, integral pixels). Strict hit = predicted point inside that box. centerErrorPx = distance to box centre.",
+    "Every scene contains both members of the confusable pairs Save \/ Save As… and Export \/ Export To…, plus 4 toolbar distractor icons.",
+    "Latency = client wall time (MachClock) from request send to parsed answer. DeepSeek: streaming SSE, thinking disabled, TTFT = first content delta, timeToAction = first parseable 'C x y'. Holo: ttft\/total also reported by the server. One warm-up request per provider is excluded.",
+    "Holo coordinates: treated as 1280×720 pixels; if both ≤ 1 (or normalized:true) they are scaled from normalized; if image_width\/image_height differ they are rescaled.",
+    "OCR baseline: Vision .fast, matches the target's text label (exact > substring) and clicks its centre; icons have no label and count as misses; slider prompts resolve to the label, not the slider."
+  ],
+  "providers" : [
+    {
+      "accuracyByKind" : {
+        "button" : 50,
+        "checkbox" : 66.667,
+        "icon" : 0,
+        "menu" : 50,
+        "slider" : 100
+      },
+      "accuracyByTheme" : {
+        "dark" : 66.667,
+        "light" : 33.333
+      },
+      "accuracyPct" : 50,
+      "hits" : 6,
+      "latency" : {
+        "count" : 12,
+        "maxMs" : 164.12,
+        "meanMs" : 160.4,
+        "medianMs" : 161.26,
+        "minMs" : 154.46,
+        "p90Ms" : 163.55,
+        "p95Ms" : 163.86,
+        "p99Ms" : 164.07,
+        "stdDevMs" : 2.91
+      },
+      "meanCenterErrorPx" : 131.496,
+      "note" : "",
+      "predictions" : 12,
+      "provider" : "holo",
+      "serverTotal" : {
+        "count" : 12,
+        "maxMs" : 162.27,
+        "meanMs" : 158.51,
+        "medianMs" : 159.42,
+        "minMs" : 152.7,
+        "p90Ms" : 161.6,
+        "p95Ms" : 161.97,
+        "p99Ms" : 162.21,
+        "stdDevMs" : 2.92
+      },
+      "status" : "ok",
+      "trials" : 12,
+      "ttft" : {
+        "count" : 12,
+        "maxMs" : 83.24,
+        "meanMs" : 81.18,
+        "medianMs" : 81.08,
+        "minMs" : 79.42,
+        "p90Ms" : 82.52,
+        "p95Ms" : 82.87,
+        "p99Ms" : 83.17,
+        "stdDevMs" : 1.09
+      },
+      "warmupMs" : 175.031
+    },
+    {
+      "accuracyByKind" : {
+        "button" : 0,
+        "checkbox" : 100,
+        "icon" : 33.333,
+        "menu" : 100,
+        "slider" : 0
+      },
+      "accuracyByTheme" : {
+        "dark" : 50,
+        "light" : 50
+      },
+      "accuracyPct" : 50,
+      "hits" : 6,
+      "latency" : {
+        "count" : 12,
+        "maxMs" : 832.41,
+        "meanMs" : 664.39,
+        "medianMs" : 657.01,
+        "minMs" : 568.07,
+        "p90Ms" : 713.41,
+        "p95Ms" : 767.04,
+        "p99Ms" : 819.33,
+        "stdDevMs" : 69.38
+      },
+      "meanCenterErrorPx" : 69.454,
+      "note" : "",
+      "predictions" : 12,
+      "provider" : "deepseek",
+      "status" : "ok",
+      "timeToAction" : {
+        "count" : 12,
+        "maxMs" : 820.65,
+        "meanMs" : 654.74,
+        "medianMs" : 640.71,
+        "minMs" : 568.05,
+        "p90Ms" : 705.53,
+        "p95Ms" : 757.52,
+        "p99Ms" : 808.02,
+        "stdDevMs" : 68.37
+      },
+      "trials" : 12,
+      "ttft" : {
+        "count" : 12,
+        "maxMs" : 678.28,
+        "meanMs" : 578.99,
+        "medianMs" : 578.23,
+        "minMs" : 483.6,
+        "p90Ms" : 646.88,
+        "p95Ms" : 661.14,
+        "p99Ms" : 674.85,
+        "stdDevMs" : 57.91
+      },
+      "warmupMs" : 551.351
+    },
+    {
+      "accuracyByKind" : {
+        "button" : 50,
+        "checkbox" : 33.333,
+        "icon" : 0,
+        "menu" : 100,
+        "slider" : 0
+      },
+      "accuracyByTheme" : {
+        "dark" : 16.667,
+        "light" : 50
+      },
+      "accuracyPct" : 33.333,
+      "hits" : 4,
+      "latency" : {
+        "count" : 6,
+        "maxMs" : 12.98,
+        "meanMs" : 10.07,
+        "medianMs" : 9.47,
+        "minMs" : 8.39,
+        "p90Ms" : 12.1,
+        "p95Ms" : 12.54,
+        "p99Ms" : 12.89,
+        "stdDevMs" : 1.59
+      },
+      "meanCenterErrorPx" : 137.814,
+      "note" : "",
+      "predictions" : 6,
+      "provider" : "ocr",
+      "status" : "ok",
+      "trials" : 12,
+      "warmupMs" : 0
+    }
+  ],
+  "runTag" : "measured",
+  "seed" : 42,
+  "suite" : "C",
+  "timestamp" : "2026-12-15T17:06:48Z",
+  "trials" : [
+    {
+      "index" : 0,
+      "predictions" : [
+        {
+          "boxErrorPx" : 370,
+          "centerErrorPx" : 387.026,
+          "hit" : false,
+          "latencyMs" : 156.556292,
+          "provider" : "holo",
+          "raw" : "{\"ok\": true, \"x\": 640, \"y\": 21, \"norm_x\": 0.5, \"norm_y\": 0.029, \"preprocess_ms\": 2.32, \"ttft_ms\": 82.56, \"total_ms\": 154.38, \"infer_size\": [728, 392], \"raw\": \"Click(500, 29)\", \"model\": \"mlx-community\/Holo-3.1-0.8B-8bit\"}",
+          "serverTotalMs" : 154.38,
+          "ttftMs" : 82.56,
+          "x" : 640,
+          "y" : 21
+        },
+        {
+          "boxErrorPx" : 0,
+          "centerErrorPx" : 3.905,
+          "hit" : true,
+          "latencyMs" : 705.950541,
+          "provider" : "deepseek",
+          "raw" : "C 1024 28",
+          "timeToActionMs" : 705.875791,
+          "ttftMs" : 647.10725,
+          "x" : 1024,
+          "y" : 28
+        },
+        {
+          "error" : "no text label (icon) — OCR cannot ground",
+          "hit" : false,
+          "latencyMs" : 0,
+          "provider" : "ocr"
+        }
+      ],
+      "sceneSeed" : 701532786141963250,
+      "target" : {
+        "box" : {
+          "h" : 25,
+          "w" : 34,
+          "x" : 1010,
+          "y" : 13
+        },
+        "id" : "icon.add",
+        "kind" : "icon",
+        "label" : "add",
+        "prompt" : "Click the plus add icon in the toolbar"
+      },
+      "theme" : "light"
+    },
+    {
+      "index" : 1,
+      "predictions" : [
+        {
+          "boxErrorPx" : 0,
+          "centerErrorPx" : 59.634,
+          "hit" : true,
+          "latencyMs" : 161.864666,
+          "provider" : "holo",
+          "raw" : "{\"ok\": true, \"x\": 269, \"y\": 283, \"norm_x\": 0.21, \"norm_y\": 0.393, \"preprocess_ms\": 2.25, \"ttft_ms\": 81.02, \"total_ms\": 160.01, \"infer_size\": [728, 392], \"raw\": \"Click(210, 393)\", \"model\": \"mlx-community\/Holo-3.1-0.8B-8bit\"}",
+          "serverTotalMs" : 160.01,
+          "ttftMs" : 81.02,
+          "x" : 269,
+          "y" : 283
+        },
+        {
+          "boxErrorPx" : 0,
+          "centerErrorPx" : 56.509,
+          "hit" : true,
+          "latencyMs" : 655.669166,
+          "provider" : "deepseek",
+          "raw" : "C 272 280",
+          "timeToActionMs" : 636.060916,
+          "ttftMs" : 592.824458,
+          "x" : 272,
+          "y" : 280
+        },
+        {
+          "error" : "label 'Enable auto-save' not found by OCR",
+          "hit" : false,
+          "latencyMs" : 23.733208,
+          "provider" : "ocr"
+        }
+      ],
+      "sceneSeed" : 4028864712777624925,
+      "target" : {
+        "box" : {
+          "h" : 16,
+          "w" : 129,
+          "x" : 264,
+          "y" : 271
+        },
+        "id" : "checkbox.Enable auto-save",
+        "kind" : "checkbox",
+        "label" : "Enable auto-save",
+        "ocrQuery" : "Enable auto-save",
+        "prompt" : "Click the checkbox next to Enable auto-save"
+      },
+      "theme" : "dark"
+    },
+    {
+      "index" : 2,
+      "predictions" : [
+        {
+          "boxErrorPx" : 2,
+          "centerErrorPx" : 107.299,
+          "hit" : false,
+          "latencyMs" : 162.729792,
+          "provider" : "holo",
+          "raw" : "{\"ok\": true, \"x\": 282, \"y\": 469, \"norm_x\": 0.22, \"norm_y\": 0.651, \"preprocess_ms\": 2.8, \"ttft_ms\": 81.34, \"total_ms\": 160.57, \"infer_size\": [728, 392], \"raw\": \"Click(220, 651)\", \"model\": \"mlx-community\/Holo-3.1-0.8B-8bit\"}",
+          "serverTotalMs" : 160.57,
+          "ttftMs" : 81.34,
+          "x" : 282,
+          "y" : 469
+        },
+        {
+          "boxErrorPx" : 0,
+          "centerErrorPx" : 69.029,
+          "hit" : true,
+          "latencyMs" : 713.564667,
+          "provider" : "deepseek",
+          "raw" : "C 320 463",
+          "timeToActionMs" : 702.403833,
+          "ttftMs" : 644.855292,
+          "x" : 320,
+          "y" : 463
+        },
+        {
+          "boxErrorPx" : 0,
+          "centerErrorPx" : 69.507,
+          "hit" : true,
+          "latencyMs" : 9.015959,
+          "provider" : "ocr",
+          "x" : 319.5,
+          "y" : 461.99999999999994
+        }
+      ],
+      "sceneSeed" : 6270620877612482005,
+      "target" : {
+        "box" : {
+          "h" : 24,
+          "w" : 210,
+          "x" : 284,
+          "y" : 449
+        },
+        "id" : "menu.file.Open…",
+        "kind" : "menu",
+        "label" : "Open…",
+        "ocrQuery" : "Open…",
+        "prompt" : "Click Open… in the open File menu"
+      },
+      "theme" : "light"
+    },
+    {
+      "index" : 3,
+      "predictions" : [
+        {
+          "boxErrorPx" : 0,
+          "centerErrorPx" : 4.243,
+          "hit" : true,
+          "latencyMs" : 163.643834,
+          "provider" : "holo",
+          "raw" : "{\"ok\": true, \"x\": 817, \"y\": 102, \"norm_x\": 0.638, \"norm_y\": 0.141, \"preprocess_ms\": 2.3, \"ttft_ms\": 82.14, \"total_ms\": 161.72, \"infer_size\": [728, 392], \"raw\": \"Click(638, 141)\", \"model\": \"mlx-community\/Holo-3.1-0.8B-8bit\"}",
+          "serverTotalMs" : 161.72,
+          "ttftMs" : 82.14,
+          "x" : 817,
+          "y" : 102
+        },
+        {
+          "boxErrorPx" : 29,
+          "centerErrorPx" : 39,
+          "hit" : false,
+          "latencyMs" : 596.944333,
+          "provider" : "deepseek",
+          "raw" : "C 820 144",
+          "timeToActionMs" : 585.121125,
+          "ttftMs" : 512.254666,
+          "x" : 820,
+          "y" : 144
+        },
+        {
+          "boxErrorPx" : 439.362,
+          "centerErrorPx" : 478.357,
+          "hit" : false,
+          "latencyMs" : 9.933958,
+          "provider" : "ocr",
+          "x" : 375,
+          "y" : 280.49999999999994
+        }
+      ],
+      "sceneSeed" : 3779771651426294207,
+      "target" : {
+        "box" : {
+          "h" : 20,
+          "w" : 76,
+          "x" : 782,
+          "y" : 95
+        },
+        "id" : "button.Save",
+        "kind" : "button",
+        "label" : "Save",
+        "ocrQuery" : "Save",
+        "prompt" : "Click the Save button"
+      },
+      "theme" : "dark"
+    },
+    {
+      "index" : 4,
+      "predictions" : [
+        {
+          "boxErrorPx" : 0,
+          "centerErrorPx" : 29.069,
+          "hit" : true,
+          "latencyMs" : 161.307,
+          "provider" : "holo",
+          "raw" : "{\"ok\": true, \"x\": 846, \"y\": 262, \"norm_x\": 0.661, \"norm_y\": 0.364, \"preprocess_ms\": 2.14, \"ttft_ms\": 80.02, \"total_ms\": 159.44, \"infer_size\": [728, 392], \"raw\": \"Click(661, 364)\", \"model\": \"mlx-community\/Holo-3.1-0.8B-8bit\"}",
+          "serverTotalMs" : 159.44,
+          "ttftMs" : 80.02,
+          "x" : 846,
+          "y" : 262
+        },
+        {
+          "boxErrorPx" : 95,
+          "centerErrorPx" : 106.902,
+          "hit" : false,
+          "latencyMs" : 623.215292,
+          "provider" : "deepseek",
+          "raw" : "C 843 366",
+          "timeToActionMs" : 612.046959,
+          "ttftMs" : 563.642917,
+          "x" : 843,
+          "y" : 366
+        },
+        {
+          "boxErrorPx" : 87,
+          "centerErrorPx" : 200.01,
+          "hit" : false,
+          "latencyMs" : 8.388084,
+          "provider" : "ocr",
+          "x" : 675,
+          "y" : 266
+        }
+      ],
+      "sceneSeed" : 9470486766231111398,
+      "target" : {
+        "box" : {
+          "h" : 14,
+          "w" : 226,
+          "x" : 762,
+          "y" : 257
+        },
+        "id" : "slider.Zoom level",
+        "kind" : "slider",
+        "label" : "Zoom level",
+        "ocrQuery" : "Zoom level",
+        "prompt" : "Click the Zoom level slider"
+      },
+      "theme" : "light"
+    },
+    {
+      "index" : 5,
+      "predictions" : [
+        {
+          "boxErrorPx" : 142,
+          "centerErrorPx" : 159.133,
+          "hit" : false,
+          "latencyMs" : 156.536458,
+          "provider" : "holo",
+          "raw" : "{\"ok\": true, \"x\": 936, \"y\": 19, \"norm_x\": 0.731, \"norm_y\": 0.027, \"preprocess_ms\": 2.74, \"ttft_ms\": 82.02, \"total_ms\": 154.6, \"infer_size\": [728, 392], \"raw\": \"Click(731, 27)\", \"model\": \"mlx-community\/Holo-3.1-0.8B-8bit\"}",
+          "serverTotalMs" : 154.6,
+          "ttftMs" : 82.02,
+          "x" : 936,
+          "y" : 19
+        },
+        {
+          "boxErrorPx" : 161,
+          "centerErrorPx" : 178.018,
+          "hit" : false,
+          "latencyMs" : 568.066,
+          "provider" : "deepseek",
+          "raw" : "C 955 28",
+          "timeToActionMs" : 568.053791,
+          "ttftMs" : 483.602333,
+          "x" : 955,
+          "y" : 28
+        },
+        {
+          "error" : "no text label (icon) — OCR cannot ground",
+          "hit" : false,
+          "latencyMs" : 0,
+          "provider" : "ocr"
+        }
+      ],
+      "sceneSeed" : 12270025419241524956,
+      "target" : {
+        "box" : {
+          "h" : 25,
+          "w" : 34,
+          "x" : 760,
+          "y" : 13
+        },
+        "id" : "icon.download",
+        "kind" : "icon",
+        "label" : "download",
+        "prompt" : "Click the download arrow icon in the toolbar"
+      },
+      "theme" : "dark"
+    },
+    {
+      "index" : 6,
+      "predictions" : [
+        {
+          "boxErrorPx" : 0,
+          "centerErrorPx" : 32.638,
+          "hit" : true,
+          "latencyMs" : 164.121583,
+          "provider" : "holo",
+          "raw" : "{\"ok\": true, \"x\": 296, \"y\": 246, \"norm_x\": 0.231, \"norm_y\": 0.341, \"preprocess_ms\": 2.23, \"ttft_ms\": 83.24, \"total_ms\": 162.27, \"infer_size\": [728, 392], \"raw\": \"Click(231, 341)\", \"model\": \"mlx-community\/Holo-3.1-0.8B-8bit\"}",
+          "serverTotalMs" : 162.27,
+          "ttftMs" : 83.24,
+          "x" : 296,
+          "y" : 246
+        },
+        {
+          "boxErrorPx" : 0,
+          "centerErrorPx" : 58.509,
+          "hit" : true,
+          "latencyMs" : 712.028,
+          "provider" : "deepseek",
+          "raw" : "C 270 250",
+          "timeToActionMs" : 700.116875,
+          "ttftMs" : 547.352375,
+          "x" : 270,
+          "y" : 250
+        },
+        {
+          "boxErrorPx" : 0,
+          "centerErrorPx" : 8,
+          "hit" : true,
+          "latencyMs" : 8.865791,
+          "provider" : "ocr",
+          "x" : 336.5,
+          "y" : 249.00000000000009
+        }
+      ],
+      "sceneSeed" : 1910607418205583989,
+      "target" : {
+        "box" : {
+          "h" : 16,
+          "w" : 129,
+          "x" : 264,
+          "y" : 241
+        },
+        "id" : "checkbox.Enable auto-save",
+        "kind" : "checkbox",
+        "label" : "Enable auto-save",
+        "ocrQuery" : "Enable auto-save",
+        "prompt" : "Click the checkbox next to Enable auto-save"
+      },
+      "theme" : "light"
+    },
+    {
+      "index" : 7,
+      "predictions" : [
+        {
+          "boxErrorPx" : 0,
+          "centerErrorPx" : 16,
+          "hit" : true,
+          "latencyMs" : 161.003833,
+          "provider" : "holo",
+          "raw" : "{\"ok\": true, \"x\": 384, \"y\": 473, \"norm_x\": 0.3, \"norm_y\": 0.657, \"preprocess_ms\": 1.95, \"ttft_ms\": 79.98, \"total_ms\": 159.18, \"infer_size\": [728, 392], \"raw\": \"Click(300, 657)\", \"model\": \"mlx-community\/Holo-3.1-0.8B-8bit\"}",
+          "serverTotalMs" : 159.18,
+          "ttftMs" : 79.98,
+          "x" : 384,
+          "y" : 473
+        },
+        {
+          "boxErrorPx" : 0,
+          "centerErrorPx" : 70.029,
+          "hit" : true,
+          "latencyMs" : 832.405916,
+          "provider" : "deepseek",
+          "raw" : "C 330 475",
+          "timeToActionMs" : 820.647708,
+          "ttftMs" : 678.28075,
+          "x" : 330,
+          "y" : 475
+        },
+        {
+          "boxErrorPx" : 0,
+          "centerErrorPx" : 70.007,
+          "hit" : true,
+          "latencyMs" : 11.21875,
+          "provider" : "ocr",
+          "x" : 330,
+          "y" : 474
+        }
+      ],
+      "sceneSeed" : 1723436047706647047,
+      "target" : {
+        "box" : {
+          "h" : 24,
+          "w" : 210,
+          "x" : 295,
+          "y" : 461
+        },
+        "id" : "menu.file.Open…",
+        "kind" : "menu",
+        "label" : "Open…",
+        "ocrQuery" : "Open…",
+        "prompt" : "Click Open… in the open File menu"
+      },
+      "theme" : "dark"
+    },
+    {
+      "index" : 8,
+      "predictions" : [
+        {
+          "boxErrorPx" : 547.118,
+          "centerErrorPx" : 597.804,
+          "hit" : false,
+          "latencyMs" : 159.609667,
+          "provider" : "holo",
+          "raw" : "{\"ok\": true, \"x\": 819, \"y\": 454, \"norm_x\": 0.64, \"norm_y\": 0.631, \"preprocess_ms\": 1.97, \"ttft_ms\": 79.42, \"total_ms\": 157.8, \"infer_size\": [728, 392], \"raw\": \"Click(640, 631)\", \"model\": \"mlx-community\/Holo-3.1-0.8B-8bit\"}",
+          "serverTotalMs" : 157.8,
+          "ttftMs" : 79.42,
+          "x" : 819,
+          "y" : 454
+        },
+        {
+          "boxErrorPx" : 28,
+          "centerErrorPx" : 38.03,
+          "hit" : false,
+          "latencyMs" : 658.353958,
+          "provider" : "deepseek",
+          "raw" : "C 338 135",
+          "timeToActionMs" : 645.368083,
+          "ttftMs" : 603.071583,
+          "x" : 338,
+          "y" : 135
+        },
+        {
+          "boxErrorPx" : 0,
+          "centerErrorPx" : 1,
+          "hit" : true,
+          "latencyMs" : 12.978625,
+          "provider" : "ocr",
+          "x" : 339.5,
+          "y" : 95.99999999999997
+        }
+      ],
+      "sceneSeed" : 17659533654446416872,
+      "target" : {
+        "box" : {
+          "h" : 20,
+          "w" : 113,
+          "x" : 283,
+          "y" : 87
+        },
+        "id" : "button.New Document",
+        "kind" : "button",
+        "label" : "New Document",
+        "ocrQuery" : "New Document",
+        "prompt" : "Click the New Document button"
+      },
+      "theme" : "light"
+    },
+    {
+      "index" : 9,
+      "predictions" : [
+        {
+          "boxErrorPx" : 0,
+          "centerErrorPx" : 21.213,
+          "hit" : true,
+          "latencyMs" : 161.797667,
+          "provider" : "holo",
+          "raw" : "{\"ok\": true, \"x\": 841, \"y\": 261, \"norm_x\": 0.657, \"norm_y\": 0.363, \"preprocess_ms\": 1.96, \"ttft_ms\": 81.14, \"total_ms\": 160.07, \"infer_size\": [728, 392], \"raw\": \"Click(657, 363)\", \"model\": \"mlx-community\/Holo-3.1-0.8B-8bit\"}",
+          "serverTotalMs" : 160.07,
+          "ttftMs" : 81.14,
+          "x" : 841,
+          "y" : 261
+        },
+        {
+          "boxErrorPx" : 95,
+          "centerErrorPx" : 102.122,
+          "hit" : false,
+          "latencyMs" : 595.044,
+          "provider" : "deepseek",
+          "raw" : "C 857 366",
+          "timeToActionMs" : 584.125875,
+          "ttftMs" : 510.840291,
+          "x" : 857,
+          "y" : 366
+        },
+        {
+          "error" : "label 'Cursor speed' not found by OCR",
+          "hit" : false,
+          "latencyMs" : 13.091792,
+          "provider" : "ocr"
+        }
+      ],
+      "sceneSeed" : 11064657849904403925,
+      "target" : {
+        "box" : {
+          "h" : 14,
+          "w" : 200,
+          "x" : 762,
+          "y" : 257
+        },
+        "id" : "slider.Cursor speed",
+        "kind" : "slider",
+        "label" : "Cursor speed",
+        "ocrQuery" : "Cursor speed",
+        "prompt" : "Click the Cursor speed slider"
+      },
+      "theme" : "dark"
+    },
+    {
+      "index" : 10,
+      "predictions" : [
+        {
+          "boxErrorPx" : 88,
+          "centerErrorPx" : 105.201,
+          "hit" : false,
+          "latencyMs" : 154.459042,
+          "provider" : "holo",
+          "raw" : "{\"ok\": true, \"x\": 687, \"y\": 19, \"norm_x\": 0.537, \"norm_y\": 0.027, \"preprocess_ms\": 2.22, \"ttft_ms\": 80.77, \"total_ms\": 152.7, \"infer_size\": [728, 392], \"raw\": \"Click(537, 27)\", \"model\": \"mlx-community\/Holo-3.1-0.8B-8bit\"}",
+          "serverTotalMs" : 152.7,
+          "ttftMs" : 80.77,
+          "x" : 687,
+          "y" : 19
+        },
+        {
+          "boxErrorPx" : 38,
+          "centerErrorPx" : 55.383,
+          "hit" : false,
+          "latencyMs" : 620.172667,
+          "provider" : "deepseek",
+          "raw" : "C 737 32",
+          "timeToActionMs" : 617.383292,
+          "ttftMs" : 557.695875,
+          "x" : 737,
+          "y" : 32
+        },
+        {
+          "error" : "no text label (icon) — OCR cannot ground",
+          "hit" : false,
+          "latencyMs" : 0,
+          "provider" : "ocr"
+        }
+      ],
+      "sceneSeed" : 1368025501988796752,
+      "target" : {
+        "box" : {
+          "h" : 25,
+          "w" : 34,
+          "x" : 775,
+          "y" : 13
+        },
+        "id" : "icon.download",
+        "kind" : "icon",
+        "label" : "download",
+        "prompt" : "Click the download arrow icon in the toolbar"
+      },
+      "theme" : "light"
+    },
+    {
+      "index" : 11,
+      "predictions" : [
+        {
+          "boxErrorPx" : 1,
+          "centerErrorPx" : 58.694,
+          "hit" : false,
+          "latencyMs" : 161.2065,
+          "provider" : "holo",
+          "raw" : "{\"ok\": true, \"x\": 269, \"y\": 288, \"norm_x\": 0.21, \"norm_y\": 0.4, \"preprocess_ms\": 2.1, \"ttft_ms\": 80.47, \"total_ms\": 159.4, \"infer_size\": [728, 392], \"raw\": \"Click(210, 400)\", \"model\": \"mlx-community\/Holo-3.1-0.8B-8bit\"}",
+          "serverTotalMs" : 159.4,
+          "ttftMs" : 80.47,
+          "x" : 269,
+          "y" : 288
+        },
+        {
+          "boxErrorPx" : 0,
+          "centerErrorPx" : 56.009,
+          "hit" : true,
+          "latencyMs" : 691.24525,
+          "provider" : "deepseek",
+          "raw" : "C 271 280",
+          "timeToActionMs" : 679.7235,
+          "ttftMs" : 606.391625,
+          "x" : 271,
+          "y" : 280
+        },
+        {
+          "error" : "label 'Local-only mode' not found by OCR",
+          "hit" : false,
+          "latencyMs" : 12.743625,
+          "provider" : "ocr"
+        }
+      ],
+      "sceneSeed" : 13687102363387602997,
+      "target" : {
+        "box" : {
+          "h" : 16,
+          "w" : 126,
+          "x" : 264,
+          "y" : 271
+        },
+        "id" : "checkbox.Local-only mode",
+        "kind" : "checkbox",
+        "label" : "Local-only mode",
+        "ocrQuery" : "Local-only mode",
+        "prompt" : "Click the checkbox next to Local-only mode"
+      },
+      "theme" : "dark"
+    }
+  ]
+}

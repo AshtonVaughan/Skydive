@@ -1,0 +1,313 @@
+{
+  "avgDurationSec" : 0.001,
+  "benchmark" : "Project Mach — Benchmark D (Real macOS Repeatable Workflows)",
+  "cloudEscalationPct" : 25,
+  "completionPct" : 20,
+  "driver" : "builtin",
+  "localResolutionPct" : 75,
+  "methodology" : [
+    "Fixtures: \/tmp\/mach-workflow-bench only (wiped before\/after). Outcomes verified from files on disk and live app state.",
+    "Driver = mach-bench builtin scripted reference driver (live AX lookups + real CGEvent HID input). It measures stack primitives, NOT an AI planner; do not compare its seconds with OSWorld agent times.",
+    "Input safety: every click requires the topmost on-screen window under the point to belong to the fixture process (or TextEdit for task 3); every keystroke requires the expected app frontmost with the expected window focused.",
+    "durationSec = task wall time including setup and verification. avgDurationSec averages passed tasks only.",
+    "Task 5 uses mach-bench's reference router (shortcut table → local control verbs → live AX label match → Vision OCR → local Holo grounding → cloud) against 20 labelled commands; it does not call MachAgent."
+  ],
+  "permissions" : {
+    "accessibility" : true,
+    "postEvent" : true,
+    "screenCapture" : true
+  },
+  "routing" : [
+    {
+      "command" : "save",
+      "correct" : true,
+      "detail" : "shortcut table",
+      "expected" : "local",
+      "resolveMs" : 0.011,
+      "route" : "local",
+      "tier" : "shortcut"
+    },
+    {
+      "command" : "undo",
+      "correct" : true,
+      "detail" : "shortcut table",
+      "expected" : "local",
+      "resolveMs" : 0,
+      "route" : "local",
+      "tier" : "shortcut"
+    },
+    {
+      "command" : "select all",
+      "correct" : true,
+      "detail" : "shortcut table",
+      "expected" : "local",
+      "resolveMs" : 0,
+      "route" : "local",
+      "tier" : "shortcut"
+    },
+    {
+      "command" : "new tab",
+      "correct" : true,
+      "detail" : "shortcut table",
+      "expected" : "local",
+      "resolveMs" : 0,
+      "route" : "local",
+      "tier" : "shortcut"
+    },
+    {
+      "command" : "find",
+      "correct" : true,
+      "detail" : "shortcut table",
+      "expected" : "local",
+      "resolveMs" : 0,
+      "route" : "local",
+      "tier" : "shortcut"
+    },
+    {
+      "command" : "press escape",
+      "correct" : true,
+      "detail" : "key escape",
+      "expected" : "local",
+      "resolveMs" : 0.003,
+      "route" : "local",
+      "tier" : "shortcut"
+    },
+    {
+      "command" : "scroll down",
+      "correct" : true,
+      "detail" : "scroll gesture",
+      "expected" : "local",
+      "resolveMs" : 0,
+      "route" : "local",
+      "tier" : "control"
+    },
+    {
+      "command" : "scroll up by a page",
+      "correct" : true,
+      "detail" : "scroll gesture",
+      "expected" : "local",
+      "resolveMs" : 0.001,
+      "route" : "local",
+      "tier" : "control"
+    },
+    {
+      "command" : "open TextEdit",
+      "correct" : true,
+      "detail" : "app 'TextEdit' installed",
+      "expected" : "local",
+      "resolveMs" : 3.57,
+      "route" : "local",
+      "tier" : "control"
+    },
+    {
+      "command" : "switch to Finder",
+      "correct" : true,
+      "detail" : "app 'Finder' running",
+      "expected" : "local",
+      "resolveMs" : 0.023,
+      "route" : "local",
+      "tier" : "control"
+    },
+    {
+      "command" : "click Next",
+      "correct" : true,
+      "detail" : "AX 'next'",
+      "expected" : "local",
+      "resolveMs" : 0.747,
+      "route" : "local",
+      "tier" : "ax"
+    },
+    {
+      "command" : "click the Email field",
+      "correct" : true,
+      "detail" : "AX 'email'",
+      "expected" : "local",
+      "resolveMs" : 0.482,
+      "route" : "local",
+      "tier" : "ax"
+    },
+    {
+      "command" : "press the Cancel button",
+      "correct" : true,
+      "detail" : "AX 'cancel'",
+      "expected" : "local",
+      "resolveMs" : 0.39,
+      "route" : "local",
+      "tier" : "ax"
+    },
+    {
+      "command" : "check Subscribe to release notes",
+      "correct" : true,
+      "detail" : "AX 'subscribe to release notes'",
+      "expected" : "local",
+      "resolveMs" : 0.427,
+      "route" : "local",
+      "tier" : "ax"
+    },
+    {
+      "command" : "click Export JSON",
+      "correct" : true,
+      "detail" : "AX 'export json'",
+      "expected" : "local",
+      "resolveMs" : 5.025,
+      "route" : "local",
+      "tier" : "ax"
+    },
+    {
+      "command" : "click the gear icon",
+      "correct" : false,
+      "detail" : "no local AX\/OCR\/Holo resolution for 'gear'",
+      "expected" : "local",
+      "resolveMs" : 338.369,
+      "route" : "cloud",
+      "tier" : "cloud"
+    },
+    {
+      "command" : "summarize this window and email it to my manager",
+      "correct" : true,
+      "detail" : "multi-step \/ open-ended request",
+      "expected" : "cloud",
+      "resolveMs" : 0.009,
+      "route" : "cloud",
+      "tier" : "cloud"
+    },
+    {
+      "command" : "fill this form using my details from last week",
+      "correct" : true,
+      "detail" : "multi-step \/ open-ended request",
+      "expected" : "cloud",
+      "resolveMs" : 0.002,
+      "route" : "cloud",
+      "tier" : "cloud"
+    },
+    {
+      "command" : "book the cheapest flight to Tokyo next Friday",
+      "correct" : true,
+      "detail" : "multi-step \/ open-ended request",
+      "expected" : "cloud",
+      "resolveMs" : 0.002,
+      "route" : "cloud",
+      "tier" : "cloud"
+    },
+    {
+      "command" : "rename every screenshot on my desktop by date",
+      "correct" : true,
+      "detail" : "multi-step \/ open-ended request",
+      "expected" : "cloud",
+      "resolveMs" : 0.002,
+      "route" : "cloud",
+      "tier" : "cloud"
+    }
+  ],
+  "routingAccuracyPct" : 95,
+  "runTag" : "measured",
+  "skydiveOSWorldAvgSec" : 120,
+  "suite" : "D",
+  "tasks" : [
+    {
+      "details" : {
+        "contentType" : "net.daringfireball.markdown"
+      },
+      "durationSec" : 0.001,
+      "id" : 1,
+      "name" : "Native file creation & verification",
+      "status" : "pass",
+      "steps" : [
+        {
+          "ms" : 0.104,
+          "step" : "create-dir"
+        },
+        {
+          "ms" : 0.468,
+          "step" : "write-note"
+        },
+        {
+          "ms" : 0.027,
+          "step" : "verify"
+        }
+      ],
+      "verification" : "folder exists; note content byte-identical; UTType net.daringfireball.markdown"
+    },
+    {
+      "details" : {
+
+      },
+      "durationSec" : 0.077,
+      "error" : "click guard failed at 960,284 — topmost window there belongs to Screenshot pid 14157 layer 24 '' (0.0, 0.0, 1920.0, 1080.0), not the fixture; aborted",
+      "id" : 2,
+      "name" : "Multi-step native form → export JSON",
+      "status" : "fail",
+      "steps" : [
+        {
+          "ms" : 33.599,
+          "step" : "activate"
+        }
+      ],
+      "verification" : ""
+    },
+    {
+      "details" : {
+        "savedBytes" : "44",
+        "textEditWasRunning" : "false"
+      },
+      "durationSec" : 5.108,
+      "id" : 3,
+      "name" : "TextEdit draft & CMD+S save",
+      "status" : "fail",
+      "steps" : [
+        {
+          "ms" : 227.978,
+          "step" : "launch+window"
+        },
+        {
+          "ms" : 765.608,
+          "step" : "type"
+        },
+        {
+          "ms" : 15.705,
+          "step" : "cmd-s"
+        },
+        {
+          "ms" : 3011.378,
+          "step" : "verify-file"
+        },
+        {
+          "ms" : 1013.839,
+          "step" : "verify"
+        }
+      ],
+      "verification" : "draft.txt content mismatch"
+    },
+    {
+      "details" : {
+
+      },
+      "durationSec" : 0.043,
+      "error" : "click guard failed at 965,374 — topmost window there belongs to Screenshot pid 14157 layer 24 '' (0.0, 0.0, 1920.0, 1080.0), not the fixture; aborted",
+      "id" : 4,
+      "name" : "AX + visual target recovery after window move",
+      "status" : "fail",
+      "steps" : [
+
+      ],
+      "verification" : ""
+    },
+    {
+      "details" : {
+        "holoReachable" : "true",
+        "localResolution" : "15\/20",
+        "routingAccuracy" : "19\/20",
+        "tiers" : "ax=5, cloud=5, control=4, shortcut=6"
+      },
+      "durationSec" : 0.518,
+      "id" : 5,
+      "name" : "Local vs cloud routing efficiency (20 commands)",
+      "status" : "fail",
+      "steps" : [
+
+      ],
+      "verification" : "19\/20 routed as labelled; local 15\/20"
+    }
+  ],
+  "timestamp" : "2026-12-15T17:07:13Z"
+}
