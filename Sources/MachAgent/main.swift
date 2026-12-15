@@ -22,7 +22,22 @@ func requireCapture() throws {
     }
 }
 
+/// Launch Services may insert a process serial number before the command.
+/// Only consume it at the start, never inside a prompt or file name.
+struct LaunchRequest {
+    let command: String
+    let options: ArraySlice<String>
+
+    init(_ arguments: [String]) {
+        let args = arguments.drop(while: { $0.hasPrefix("-psn_") })
+        command = args.first ?? "hud"
+        options = args.dropFirst()
+    }
+}
+
 private let usage = """
+mach-agent                 Open the Skydive capsule
+mach-agent --help          List commands
 mach-agent check-perms
 mach-agent overlay-demo [--duration 5]
 mach-agent cursor-demo [--duration <seconds>]
@@ -68,7 +83,8 @@ For semantic commands --push-dashboard logs only. --push-pipeline also writes st
 assist always previews. Repeat --prompt to reuse a session and its tracked controls.
 route, assist and voice keep experience in memory by default. --persist-experience
 writes verified click records, prompts and titles to ~/.cache/project-mach/experience.json.
-hud opens in Teach mode. Observe watches locally. Control, Collaborate and Execute may act.
+The capsule starts in Collaborate and remembers your mode. Teach only guides.
+Observe watches locally. Control, Collaborate and Execute may act. Cmd+, opens Settings.
 Control+Space toggles the HUD. Cmd+D toggles voice. Stop or hiding the HUD cancels the task.
 Choose a mode, model speed and action speed in the menu bar. Live goals yield for 1500 ms
 of physical idle by default. Say or type "continue" to request an earlier target check.
@@ -160,6 +176,9 @@ private func run(_ command: String, _ options: ArraySlice<String>) async throws 
         try checkPerception(device: metalDevice())
         try checkVisionCoordinates()
         try checkExperience()
+        try await checkAppSettings()
+        try await checkHoloHelper()
+        try await checkDesktopApp()
         try checkInputGuard()
         try await checkTakeover()
         try await checkOverlay()
@@ -178,8 +197,9 @@ private func run(_ command: String, _ options: ArraySlice<String>) async throws 
 }
 
 do {
-    let command = CommandLine.arguments.dropFirst().first ?? "--help"
-    let options = CommandLine.arguments.dropFirst(2)
+    let request = LaunchRequest(Array(CommandLine.arguments.dropFirst()))
+    let command = request.command
+    let options = request.options
     if command == "hud" {
         try runHUD(options)
     } else if command == "overlay-demo" {

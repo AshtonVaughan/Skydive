@@ -1,10 +1,19 @@
-# Project Mach
+# Skydive for macOS
 
-*A native macOS computer-use agent for Apple silicon, by Ashton Vaughan.*
+*A native macOS computer-use app for Apple silicon, by Ashton Vaughan.*
 
-A native macOS computer-use agent for the Apple M6 (24 GB). It combines a GPU **reflex layer** (capture → Metal diff → CGEvent in ~2.3 ms) with a **semantic router**: shortcuts → PastForward experience cache → tracked UI → Accessibility → Vision OCR → local Holo-3.1-0.8B → DeepSeek V4.1 Flash cloud. The target to beat is OpenAI Skydive Fastest (178 ms / 322 cpm).
+A native macOS desktop app (`Skydive.app`) for Apple Silicon (M6 24 GB) featuring a top-center translucent cyan-blue floating capsule (`Control+Space`), six-lobed voice orb (`Cmd+D`), 120 Hz glowing cursor + click ripples, retained streaming overlays, deterministic epoch-fenced mouse takeover (`"Waiting for mouse to stop moving"` / double-Escape ≤1 s hard cancel), background-first AX co-presence, and a 6-tier hybrid router (shortcuts → PastForward experience cache → tracked UI → Accessibility → Vision OCR → local Holo-3.1-0.8B MLX 8-bit → DeepSeek V4.1 Flash).
 
-> **Status, 2026-12-16.** The reflex layer is measured and beats Skydive's *reaction* benchmark. Semantic grounding is measured on synthetic held-out scenes (83–92 %, 0.33–0.76 s). **No end-to-end agent task score (OSWorld-style) exists yet.** Speech is built but unmeasured, pending the macOS Speech Recognition permission. See [`docs/CRITICAL-REVIEW.md`](docs/CRITICAL-REVIEW.md).
+## Build & Install `Skydive.app`
+
+```bash
+./scripts/build-app.sh
+open /Applications/Skydive.app
+```
+
+This builds the native release binary, renders the 1024×1024 Retina `AppIcon.icns`, packages and ad-hoc signs `/Applications/Skydive.app`, and opens the floating desktop app in your Dock and Menu Bar. Press `⌘,` inside Skydive to configure Permissions (Screen Recording, Accessibility, Microphone, Speech Recognition), DeepSeek Flash Keychain credentials, Model Speed (Fast / Deep), Mouse Speed (Deliberate / Balanced / Fast / Instant), Operating Mode (`Control` / `Collaborate` / `Teach` / `Observe` / `Execute`), Custom Instructions, and Memory Reset.
+
+> **Status, 2026-12-16.** The reflex layer is measured and beats Skydive's *reaction* benchmark. Semantic grounding is measured on synthetic held-out scenes (83–92 %, 0.33–0.76 s). **No end-to-end agent task score (OSWorld-style) exists yet.** Speech is built inside the signed app bundle; grant Speech Recognition in `Settings` (`⌘,`) to enable live voice benchmarking. See [`docs/CRITICAL-REVIEW.md`](docs/CRITICAL-REVIEW.md).
 
 ## Verified M6 results
 

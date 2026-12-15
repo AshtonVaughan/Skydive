@@ -126,6 +126,16 @@ public actor AdaptiveRouter {
         requests == 0 ? 0 : Double(local) * 100 / Double(requests)
     }
 
+    package func resetMemory() async throws {
+        currentID = nil
+        previousAction = nil
+        requests = 0
+        local = 0
+        experienceHits = 0
+        try cache.clear()
+        await close()
+    }
+
     public func close() async {
         currentID = nil
         trackedGoal = nil
@@ -188,13 +198,16 @@ public actor AdaptiveRouter {
 
     public func route(prompt: String, localOnly: Bool = false, thinking: Bool = false,
                       shareScreen: Bool = false, pushDashboard: Bool = false,
-                      holoMode: GroundingMode = .defaultMode, pushPipeline: Bool = false) async throws -> RouteDecision {
+                      holoMode: GroundingMode = .defaultMode, pushPipeline: Bool = false,
+                      customInstructions: String = "") async throws -> RouteDecision {
         try await decide(prompt: prompt, localOnly: localOnly, thinking: thinking, shareScreen: shareScreen,
-                         pushDashboard: pushDashboard, holoMode: holoMode, pushPipeline: pushPipeline, turn: nil)
+                         pushDashboard: pushDashboard, holoMode: holoMode, pushPipeline: pushPipeline, turn: nil,
+                         customInstructions: customInstructions)
     }
 
     func decide(prompt: String, localOnly: Bool, thinking: Bool, shareScreen: Bool, pushDashboard: Bool,
-                holoMode: GroundingMode, pushPipeline: Bool, turn: GoalTurn?) async throws -> RouteDecision {
+                holoMode: GroundingMode, pushPipeline: Bool, turn: GoalTurn?,
+                customInstructions: String = "") async throws -> RouteDecision {
         let start = MachClock.nowNanos()
         let id = UUID()
         currentID = id
@@ -211,7 +224,8 @@ public actor AdaptiveRouter {
                                 detail: "Literal text entry", context: turn.observation.context)
         } else {
             selected = try await resolve(input, id: id, localOnly: localOnly, thinking: thinking,
-                                         share: shareScreen, push: pushPipeline, mode: holoMode, turn: turn)
+                                         share: shareScreen, push: pushPipeline, mode: holoMode, turn: turn,
+                                         customInstructions: customInstructions)
         }
         try check(id)
         let latency = MachClock.elapsedMs(since: start)
@@ -291,7 +305,8 @@ public actor AdaptiveRouter {
     }
 
     private func resolve(_ prompt: String, id: UUID, localOnly: Bool, thinking: Bool,
-                         share: Bool, push: Bool, mode: GroundingMode, turn: GoalTurn?) async throws -> Proposal {
+                         share: Bool, push: Bool, mode: GroundingMode, turn: GoalTurn?,
+                         customInstructions: String) async throws -> Proposal {
         let labels = Self.labels(for: prompt)
         let scene = turn?.observation
         let context: DesktopContext?
@@ -311,7 +326,8 @@ public actor AdaptiveRouter {
         guard let context else {
             state.invalidate()
             if localOnly { return .unresolved("No focused window available for local resolution") }
-            return try await cloud(prompt, id: id, context: nil, items: [], frame: nil, thinking: thinking)
+            return try await cloud(prompt, id: id, context: nil, items: [], frame: nil,
+                                   thinking: thinking, customInstructions: customInstructions)
         }
 
         if state.observedContext != context { state.invalidate() }
@@ -448,7 +464,8 @@ public actor AdaptiveRouter {
         guard try DesktopStateEngine.frontmost() == context else { throw DesktopStateEngine.Failure.staleWindow }
         if share, let anchor = state.grounded(in: context) { controls.insert(anchor, at: 0) }
         var result = try await cloud(prompt, id: id, context: context, items: share ? controls : [],
-                                     frame: share ? capture?.frame : nil, thinking: thinking)
+                                     frame: share ? capture?.frame : nil, thinking: thinking,
+                                     customInstructions: customInstructions)
         if let capture, share, case .click(let x, let y) = result.action,
            result.object?.role.hasPrefix("AX") != true {
             let point = result.object?.activationPoint ?? CGPoint(x: x, y: y)
@@ -465,7 +482,7 @@ public actor AdaptiveRouter {
 
     private func cloud(_ prompt: String, id: UUID, context: DesktopContext?,
                        items: [TrackedObject], frame: CapturedFrame?, thinking: Bool,
-                       history: [String]? = nil) async throws -> Proposal {
+                       customInstructions: String, history: [String]? = nil) async throws -> Proposal {
         // Keep the object table in this request. A later observation can reuse
         // its integer IDs without redirecting a pending response.
         let objects = Array(items.lazy.filter { !$0.text.isEmpty }.prefix(120))
@@ -485,7 +502,8 @@ public actor AdaptiveRouter {
         }
         try check(id)
         let reply = try await DeepSeekCloudBrain().collect(prompt: prompt, context: structured,
-                                                            crop: crop, thinking: thinking)
+                                                            crop: crop, thinking: thinking,
+                                                            customInstructions: customInstructions)
         try check(id)
         if let context, try DesktopStateEngine.frontmost() != context { throw DesktopStateEngine.Failure.staleWindow }
         let first = reply.actions.first ?? .done

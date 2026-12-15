@@ -1,7 +1,7 @@
 import AppKit
 import QuartzCore
 
-public enum CursorSpeed: String, CaseIterable, Sendable {
+public enum CursorSpeed: String, CaseIterable, Codable, Sendable {
     case deliberate, balanced, fast, instant
 
     public var glideDuration: TimeInterval {

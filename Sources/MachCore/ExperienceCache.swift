@@ -93,6 +93,20 @@ public struct ExperienceCache: Sendable {
         try JSONEncoder().encode(entries.values.filter { !$0.key.appBundleId.hasPrefix("pid:") })
     }
 
+    /// Reset only the learned click records. Settings, credentials, user
+    /// documents and any explicitly exported reports are independent.
+    package mutating func clear() throws {
+        entries.removeAll()
+        dirty = false
+        if let file { try Self.clearStoredRecords(at: file) }
+    }
+
+    package static func clearStoredRecords(at file: URL = defaultURL) throws {
+        if unlink(file.path) != 0, errno != ENOENT {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+    }
+
     public mutating func flush() throws {
         guard let file, dirty else { return }
         try FileManager.default.createDirectory(at: file.deletingLastPathComponent(),

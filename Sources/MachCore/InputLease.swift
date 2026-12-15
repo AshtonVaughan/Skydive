@@ -31,6 +31,7 @@ package final class InputLease: Sendable {
 }
 
 package struct InputRevoked: LocalizedError, Sendable {
+    package init() {}
     package var errorDescription: String? { "Input lease revoked. A fresh observation is required." }
 }
 

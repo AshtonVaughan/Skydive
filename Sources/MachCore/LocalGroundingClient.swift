@@ -105,15 +105,26 @@ public struct LocalGroundingClient: Sendable {
         return data
     }
 
+    package struct Health: Decodable, Sendable {
+        let ok, ready: Bool
+        let activeMemoryGB: Double?
+
+        private enum CodingKeys: String, CodingKey {
+            case ok, ready
+            case activeMemoryGB = "active_memory_gb"
+        }
+    }
+
+    func healthReport() async throws -> Health {
+        var req = try request("health")
+        req.timeoutInterval = 0.75
+        let data = try await send(req)
+        return try JSONDecoder().decode(Health.self, from: data)
+    }
+
     public func health() async -> Bool {
-        struct Status: Decodable { let ok, ready: Bool }
-        do {
-            var req = try request("health")
-            req.timeoutInterval = 0.75
-            let data = try await send(req)
-            let status = try JSONDecoder().decode(Status.self, from: data)
-            return status.ok && status.ready
-        } catch { return false }
+        guard let status = try? await healthReport() else { return false }
+        return status.ok && status.ready
     }
 
     public func ground(prompt: String, frame: CapturedFrame, maxSide: Int = Self.defaultMaxSide,

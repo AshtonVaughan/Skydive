@@ -9,6 +9,7 @@ private final class HUDPanel: NSPanel {
     override var canBecomeMain: Bool { false }
     override var canBecomeKey: Bool { acceptsText }
     private let acceptsText: Bool
+    var openSettings: (() -> Void)?
 
     init(title: String, size: CGSize, acceptsText: Bool = false) {
         self.acceptsText = acceptsText
@@ -29,11 +30,13 @@ private final class HUDPanel: NSPanel {
         sharingType = .none
     }
 
-    // Accessory processes don't get a standard Edit menu.
+    // When a nonactivating panel borrows focus, its app may not own
+    // the system menu bar. Keep the same shortcuts in its field editor.
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         if let editor = firstResponder as? NSTextView, editor.isFieldEditor,
            event.modifierFlags.intersection([.command, .option, .control, .shift]) == .command {
             switch event.charactersIgnoringModifiers?.lowercased() {
+            case ",": openSettings?()
             case "a": editor.selectAll(nil)
             case "x": editor.cut(nil)
             case "c": editor.copy(nil)
@@ -257,6 +260,7 @@ final class SkydiveHUD: NSObject, NSTextFieldDelegate, NSWindowDelegate {
         return NSColor(srgbRed: 0.06, green: 0.14, blue: 0.21, alpha: 0.83)
     }
 
+    var onSettings: (() -> Void)? { didSet { composer.openSettings = onSettings } }
     var onSubmit: ((String) -> Void)?
     var onStop: (() -> Void)?
     var onVoice: (() -> Void)?
@@ -318,7 +322,11 @@ final class SkydiveHUD: NSObject, NSTextFieldDelegate, NSWindowDelegate {
     @objc private func toggleVoice() { onVoice?() }
     @objc private func displaysChanged() { arrange(animated: false) }
 
-    func show(focus: Bool = false) {
+    func show(focus: Bool = false, recenter: Bool = false) {
+        if recenter {
+            position = 0.5
+            display = NSScreen.main
+        }
         visible = true
         compact = false
         display = display ?? NSScreen.main
@@ -369,6 +377,7 @@ final class SkydiveHUD: NSObject, NSTextFieldDelegate, NSWindowDelegate {
     func windowDidBecomeKey(_ notification: Notification) {
         glass.focused = true
         (field.currentEditor() as? NSTextView)?.insertionPointColor = .systemBlue
+        (field.currentEditor() as? NSTextView)?.allowsUndo = true
         updateFrames()
         onFocus?()
     }

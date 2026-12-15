@@ -1,5 +1,5 @@
 import AppKit
-import Carbon.HIToolbox
+import Combine
 import MachCore
 import Synchronization
 
@@ -7,21 +7,25 @@ import Synchronization
 func runHUD(_ arguments: ArraySlice<String>) throws {
     let options = try SemanticOptions(command: "hud", arguments: arguments)
     let app = NSApplication.shared
-    guard app.setActivationPolicy(.accessory) else {
-        throw AgentError("Could not start Mach as a menu bar accessory.")
+    let destinations = DestinationHistory()
+    let bundled = Bundle.main.bundlePath.hasSuffix(".app")
+    // A Finder launch may already have selected the regular policy.
+    let policy: NSApplication.ActivationPolicy = bundled ? .regular : .accessory
+    guard app.activationPolicy() == policy || app.setActivationPolicy(policy) else {
+        throw AgentError("Could not start Skydive.")
     }
-    let controller = FloatingHUD(options: options)
+    let controller = FloatingHUD(options: options, arguments: arguments, destinations: destinations,
+                                 bundled: bundled)
+    controller.installMainMenu()
     app.delegate = controller
     withExtendedLifetime(controller) { app.run() }
 }
 
-private enum HUDMode: String, CaseIterable {
-    case control = "Control", collaborate = "Collaborate", teach = "Teach", observe = "Observe", execute = "Execute"
-
+private extension OperatingMode {
     var hint: String {
         switch self {
         case .control: return "Run one action"
-        case .collaborate: return "Confirm each action"
+        case .collaborate: return "Work together and check sensitive actions"
         case .teach: return "Show instructions only"
         case .observe: return "Watch for changes locally"
         case .execute: return "Run a multi-step goal"
@@ -40,8 +44,22 @@ private final class FloatingHUD: NSObject, NSApplicationDelegate {
     private let hud = SkydiveHUD()
     private let overlay = SkydiveOverlayEngine()
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-    private var mode = HUDMode.teach
-    private var deep: Bool
+    private let destinations: DestinationHistory
+    private let bundled: Bool
+    private let store: AppSettingsStore
+    private let helper = HoloHelper()
+    private var preferences: AppSettings
+    private var observer: AnyCancellable?
+    private var settingsWindow: SkydiveSettingsWindow?
+    private var demo: Task<Void, Never>?
+    private var restoringDemo = false
+    private var restoreAfterUnhide = false
+    private var resettingMemory = false
+    private var quitting = false
+    private var mode: OperatingMode { preferences.mode }
+    private var deep: Bool { preferences.modelSpeed == .deep }
+    private var localOnly: Bool { options.localOnly || preferences.localOnly || mode == .observe }
+    private let automaticThinking: Bool
     private var router = AdaptiveRouter()
     private var gate: NativeInputController?
     private var command: Task<Void, Never>?
@@ -55,15 +73,74 @@ private final class FloatingHUD: NSObject, NSApplicationDelegate {
     private let keys = HUDKeys()
     private var label = ""
 
-    init(options: SemanticOptions) {
+    init(options: SemanticOptions, arguments: ArraySlice<String>, destinations: DestinationHistory, bundled: Bool) {
         self.options = options
-        deep = options.thinking
-        cursor = SkydiveCursorOverlay(cursorSpeed: options.cursorSpeed)
+        self.destinations = destinations
+        self.bundled = bundled
+        let store = AppSettingsStore()
+        self.store = store
+        var current = store.settings
+        // Launch flags are session overrides. Never rewrite saved preferences on startup.
+        if arguments.contains("--cursor-speed") { current.cursorSpeed = options.cursorSpeed }
+        if options.thinking { current.modelSpeed = .deep }
+        automaticThinking = arguments.contains("--thinking-escalation") && options.thinkingEscalation
+        preferences = current
+        cursor = SkydiveCursorOverlay(cursorSpeed: current.cursorSpeed)
         super.init()
     }
 
+    func installMainMenu() {
+        NSApp.mainMenu = SkydiveMenus.main(target: self, settings: #selector(showSettings),
+                                           toggle: #selector(toggle), reset: #selector(resetFromMenu))
+        NSApp.windowsMenu = NSApp.mainMenu?.item(withTitle: "Window")?.submenu
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        cancelDemo()
+        restoreAfterUnhide = false
+        if sender.isHidden { sender.unhide(nil) }
+        showCapsule()
+        return false
+    }
+
+    func applicationWillHide(_ notification: Notification) {
+        restoreAfterUnhide = hud.visible || restoringDemo && demo != nil
+        dismissCapsule()
+    }
+
+    func applicationDidUnhide(_ notification: Notification) {
+        guard restoreAfterUnhide else { return }
+        restoreAfterUnhide = false
+        if settingsWindow?.window?.isVisible == true {
+            hud.show()
+            updateMenu()
+        } else {
+            showCapsule()
+        }
+    }
+
+    private func showCapsule() {
+        hud.show(focus: mode != .observe, recenter: true)
+        if mode == .observe, gate == nil, settingsWindow?.window?.isVisible != true {
+            submit("Observe")
+        }
+        updateMenu()
+    }
+
+    private func dismissCapsule() {
+        stop()
+        folding?.cancel()
+        hud.hide()
+        hud.present("", voice: false, busy: false, compact: false, animated: false)
+        updateMenu()
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+    func applicationSupportsSecureRestorableState(_ app: NSApplication) -> Bool { true }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
-        item.button?.image = NSImage(systemSymbolName: "cursorarrow.rays", accessibilityDescription: "Project Mach")
+        item.button?.image = NSImage(systemSymbolName: "cursorarrow.rays", accessibilityDescription: "Skydive")
+        hud.onSettings = { [weak self] in self?.showSettings() }
         hud.onSubmit = { [weak self] in self?.submit($0) }
         hud.onStop = { [weak self] in self?.stop() }
         hud.onVoice = { [weak self] in self?.toggleVoice() }
@@ -91,8 +168,15 @@ private final class FloatingHUD: NSObject, NSApplicationDelegate {
             source.resume()
             signals.append(source)
         }
-        hud.show()
+        observer = store.$settings.dropFirst().removeDuplicates().sink { [weak self] value in
+            self?.apply(value)
+        }
+        helper.setSuspended(mode == .observe)
+        helper.launchIfNeeded()
+        hud.show(focus: bundled && mode != .observe)
         updateMenu()
+        if let message = store.saveError { feedback(message) }
+        else if mode == .observe { submit("Observe") }
         let windows = hud.panels + [item.button?.window].compactMap { $0 }
         ScreenCapturePipeline.setOverlayWindowIDs(Set(windows.compactMap { window in
             window.windowNumber > 0 ? CGWindowID(exactly: window.windowNumber) : nil
@@ -100,7 +184,12 @@ private final class FloatingHUD: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        quitting = true
+        observer?.cancel()
+        helper.shutdown()
+        settingsWindow?.close()
         stop()
+        folding?.cancel()
         cursor.close()
         overlay.close()
         hud.close()
@@ -126,59 +215,159 @@ private final class FloatingHUD: NSObject, NSApplicationDelegate {
             menu.addItem(.separator())
             menu.addItem(.sectionHeader(title: text))
         }
-        _ = entry(hud.visible ? "Hide Mach     ⌃Space" : "Show Mach     ⌃Space", #selector(toggle))
+        let show = entry(hud.visible ? "Hide Skydive" : "Show Skydive", #selector(toggle))
+        show.keyEquivalent = " "
+        show.keyEquivalentModifierMask = .control
+        let settings = entry("Settings…", #selector(showSettings))
+        settings.keyEquivalent = ","
         _ = entry(speech == nil ? "Start voice     ⌘D" : "End voice     ⌘D", #selector(toggleVoice),
                   enabled: mode != .observe)
-        _ = entry("Stop", #selector(stop))
+        _ = entry("Stop", #selector(stop), enabled: gate != nil || speech != nil || demo != nil)
         _ = entry("Clear annotations", #selector(clear))
         heading("Mode")
-        for (index, value) in HUDMode.allCases.enumerated() {
+        for (index, value) in OperatingMode.allCases.enumerated() {
             entry(value.rawValue, #selector(selectMode), tag: index, selected: mode == value).toolTip = value.hint
         }
         heading("Model speed")
-        _ = entry("Default", #selector(selectModel), selected: !deep, enabled: gate == nil)
+        _ = entry("Fast", #selector(selectModel), selected: !deep, enabled: gate == nil)
         _ = entry("Deep", #selector(selectModel), tag: 1, selected: deep, enabled: gate == nil)
-        heading("Action speed")
+        _ = entry("Local-Only Mode", #selector(toggleLocal), selected: localOnly,
+                  enabled: !options.localOnly && mode != .observe)
+        heading("Cursor Speed")
         for (index, speed) in CursorSpeed.allCases.enumerated() {
             let title = "\(speed.rawValue.capitalized)  ·  \(Int((speed.glideDuration * 1000).rounded())) ms"
             _ = entry(title, #selector(selectSpeed), tag: index, selected: cursor.cursorSpeed == speed, enabled: gate == nil)
         }
         menu.addItem(.separator())
-        menu.addItem(withTitle: "Quit Mach", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        _ = entry("Cursor Demo", #selector(cursorPreview), enabled: gate == nil && demo == nil)
+        _ = entry("Overlay Demo", #selector(overlayPreview), enabled: gate == nil && demo == nil)
+        _ = entry("Reset Memory", #selector(resetFromMenu), enabled: !resettingMemory)
+        menu.addItem(.separator())
+        menu.addItem(withTitle: "Quit Skydive", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         item.menu = menu
-        item.button?.toolTip = "Mach · \(mode.rawValue) · \(mode.hint)"
+        item.button?.toolTip = "Skydive · \(mode.rawValue) · \(mode.hint)"
         keys.setVisible(hud.visible)
     }
 
     @objc private func selectModel(_ sender: NSMenuItem) {
         guard gate == nil else { return }
-        deep = sender.tag == 1
-        updateMenu()
+        store.settings.modelSpeed = sender.tag == 1 ? .deep : .fast
     }
 
     @objc private func selectSpeed(_ sender: NSMenuItem) {
         guard gate == nil else { return }
-        cursor.cursorSpeed = CursorSpeed.allCases[sender.tag]
-        updateMenu()
+        store.settings.cursorSpeed = CursorSpeed.allCases[sender.tag]
     }
 
     @objc private func selectMode(_ sender: NSMenuItem) {
-        stop()
-        mode = HUDMode.allCases[sender.tag]
-        hud.show()
+        store.settings.mode = OperatingMode.allCases[sender.tag]
+    }
+
+    @objc private func toggleLocal() {
+        guard !options.localOnly, mode != .observe else { return }
+        store.settings.localOnly.toggle()
+    }
+
+    private func apply(_ value: AppSettings) {
+        let changedMode = mode != value.mode
+        if changedMode || preferences.localOnly != value.localOnly {
+            stop()
+        }
+        preferences = value
+        cursor.cursorSpeed = value.cursorSpeed
+        helper.setSuspended(mode == .observe)
+        if changedMode {
+            hud.show()
+            if mode == .observe {
+                if settingsWindow?.window?.isVisible != true { submit("Observe") }
+            } else { feedback("\(mode.rawValue) · \(mode.hint)") }
+        }
         updateMenu()
-        if mode == .observe { submit("Observe") }
-        else { feedback("\(mode.rawValue) · \(mode.hint)") }
+    }
+
+    @objc private func showSettings() {
+        if gate != nil || speech != nil { stop() }
+        cancelDemo()
+        hud.releaseEditor()
+        if settingsWindow == nil {
+            let window = SkydiveSettingsWindow(store: store, helper: helper, forceLocalOnly: options.localOnly) { [weak self] in
+                try await self?.resetMemory()
+            }
+            window.onClose = { [weak self] in
+                Task { @MainActor in
+                    guard let self, !self.quitting, self.mode == .observe, self.gate == nil,
+                          self.hud.visible, self.settingsWindow?.window?.isVisible != true else { return }
+                    self.submit("Observe")
+                }
+            }
+            settingsWindow = window
+        }
+        settingsWindow?.present()
+    }
+
+    @objc private func resetFromMenu() {
+        Task {
+            do { try await resetMemory() }
+            catch { feedback("Couldn’t clear memory. " + error.localizedDescription) }
+        }
+    }
+
+    private func resetMemory() async throws {
+        guard !resettingMemory else { throw AgentError("Memory reset in progress.") }
+        resettingMemory = true
+        defer { resettingMemory = false; updateMenu() }
+        let previous = router
+        let active = command
+        stop()
+        await active?.value
+        try await previous.resetMemory()
+        try ExperienceCache.clearStoredRecords()
+        if !hud.visible { hud.show() }
+        feedback("Memory cleared ✓")
+    }
+
+    @objc private func cursorPreview() { runDemo(annotations: false) }
+    @objc private func overlayPreview() { runDemo(annotations: true) }
+
+    private func runDemo(annotations: Bool) {
+        guard gate == nil, demo == nil else { return }
+        stopVoice()
+        clear()
+        folding?.cancel()
+        restoringDemo = hud.visible
+        hud.releaseEditor()
+        hud.hide()
+        demo = Task { @MainActor in
+            do {
+                if annotations { try await playOverlayDemo() }
+                else { try await cursorDemo([]) }
+            } catch is CancellationError { return }
+            catch { feedback(error.localizedDescription) }
+            guard !Task.isCancelled else { return }
+            demo = nil
+            if restoringDemo { hud.show() }
+            updateMenu()
+        }
+        updateMenu()
+    }
+
+    private func cancelDemo() {
+        guard let demo else { return }
+        demo.cancel()
+        self.demo = nil
+        if restoringDemo { hud.show() }
+        updateMenu()
     }
 
     @objc private func toggle() {
-        if hud.visible {
-            stop()
-            hud.hide()
+        if demo == nil && hud.visible && !NSApp.isHidden {
+            dismissCapsule()
         } else {
-            hud.show(focus: true)
+            cancelDemo()
+            restoreAfterUnhide = false
+            if NSApp.isHidden { NSApp.unhide(nil) }
+            showCapsule()
         }
-        updateMenu()
     }
 
     @objc private func clear() {
@@ -188,7 +377,9 @@ private final class FloatingHUD: NSObject, NSApplicationDelegate {
     }
 
     @objc private func stop() {
+        let wasActive = gate != nil || speech != nil || demo != nil
         gate?.abort()
+        cancelDemo()
         command?.cancel()
         pending?.finish()
         if pending != nil { hud.releaseEditor(clearDraft: true) }
@@ -200,8 +391,9 @@ private final class FloatingHUD: NSObject, NSApplicationDelegate {
         hud.releaseEditor()
         let previous = router
         router = AdaptiveRouter()
-        Task { await previous.close() }
-        feedback("Stopped")
+        // A reset awaits the old command and closes its router itself.
+        if !resettingMemory { Task { await previous.close() } }
+        if wasActive && !quitting { feedback("Stopped") }
     }
 
     private func reset() {
@@ -289,7 +481,7 @@ private final class FloatingHUD: NSObject, NSApplicationDelegate {
     private func submit(_ raw: String) {
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         let verb = text.lowercased().trimmingCharacters(in: .punctuationCharacters)
-        guard !text.isEmpty else { return }
+        guard !text.isEmpty, !resettingMemory, demo == nil else { return }
         if ["stop", "cancel", "abort"].contains(verb) { stop(); return }
         if overlay.handleCommand(text) { return }
         if let pending {
@@ -309,9 +501,10 @@ private final class FloatingHUD: NSObject, NSApplicationDelegate {
             return
         }
         hud.releaseEditor()
-        let owner = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        let target = destinations.destination()
         let live = mode.canAct && cursor.cursorSpeed != .instant
         let input = NativeInputController(overlay: live ? cursor : nil)
+        let lease = input.lease()
         gate = input
         voiceGate.withLock { $0.1 = input }
         hud.updateFrames()
@@ -325,12 +518,20 @@ private final class FloatingHUD: NSObject, NSApplicationDelegate {
                 if self.gate === input {
                     if input.aborted { self.stop() }
                     else {
+                        let refocus = self.preferences.keepFocus && !input.yielded && mode != .observe
                         self.reset()
                         self.feedback(final)
+                        if refocus && self.hud.visible { self.hud.expand() }
                     }
                 }
             }
             do {
+                if mode.canAct {
+                    try input.startMonitoring()
+                    self.watch(input)
+                }
+                let owner = try await self.destinations.restore(target, input: input, lease: lease)
+                guard self.gate === input, input.valid(lease) else { throw InputRevoked() }
                 switch mode {
                 case .observe:
                     try await observeLocally { [weak self] change in
@@ -338,9 +539,10 @@ private final class FloatingHUD: NSObject, NSApplicationDelegate {
                         self.feedback(change, fold: true)
                     }
                 case .teach:
-                    let result = try await router.route(prompt: text, localOnly: self.options.localOnly,
+                    let result = try await router.route(prompt: text, localOnly: self.localOnly,
                         thinking: self.deep, shareScreen: self.options.share, pushDashboard: self.options.push,
-                        holoMode: self.options.holoMode, pushPipeline: self.options.pushPipeline)
+                        holoMode: self.options.holoMode, pushPipeline: self.options.pushPipeline,
+                        customInstructions: self.preferences.customInstructions)
                     try Task.checkCancellation()
                     guard self.gate === input, NSWorkspace.shared.frontmostApplication?.processIdentifier == owner else {
                         throw AgentError("The frontmost app changed. Ask again.")
@@ -348,11 +550,9 @@ private final class FloatingHUD: NSObject, NSApplicationDelegate {
                     self.guide(result)
                     final = String(format: "%@ · %.1f ms", result.tier.rawValue.capitalized, result.latencyMs)
                 case .control, .collaborate, .execute:
-                    guard let owner, owner != getpid(), !self.hud.hasFocus else {
+                    guard owner != getpid(), !self.hud.hasFocus else {
                         throw AgentError("Choose a destination app before starting.")
                     }
-                    try input.startMonitoring()
-                    self.watch(input)
                     final = try await self.run(text, input: input, owner: owner, router: router)
                 }
             } catch {
@@ -379,7 +579,10 @@ private final class FloatingHUD: NSObject, NSApplicationDelegate {
         var config = options.configuration
         config.execute = true
         config.cursorSpeed = cursor.cursorSpeed
+        config.localOnly = localOnly
+        config.customInstructions = preferences.customInstructions
         config.thinking = deep
+        config.thinkingEscalation = automaticThinking || deep
         config.initialOwner = owner
         if mode == .control { config.maxSteps = 1 }
         config.onStatus = { [weak self] status in
@@ -391,6 +594,7 @@ private final class FloatingHUD: NSObject, NSApplicationDelegate {
         }
         if mode == .collaborate {
             config.onApproval = { [weak self] action in
+                guard CollaborationReview.requiresConfirmation(action) else { return true }
                 let response = await self?.ask("\(action)\nContinue?", input: input)
                 return ["yes", "continue", "confirm"].contains(response?.lowercased()
                     .trimmingCharacters(in: .punctuationCharacters) ?? "")

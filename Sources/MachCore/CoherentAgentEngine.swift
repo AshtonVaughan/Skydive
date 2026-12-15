@@ -7,6 +7,7 @@ package struct GoalConfiguration: Sendable {
     package var localOnly = false
     package var thinkingEscalation = true
     package var thinking = false
+    package var customInstructions = ""
     package var windowTitle: String?
     package var mode = GroundingMode.defaultMode
     package var pushDashboard = false
@@ -143,6 +144,31 @@ private struct Turn {
     var totalMs: Double?
     var detail: String?
     var metadataOnly = false
+
+    func intent(in snapshot: UniversalAppObserver.Snapshot) -> String {
+        let title: String?
+        if case .element(let id) = action {
+            title = snapshot.element(id)?.label
+        } else if let label = decision?.targetLabel {
+            title = label
+        } else if let point = action.primaryPoint {
+            title = (snapshot.elements + snapshot.ocr).first { $0.frame.contains(point) && !$0.label.isEmpty }?.label
+        } else { title = nil }
+        let target = title.flatMap { $0.isEmpty ? nil : String($0.prefix(60)) } ?? "control"
+        switch action {
+        case .element, .click: return "Clicking " + target
+        case .doubleClick: return "Double-clicking " + target
+        case .rightClick: return "Right-clicking " + target
+        case .open(let name): return "Opening " + name
+        case .type: return "Typing…"
+        case .shortcut(let keys): return "Pressing " + keys
+        case .drag: return "Dragging " + target
+        case .scroll, .scrollAt: return "Scrolling…"
+        case .wait: return "Waiting…"
+        case .ask: return "Checking value…"
+        default: return "Working"
+        }
+    }
 }
 
 /// A single task owns the session and its observation lease. Concurrent goals
@@ -404,6 +430,9 @@ package final class CoherentAgentEngine {
                     outcome = "Repeated ineffective action suppressed"
                     return .noProgress
                 }
+                let intent = turn.intent(in: before.snapshot)
+                await options.onStatus?(intent)
+                try check()
                 var answer: String?
                 if case let .ask(id, question) = turn.action {
                     guard let ask = options.onQuestion else {
@@ -437,8 +466,7 @@ package final class CoherentAgentEngine {
                     }
                     answer = value
                 } else if let approve = options.onApproval, !turn.action.isWait {
-                    let summary = turn.action.safeDescription
-                    guard try await revocable(stepLease, { await approve(summary) }) else {
+                    guard try await revocable(stepLease, { await approve(intent) }) else {
                         outcome = "Declined"
                         return .unresolved
                     }
@@ -571,13 +599,15 @@ package final class CoherentAgentEngine {
         planning = true
         requesting = (model, reason)
         try check()
-        input.showIntent(memory.stuck ? "Replanning…" : (model.thinkingEnabled ? "Planning…" : "Checking progress…"),
-                         under: proposal)
+        let status = memory.stuck ? "Replanning…" : (model.thinkingEnabled ? "Planning…" : "Checking progress…")
+        input.showIntent(status, under: proposal)
+        await options.onStatus?(status)
+        try check()
         let context = StructuredDesktopContext(objective: memory.objective, application: snapshot.appName,
             window: snapshot.windowTitle, observationId: UUID().uuidString, visibleElements: observed.plannerElements)
         let json = try memory.stateJSON(snapshot: snapshot, reason: reason ?? "Next step")
         let reply = try await DeepSeekCloudBrain().plan(prompt: memory.objective, context: context, crop: observed.crop,
-                                                        model: model, stateJSON: json)
+            model: model, stateJSON: json, customInstructions: options.customInstructions)
         try check()
         guard try DesktopStateEngine.frontmostOrDesktop() == observed.context else {
             throw DesktopStateEngine.Failure.staleWindow

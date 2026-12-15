@@ -1,0 +1,535 @@
+import AppKit
+import AVFoundation
+import MachCore
+import Speech
+import SwiftUI
+
+/// Keep one window, and only the currently visible pane. Closing the window
+/// tears down its refresh tasks and discards any unsaved secure field.
+@MainActor
+final class SkydiveSettingsWindow: NSWindowController, NSWindowDelegate, NSToolbarDelegate {
+    private enum Pane: String, CaseIterable {
+        case permissions = "Permissions"
+        case controls = "Controls"
+        case memory = "Memory"
+        case models = "Models"
+
+        var identifier: NSToolbarItem.Identifier { .init(rawValue) }
+        var symbol: String {
+            switch self {
+            case .permissions: "hand.raised"
+            case .controls: "slider.horizontal.3"
+            case .memory: "text.bubble"
+            case .models: "cpu"
+            }
+        }
+
+        var height: CGFloat {
+            switch self {
+            case .permissions: 374
+            case .controls: 506
+            case .memory: 358
+            case .models: 312
+            }
+        }
+    }
+
+    var onClose: (() -> Void)?
+    private let forceLocalOnly: Bool
+    private let store: AppSettingsStore
+    private let helper: HoloHelper
+    private let resetMemory: @MainActor () async throws -> Void
+    private var selected: Pane = .permissions
+
+    init(store: AppSettingsStore, helper: HoloHelper, forceLocalOnly: Bool = false,
+         resetMemory: @escaping @MainActor () async throws -> Void) {
+        self.forceLocalOnly = forceLocalOnly
+        self.store = store
+        self.helper = helper
+        self.resetMemory = resetMemory
+        let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 568, height: Pane.permissions.height),
+                              styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: true)
+        super.init(window: window)
+        window.title = "Skydive Settings"
+        window.isReleasedWhenClosed = false
+        window.isRestorable = false
+        window.tabbingMode = .disallowed
+        window.sharingType = .none
+        window.delegate = self
+        let toolbar = NSToolbar(identifier: "Skydive.Settings")
+        toolbar.delegate = self
+        toolbar.displayMode = .iconAndLabel
+        toolbar.allowsDisplayModeCustomization = false
+        window.toolbarStyle = .preference
+        window.toolbar = toolbar
+        toolbar.selectedItemIdentifier = selected.identifier
+        window.center()
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    func present() {
+        guard let window else { return }
+        if !window.isVisible || window.contentView == nil { loadPane() }
+        if window.isMiniaturized { window.deminiaturize(nil) }
+        NSApp.activate()
+        window.makeKeyAndOrderFront(nil)
+        ScreenCapturePipeline.overlayWindowsDidChange()
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        window?.contentView = nil
+        ScreenCapturePipeline.overlayWindowsDidChange()
+        onClose?()
+    }
+
+    func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        Pane.allCases.map(\.identifier)
+    }
+
+    func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        toolbarDefaultItemIdentifiers(toolbar)
+    }
+
+    func toolbarSelectableItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        toolbarDefaultItemIdentifiers(toolbar)
+    }
+
+    func toolbar(_ toolbar: NSToolbar, itemForItemIdentifier identifier: NSToolbarItem.Identifier,
+                 willBeInsertedIntoToolbar flag: Bool) -> NSToolbarItem? {
+        guard let pane = Pane(rawValue: identifier.rawValue) else { return nil }
+        let item = NSToolbarItem(itemIdentifier: identifier)
+        item.label = pane.rawValue
+        item.image = NSImage(systemSymbolName: pane.symbol, accessibilityDescription: pane.rawValue)
+        item.target = self
+        item.action = #selector(selectPane(_:))
+        return item
+    }
+
+    @objc private func selectPane(_ sender: NSToolbarItem) {
+        guard let pane = Pane(rawValue: sender.itemIdentifier.rawValue), pane != selected else { return }
+        selected = pane
+        loadPane()
+    }
+
+    private func loadPane() {
+        guard let window else { return }
+        let host = NSHostingView(rootView: contents)
+        host.sizingOptions = []
+        var frame = window.frame
+        let height = window.frameRect(forContentRect: CGRect(x: 0, y: 0, width: 568, height: selected.height)).height
+        frame.origin.y = frame.maxY - height
+        frame.size.height = height
+        window.contentView = host
+        window.setFrame(window.constrainFrameRect(frame, to: window.screen), display: true,
+                        animate: window.isVisible && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
+    }
+
+    @ViewBuilder private var contents: some View {
+        switch selected {
+        case .permissions: PermissionSettings()
+        case .controls: ControlSettings(store: store, forceLocalOnly: forceLocalOnly)
+        case .memory: MemorySettings(store: store, reset: resetMemory)
+        case .models: ModelSettings(store: store, helper: helper)
+        }
+    }
+}
+
+private struct SettingStatus: View {
+    let text: String
+    let granted: Bool
+
+    var body: some View {
+        HStack(spacing: 5) {
+            Image(systemName: granted ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
+                .foregroundStyle(granted ? Color.green : .orange)
+                .accessibilityHidden(true)
+            Text(text).foregroundStyle(.secondary)
+        }
+        .font(.callout)
+        .fixedSize()
+    }
+}
+
+private struct PermissionSettings: View {
+    private enum Permission: String, CaseIterable {
+        case screen = "Screen Recording"
+        case access = "Accessibility"
+        case microphone = "Microphone"
+        case speech = "Speech Recognition"
+
+        var pane: String {
+            switch self {
+            case .screen: "ScreenCapture"
+            case .access: "Accessibility"
+            case .microphone: "Microphone"
+            case .speech: "SpeechRecognition"
+            }
+        }
+
+        var symbol: String {
+            switch self {
+            case .screen: "display"
+            case .access: "accessibility"
+            case .microphone: "mic"
+            case .speech: "waveform"
+            }
+        }
+
+        var accessState: AccessState {
+            switch self {
+            case .screen: return CGPreflightScreenCaptureAccess() ? .allowed : .missing
+            case .access: return AXIsProcessTrusted() ? .allowed : .missing
+            case .microphone:
+                switch AVCaptureDevice.authorizationStatus(for: .audio) {
+                case .authorized: return .allowed
+                case .notDetermined: return .requestable
+                default: return .missing
+                }
+            case .speech:
+                switch SFSpeechRecognizer.authorizationStatus() {
+                case .authorized: return .allowed
+                case .notDetermined: return .requestable
+                default: return .missing
+                }
+            }
+        }
+    }
+
+    private enum AccessState: String {
+        case allowed = "Allowed"
+        case missing = "Not allowed"
+        case requestable = "Not requested"
+    }
+
+    @State private var states = Self.currentPermissions()
+    @State private var requesting = false
+    @State private var issue: String?
+
+    private static func currentPermissions() -> [Permission: AccessState] {
+        Dictionary(uniqueKeysWithValues: Permission.allCases.map { ($0, $0.accessState) })
+    }
+
+    var body: some View {
+        Form {
+            Section {
+                permission(.screen)
+                permission(.access)
+            } header: {
+                Text("Desktop control")
+            } footer: {
+                Text("Skydive uses the screen to locate controls and Accessibility to interact with apps.")
+            }
+
+            Section {
+                permission(.microphone)
+                permission(.speech)
+            } header: {
+                Text("Voice input")
+            } footer: {
+                Text("Voice commands are recognized on this Mac. You can always type instead.")
+            }
+            if let issue { Text(issue).foregroundStyle(.red) }
+        }
+        .formStyle(.grouped)
+        .task {
+            while !Task.isCancelled {
+                refresh()
+                try? await Task.sleep(for: .seconds(2))
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in refresh() }
+    }
+
+    private func refresh() {
+        let latest = Self.currentPermissions()
+        if latest != states { states = latest }
+    }
+
+    private func permission(_ item: Permission) -> some View {
+        let state = states[item] ?? .missing
+        return HStack(spacing: 12) {
+            Image(systemName: item.symbol).frame(width: 20).foregroundStyle(Color.accentColor)
+                .accessibilityHidden(true)
+            Text(item.rawValue)
+            Spacer()
+            SettingStatus(text: state.rawValue, granted: state == .allowed)
+            Button {
+                issue = nil
+                if state == .requestable {
+                    request(item)
+                } else if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_" + item.pane),
+                          !NSWorkspace.shared.open(url) {
+                    issue = "Open Privacy & Security in System Settings to manage access."
+                }
+            } label: {
+                Text(state == .requestable ? "Request" : "Open Settings…").frame(width: 108)
+            }
+            .accessibilityLabel("\(state == .requestable ? "Request" : "Manage") \(item.rawValue) access")
+            .disabled(requesting)
+        }
+        .frame(minHeight: 30)
+    }
+
+    private func request(_ item: Permission) {
+        let key = item == .speech ? "NSSpeechRecognitionUsageDescription" : "NSMicrophoneUsageDescription"
+        guard let usage = Bundle.main.object(forInfoDictionaryKey: key) as? String,
+              !usage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            issue = "Open Skydive.app to request \(item.rawValue) access."
+            return
+        }
+        requesting = true
+        Task {
+            if item == .speech {
+                _ = await withCheckedContinuation { continuation in
+                    SFSpeechRecognizer.requestAuthorization { @Sendable status in
+                        continuation.resume(returning: status)
+                    }
+                }
+            } else {
+                _ = await AVCaptureDevice.requestAccess(for: .audio)
+            }
+            requesting = false
+            refresh()
+        }
+    }
+}
+
+private struct ControlSettings: View {
+    @ObservedObject var store: AppSettingsStore
+    let forceLocalOnly: Bool
+    private var localRequired: Bool { forceLocalOnly || store.settings.mode == .observe }
+    private var offline: Bool { localRequired || store.settings.localOnly }
+
+    private var hint: String {
+        switch store.settings.mode {
+        case .control: "Run a single instruction at a time."
+        case .collaborate: "Work together and confirm sensitive actions."
+        case .teach: "Show instructions and highlights while you do the work."
+        case .observe: "Watch for changes locally with no cloud calls or input."
+        case .execute: "Run a sequence of actions and check the results."
+        }
+    }
+
+    var body: some View {
+        Form {
+            Section("Operating mode") {
+                VStack(alignment: .leading, spacing: 8) {
+                    Picker("Operating mode", selection: $store.settings.mode) {
+                        ForEach(OperatingMode.allCases, id: \.self) { mode in Text(mode.rawValue).tag(mode) }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .frame(maxWidth: .infinity)
+                    Text(hint).font(.callout).foregroundStyle(.secondary)
+                }
+            }
+            Section {
+                Picker("Model speed", selection: $store.settings.modelSpeed) {
+                    ForEach(ModelSpeed.allCases, id: \.self) { speed in Text(speed.rawValue).tag(speed) }
+                }
+                .pickerStyle(.segmented)
+                .disabled(offline)
+                .help("Fast answers directly. Deep gives DeepSeek Flash more time to think.")
+                Picker("Action speed", selection: $store.settings.cursorSpeed) {
+                    ForEach(CursorSpeed.allCases, id: \.self) { speed in
+                        Text("\(speed.rawValue.capitalized) · \(Int((speed.glideDuration * 1000).rounded())) ms").tag(speed)
+                    }
+                }
+                Toggle("Keep Focus in Skydive", isOn: $store.settings.keepFocus)
+                    .help("Return the insertion point to the capsule after each task.")
+                Toggle("Local-Only Mode", isOn: localRequired ? .constant(true) : $store.settings.localOnly)
+                    .disabled(localRequired)
+            } footer: {
+                Text(offline
+                     ? "Cloud requests are off. Skydive uses local controls and on-device recognition."
+                     : "Planning may send the active window, visible text and custom instructions to DeepSeek Flash.")
+            }
+            .toggleStyle(.switch)
+            Section("Keyboard shortcuts") {
+                shortcut("Toggle capsule", "⌃Space")
+                shortcut("Toggle voice", "⌘D")
+                shortcut("Hard stop", "Esc ×2")
+            }
+            if let error = store.saveError { Text(error).foregroundStyle(.red) }
+        }
+        .formStyle(.grouped)
+    }
+
+    private func shortcut(_ label: String, _ shortcut: String) -> some View {
+        LabeledContent(label) {
+            Text(shortcut).font(.callout.weight(.medium)).foregroundStyle(.primary)
+                .padding(.vertical, 2).padding(.horizontal, 7)
+                .background(.quaternary, in: RoundedRectangle(cornerRadius: 5))
+        }
+    }
+}
+
+private struct MemorySettings: View {
+    @ObservedObject var store: AppSettingsStore
+    let reset: @MainActor () async throws -> Void
+    @State private var resetting = false
+    @State private var result: String?
+
+    var body: some View {
+        Form {
+            Section {
+                TextEditor(text: $store.settings.customInstructions)
+                    .scrollContentBackground(.hidden)
+                    .frame(height: 112)
+                    .overlay(alignment: .topLeading) {
+                        if store.settings.customInstructions.isEmpty {
+                            Text("For example, prefer keyboard shortcuts when available.")
+                                .foregroundStyle(.tertiary)
+                                .padding(.leading, 5)
+                                .allowsHitTesting(false)
+                                .accessibilityHidden(true)
+                        }
+                    }
+                    .accessibilityLabel("Custom instructions")
+            } header: {
+                Text("Custom instructions")
+            } footer: {
+                Text("These preferences accompany requests to DeepSeek Flash. Leave out passwords and private keys.")
+            }
+            Section("Memory") {
+                HStack {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(result ?? "Learned actions")
+                        Text("Clear past actions and the active session. Settings stay the same.")
+                            .font(.callout).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("Reset Memory", role: .destructive) {
+                        resetting = true
+                        result = nil
+                        Task {
+                            defer { resetting = false }
+                            do {
+                                try await reset()
+                                result = "Memory cleared ✓"
+                            } catch {
+                                result = error.localizedDescription
+                            }
+                        }
+                    }
+                    .disabled(resetting)
+                }
+            }
+            if let error = store.saveError { Text(error).foregroundStyle(.red) }
+        }
+        .formStyle(.grouped)
+    }
+}
+
+private struct ModelSettings: View {
+    @ObservedObject var store: AppSettingsStore
+    @ObservedObject var helper: HoloHelper
+    @State private var configured: Bool?
+    @State private var saving = false
+    @State private var key = ""
+    @State private var issue: String?
+
+    var body: some View {
+        Form {
+            Section {
+                LabeledContent("API key") {
+                    if let configured {
+                        SettingStatus(text: configured ? "Configured in Keychain" : "Not set", granted: configured)
+                    } else {
+                        Text("Checking…")
+                    }
+                }
+                HStack(spacing: 12) {
+                    KeyEntry(text: $key, placeholder: configured == true ? "Enter a replacement key" : "Enter your API key")
+                        .disabled(saving)
+                    Button("Save to Keychain", action: save)
+                        .disabled(saving || key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+                if let issue { Text(issue).foregroundStyle(.red) }
+            } header: {
+                Text("DeepSeek Flash")
+            } footer: {
+                Text("Only macOS Keychain stores your key. Local-Only Mode works without one.")
+            }
+            Section {
+                HStack {
+                    Text("Holo-3.1-0.8B MLX 8-bit")
+                    Spacer()
+                    if helper.status.hasPrefix("Online") || helper.status == "Offline" {
+                        SettingStatus(text: helper.status, granted: helper.status.hasPrefix("Online"))
+                    } else {
+                        Text(helper.status).font(.callout).foregroundStyle(.secondary)
+                    }
+                    if store.settings.mode != .observe && (helper.canStart || helper.canRestart) {
+                        Button(helper.canRestart ? "Restart" : "Start") { helper.startOrRestart() }
+                    }
+                }
+            } header: {
+                Text("Local model")
+            } footer: {
+                Text("Holo uses the GPU on this Mac to locate controls in a window.")
+            }
+        }
+        .formStyle(.grouped)
+        .task {
+            let available = await Task.detached(priority: .utility) { DeepSeekKeychain.isConfigured() }.value
+            if !Task.isCancelled && !saving { configured = available }
+        }
+        .task(id: store.settings.mode) {
+            guard store.settings.mode != .observe else { return }
+            while !Task.isCancelled {
+                helper.refresh()
+                try? await Task.sleep(for: .seconds(4))
+            }
+        }
+    }
+
+    private func save() {
+        let secret = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !saving, !secret.isEmpty else { return }
+        saving = true
+        issue = nil
+        key = ""
+        Task {
+            defer { saving = false }
+            do {
+                try await Task.detached(priority: .userInitiated) { try DeepSeekKeychain.save(secret) }.value
+                configured = true
+            } catch {
+                issue = error.localizedDescription
+            }
+        }
+    }
+}
+
+private struct KeyEntry: NSViewRepresentable {
+    @Binding var text: String
+    let placeholder: String
+
+    final class Coordinator: NSObject, NSTextFieldDelegate {
+        var value: Binding<String>
+        init(_ value: Binding<String>) { self.value = value }
+
+        func controlTextDidChange(_ notification: Notification) {
+            if let field = notification.object as? NSSecureTextField { value.wrappedValue = field.stringValue }
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator($text) }
+
+    func makeNSView(context: Context) -> NSSecureTextField {
+        let field = NSSecureTextField()
+        field.setAccessibilityLabel("DeepSeek Flash API key")
+        field.delegate = context.coordinator
+        field.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        return field
+    }
+
+    func updateNSView(_ field: NSSecureTextField, context: Context) {
+        field.placeholderString = placeholder
+        field.isEnabled = context.environment.isEnabled
+        if field.stringValue != text { field.stringValue = text }
+    }
+}

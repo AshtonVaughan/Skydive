@@ -95,7 +95,8 @@ public actor ScreenCapturePipeline {
         let owners = Set(content.windows.compactMap { ids.contains($0.windowID) ? $0.owningApplication?.processID : nil })
         return content.applications.filter {
             $0.processID == getpid() || owners.contains($0.processID) ||
-                $0.applicationName == "mach-agent" || $0.applicationName == "Mach Agent"
+                $0.bundleIdentifier == "com.ashtonvaughan.skydive" || $0.applicationName == "mach-agent" ||
+                $0.applicationName == "Mach Agent" || $0.applicationName == "Skydive"
         }
     }
 

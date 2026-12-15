@@ -1,0 +1,125 @@
+import Combine
+import Darwin
+import Foundation
+
+package enum OperatingMode: String, CaseIterable, Codable, Sendable {
+    case control = "Control"
+    case collaborate = "Collaborate"
+    case teach = "Teach"
+    case observe = "Observe"
+    case execute = "Execute"
+}
+
+package enum ModelSpeed: String, CaseIterable, Codable, Sendable {
+    case fast = "Fast"
+    case deep = "Deep"
+}
+
+/// These are the only settings written to disk. Credentials live in Keychain.
+package struct AppSettings: Codable, Equatable, Sendable {
+    package var mode = OperatingMode.collaborate
+    package var modelSpeed = ModelSpeed.fast
+    package var cursorSpeed = CursorSpeed.fast
+    package var localOnly = false
+    package var keepFocus = false
+    package var customInstructions = ""
+
+    package init() {}
+
+    /// Preserve existing preferences when new settings are introduced.
+    package init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        mode = try values.decodeIfPresent(OperatingMode.self, forKey: .mode) ?? mode
+        modelSpeed = try values.decodeIfPresent(ModelSpeed.self, forKey: .modelSpeed) ?? modelSpeed
+        cursorSpeed = try values.decodeIfPresent(CursorSpeed.self, forKey: .cursorSpeed) ?? cursorSpeed
+        keepFocus = try values.decodeIfPresent(Bool.self, forKey: .keepFocus) ?? keepFocus
+        localOnly = try values.decodeIfPresent(Bool.self, forKey: .localOnly) ?? localOnly
+        customInstructions = try values.decodeIfPresent(String.self, forKey: .customInstructions) ?? customInstructions
+    }
+}
+
+/// One source of truth for menu commands, SwiftUI bindings, and the next run.
+/// Commit small edits immediately so quitting never loses a pending setting.
+@MainActor
+package final class AppSettingsStore: ObservableObject {
+    @Published package var settings: AppSettings {
+        didSet {
+            guard oldValue != settings else { return }
+            do {
+                try file.save(settings)
+                saveError = nil
+            } catch {
+                saveError = "Couldn’t save settings. Changes apply only until Skydive quits."
+            }
+        }
+    }
+    @Published package private(set) var saveError: String?
+    private let file: SettingsFile
+
+    package init(file url: URL = URL.applicationSupportDirectory.appending(path: "Skydive/settings.json")) {
+        let file = SettingsFile(url: url)
+        self.file = file
+        do {
+            settings = try file.read() ?? AppSettings()
+        } catch {
+            // A damaged preference file must never silently re-enable cloud
+            // inference or input. Leave it intact until a preference changes.
+            var fallback = AppSettings()
+            fallback.localOnly = true
+            fallback.mode = .teach
+            settings = fallback
+            saveError = "Couldn’t read settings. Using Teach and Local-Only until you change a setting."
+        }
+    }
+}
+
+private struct SettingsFile {
+    let url: URL
+
+    private func withDirectory<T>(_ body: (Int32) throws -> T) throws -> T {
+        let directory = url.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        let descriptor = open(directory.path, O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW)
+        guard descriptor >= 0 else { throw CocoaError(.fileReadNoPermission) }
+        defer { close(descriptor) }
+        return try body(descriptor)
+    }
+
+    func read() throws -> AppSettings? {
+        try withDirectory { directory in
+            let fd = openat(directory, url.lastPathComponent, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
+            if fd == -1 && errno == ENOENT { return nil }
+            guard fd >= 0 else { throw CocoaError(.fileReadNoPermission) }
+            let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+            defer { try? file.close() }
+            var info = stat()
+            guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_uid == geteuid(),
+                  info.st_nlink == 1, info.st_mode & 0o7777 == 0o600 || fchmod(fd, 0o600) == 0 else {
+                throw CocoaError(.fileReadNoPermission)
+            }
+            return try JSONDecoder().decode(AppSettings.self, from: file.readToEnd() ?? Data())
+        }
+    }
+
+    /// A sibling opened exclusively with 0600 keeps custom instructions
+    /// private throughout the write. Rename commits the complete JSON at once.
+    func save(_ settings: AppSettings) throws {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        let data = try encoder.encode(settings)
+        try withDirectory { directory in
+            let temporary = ".settings-\(UUID().uuidString)"
+            let fd = openat(directory, temporary, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
+            guard fd >= 0 else { throw CocoaError(.fileWriteNoPermission) }
+            defer { unlinkat(directory, temporary, 0) }
+            let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+            guard fchmod(fd, 0o600) == 0 else { throw CocoaError(.fileWriteNoPermission) }
+            try file.write(contentsOf: data)
+            try file.close()
+            guard renameat(directory, temporary, directory, url.lastPathComponent) == 0 else {
+                throw CocoaError(.fileWriteUnknown)
+            }
+        }
+    }
+}
