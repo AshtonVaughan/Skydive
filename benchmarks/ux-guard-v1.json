@@ -1,0 +1,293 @@
+{
+  "benchmark" : "Project Mach — UX guard (takeover, overlay, co-presence, clarification)",
+  "machine" : {
+    "display" : "1920x1080@75Hz",
+    "macOS" : "Version 27.2.1 (Build 26B131)",
+    "model" : "Mac18,5"
+  },
+  "methodology" : [
+    "All timings: MachClock (mach_continuous_time).",
+    "M5: the takeover is a tagged synthetic HID mouse-move posted at the current cursor position (no displacement), standing in for the user's hand; a listen-only session CGEventTap detects it. The fence, ledger and writer are a reference implementation inside mach-bench. Held input = Right Option (kVK 61) pressed via flagsChanged for < 40 ms per trial; release is verified with CGEventSource.flagsState(.combinedSessionState).",
+    "M5 double-Escape: the ≤ 1.0 s classifier is fed real monotonic timestamps separated by real sleeps (250, 950, 1050 ms). Escape key events are not posted, because they would reach the user's frontmost app.",
+    "M3: update latency = producer timestamp on a background thread → main-thread apply → CATransaction.commit + flush returned. Isolation: SCScreenshotManager.captureSampleBuffer of the main display with SCContentFilter(display:excludingApplications:[this process]:exceptingWindows:[]); pixels within the overlay frame matching the probe colour (255,0,200 ±12) are counted. A control capture without exclusion must contain them.",
+    "Co-presence: the fixture window is ordered front without activating the app; AXPress \/ AXValue are sent from a background thread to the live AX tree; cursor position is sampled before and after every mutation; the frontmost app is checked after every mutation.",
+    "M7\/M8: reference slot-fill pipeline. Missing numeric slot detected by parser → inline prompt rendered and flushed → answer → context fingerprint (active control id) re-checked → AX value set → AX readback. Odd trials switch the active control before the answer arrives and must be rejected."
+  ],
+  "passed" : 4,
+  "runTag" : "measured",
+  "sections" : [
+    {
+      "checks" : {
+        "0 missed takeovers" : true,
+        "0 post-barrier commits" : true,
+        "0 stranded modifiers" : true,
+        "1050 ms → no Hard Cancel" : true,
+        "250 ms → Hard Cancel" : true,
+        "950 ms → Hard Cancel" : true,
+        "held modifier observable" : true,
+        "p50<10ms" : true,
+        "p95<25ms" : true
+      },
+      "id" : "M5",
+      "metrics" : {
+        "acceptedCommits" : 10888,
+        "escapeGap1050ms" : 1050.28,
+        "escapeGap250ms" : 253.812,
+        "escapeGap950ms" : 954.846,
+        "holdObservedTrials" : 200,
+        "missedTakeovers" : 0,
+        "postBarrierCommits" : 0,
+        "refusedStaleCommits" : 2124,
+        "strandedModifiers" : 0,
+        "trials" : 200,
+        "userMovesDuringRun" : 0
+      },
+      "name" : "Takeover → halt + held-input cleanup",
+      "notes" : [
+
+      ],
+      "stats" : {
+        "onsetToBarrierClosed" : {
+          "count" : 200,
+          "maxMs" : 12.05,
+          "meanMs" : 0.99,
+          "medianMs" : 0.31,
+          "minMs" : 0.16,
+          "p90Ms" : 2.75,
+          "p95Ms" : 3.95,
+          "p99Ms" : 7.33,
+          "stdDevMs" : 1.66
+        },
+        "onsetToDetect" : {
+          "count" : 200,
+          "maxMs" : 12.05,
+          "meanMs" : 0.99,
+          "medianMs" : 0.31,
+          "minMs" : 0.16,
+          "p90Ms" : 2.75,
+          "p95Ms" : 3.95,
+          "p99Ms" : 7.33,
+          "stdDevMs" : 1.66
+        },
+        "onsetToVerifiedRelease" : {
+          "count" : 200,
+          "maxMs" : 21.61,
+          "meanMs" : 1.32,
+          "medianMs" : 0.57,
+          "minMs" : 0.2,
+          "p90Ms" : 3.1,
+          "p95Ms" : 4.5,
+          "p99Ms" : 7.63,
+          "stdDevMs" : 2.09
+        }
+      },
+      "status" : "pass",
+      "targets" : {
+        "doubleEscape" : "≤ 1.0 s → Hard Cancel; > 1.0 s → no",
+        "onsetToCleanP50" : "< 10 ms",
+        "onsetToCleanP95" : "< 25 ms",
+        "postBarrierCommits" : "0",
+        "strandedModifiers" : "0"
+      }
+    },
+    {
+      "checks" : {
+        "0 overlay pixels with exclusion" : true,
+        "control capture sees overlay" : true,
+        "update p95 < 10 ms" : true
+      },
+      "id" : "M3",
+      "metrics" : {
+        "controlCaptureOverlayPixels" : 39211,
+        "excludedCaptureOverlayPixels" : 0,
+        "ownAppInShareableContent" : 1,
+        "updates" : 100
+      },
+      "name" : "Retained overlay updates + SCContentFilter capture isolation",
+      "notes" : [
+        "calibrated card signature rgb(214,55,191) from control capture (drawn as sRGB 255,0,200)",
+        "isolated card-centre pixel rgb(22,22,22) (what is behind the overlay)",
+        "Overlay frame (CG): 804,255 420×160; card ≈ 40800 probe pixels expected when visible."
+      ],
+      "stats" : {
+        "applyCommitFlush" : {
+          "count" : 100,
+          "maxMs" : 11.96,
+          "meanMs" : 3.23,
+          "medianMs" : 3.21,
+          "minMs" : 0.19,
+          "p90Ms" : 5.78,
+          "p95Ms" : 6.44,
+          "p99Ms" : 8.82,
+          "stdDevMs" : 2.05
+        },
+        "mainQueueWait" : {
+          "count" : 100,
+          "maxMs" : 2.31,
+          "meanMs" : 0.05,
+          "medianMs" : 0.03,
+          "minMs" : 0.01,
+          "p90Ms" : 0.04,
+          "p95Ms" : 0.04,
+          "p99Ms" : 0.08,
+          "stdDevMs" : 0.23
+        },
+        "producerToFlush" : {
+          "count" : 100,
+          "maxMs" : 11.99,
+          "meanMs" : 3.28,
+          "medianMs" : 3.23,
+          "minMs" : 0.2,
+          "p90Ms" : 5.81,
+          "p95Ms" : 6.49,
+          "p99Ms" : 8.86,
+          "stdDevMs" : 2.04
+        }
+      },
+      "status" : "pass",
+      "targets" : {
+        "controlCaptureOverlayPixels" : "> 0",
+        "excludedCaptureOverlayPixels" : "0",
+        "updateP95" : "< 10 ms"
+      }
+    },
+    {
+      "checks" : {
+        "0 focus steals" : true,
+        "0 px cursor displacement" : true,
+        "all mutations verified" : true
+      },
+      "id" : "CP",
+      "metrics" : {
+        "axErrorReturnsWithVerifiedEffect" : 13,
+        "focusSteals" : 0,
+        "maxCursorDisplacementPx" : 0,
+        "mutations" : 50,
+        "pressOK" : 25,
+        "setValueOK" : 25,
+        "succeeded" : 50
+      },
+      "name" : "Background AX co-presence (no cursor, no focus steal)",
+      "notes" : [
+        "13 AX calls returned an error code although the effect was verified (AXPress on a button in a non-key window returns kAXErrorFailure −25200 after running the action). Success is judged on the verified effect.",
+        "Cursor displacement is the maximum distance between the cursor position sampled before and after each mutation; if the user moved the mouse during the run this would be > 0 for reasons unrelated to the bench."
+      ],
+      "stats" : {
+        "axPressCall" : {
+          "count" : 25,
+          "maxMs" : 4.03,
+          "meanMs" : 0.24,
+          "medianMs" : 0.13,
+          "minMs" : 0.01,
+          "p90Ms" : 0.18,
+          "p95Ms" : 0.19,
+          "p99Ms" : 3.11,
+          "stdDevMs" : 0.78
+        },
+        "axSetValueCall" : {
+          "count" : 25,
+          "maxMs" : 5.38,
+          "meanMs" : 0.33,
+          "medianMs" : 0.11,
+          "minMs" : 0.08,
+          "p90Ms" : 0.17,
+          "p95Ms" : 0.23,
+          "p99Ms" : 4.15,
+          "stdDevMs" : 1.03
+        },
+        "mutationVerified" : {
+          "count" : 50,
+          "maxMs" : 7.08,
+          "meanMs" : 0.34,
+          "medianMs" : 0.13,
+          "minMs" : 0.03,
+          "p90Ms" : 0.19,
+          "p95Ms" : 0.26,
+          "p99Ms" : 5.6,
+          "stdDevMs" : 1.11
+        }
+      },
+      "status" : "pass",
+      "targets" : {
+        "cursorDisplacementPx" : "0",
+        "focusSteals" : "0",
+        "mutationsSucceeded" : "50\/50"
+      }
+    },
+    {
+      "checks" : {
+        "0 stale commits" : true,
+        "all fresh commits read back 130" : true,
+        "all stale answers rejected" : true,
+        "live value read 114.4" : true
+      },
+      "id" : "M7\/M8",
+      "metrics" : {
+        "freshReadbackCorrect" : 10,
+        "freshTrials" : 10,
+        "initialValueReads114.4" : 20,
+        "staleCommits" : 0,
+        "staleRejected" : 10,
+        "staleTrials" : 10,
+        "trials" : 20
+      },
+      "name" : "Clarification slot-fill + stale-context rejection",
+      "notes" : [
+
+      ],
+      "stats" : {
+        "axLiveRead" : {
+          "count" : 20,
+          "maxMs" : 0.66,
+          "meanMs" : 0.15,
+          "medianMs" : 0.14,
+          "minMs" : 0.05,
+          "p90Ms" : 0.19,
+          "p95Ms" : 0.22,
+          "p99Ms" : 0.57,
+          "stdDevMs" : 0.13
+        },
+        "commitAndReadback" : {
+          "count" : 10,
+          "maxMs" : 0.41,
+          "meanMs" : 0.25,
+          "medianMs" : 0.25,
+          "minMs" : 0.08,
+          "p90Ms" : 0.36,
+          "p95Ms" : 0.38,
+          "p99Ms" : 0.41,
+          "stdDevMs" : 0.1
+        },
+        "inlinePromptRender" : {
+          "count" : 20,
+          "maxMs" : 1.98,
+          "meanMs" : 1.25,
+          "medianMs" : 1.25,
+          "minMs" : 0.32,
+          "p90Ms" : 1.86,
+          "p95Ms" : 1.88,
+          "p99Ms" : 1.96,
+          "stdDevMs" : 0.51
+        },
+        "missingSlotDetect" : {
+          "count" : 20,
+          "maxMs" : 0.28,
+          "meanMs" : 0.05,
+          "medianMs" : 0.04,
+          "minMs" : 0.01,
+          "p90Ms" : 0.07,
+          "p95Ms" : 0.08,
+          "p99Ms" : 0.24,
+          "stdDevMs" : 0.05
+        }
+      },
+      "status" : "pass",
+      "targets" : {
+        "readbackCorrect" : "all fresh trials",
+        "staleCommits" : "0"
+      }
+    }
+  ],
+  "suite" : "UX",
+  "timestamp" : "2026-12-15T19:47:39Z"
+}

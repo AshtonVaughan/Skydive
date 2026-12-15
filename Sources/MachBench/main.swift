@@ -14,6 +14,7 @@ USAGE
   mach-bench workflow-d [options] Benchmark D: real, reversible macOS workflows in /tmp/mach-workflow-bench
   mach-bench speech-e   [options] Benchmark E: on-device streaming speech + barge-in
   mach-bench real-apps  [options] Real macOS apps: Safari, Finder, TextEdit, Preview, Calculator (5 tasks)
+  mach-bench ux-guard   [options] Takeover fence, overlay isolation, AX co-presence, clarification slot-fill
   mach-bench --help
 
 GRID OPTIONS (grid-a, grid-b)
@@ -71,6 +72,14 @@ REAL-APPS OPTIONS
   --task-timeout <sec>     per task (default 90 reference / 300 external)
   --keep-fixtures          keep /tmp/skydive-real-bench for inspection
   --run-tag <measured|hypothesis>  --push-dashboard  --out <path> (default benchmarks/realapps-<ts>.json)
+
+UX-GUARD OPTIONS
+  --trials <n>             M5 takeover trials (default 200)
+  --overlay-updates <n>    M3 retained-overlay updates (default 100)
+  --ax-trials <n>          background AX co-presence mutations (default 50)
+  --slot-trials <n>        M7/M8 clarification slot-fill trials (default 20)
+  --run-tag <measured|hypothesis>  --push-dashboard  --out <path> (default benchmarks/ux-guard-<ts>.json)
+  Shows a click-through overlay and a background fixture window briefly; never moves the cursor.
 
 SPEECH-E OPTIONS
   --repeats <n>            passes over the 6 canonical commands (default 3)
@@ -279,6 +288,28 @@ func parseRealApps(_ args: [String]) -> RealAppsOptions {
     return o
 }
 
+func parseUXGuard(_ args: [String]) -> UXGuardOptions {
+    var o = UXGuardOptions()
+    var c = ArgCursor(args)
+    while let a = c.next() {
+        switch a {
+        case "--trials": o.takeoverTrials = c.int(for: a)
+        case "--overlay-updates": o.overlayUpdates = c.int(for: a)
+        case "--ax-trials": o.coPresenceTrials = c.int(for: a)
+        case "--slot-trials": o.slotFillTrials = c.int(for: a, min: 2)
+        case "--run-tag":
+            let t = c.value(for: a)
+            guard t == "measured" || t == "hypothesis" else { fail("--run-tag must be measured|hypothesis") }
+            o.runTag = t
+        case "--push-dashboard": o.pushDashboard = true
+        case "--out": o.outPath = c.value(for: a)
+        case "-h", "--help": print(helpText); exit(0)
+        default: fail("unknown option for ux-guard: \(a)")
+        }
+    }
+    return o
+}
+
 func parseSpeech(_ args: [String]) -> SpeechOptions {
     var o = SpeechOptions()
     var c = ArgCursor(args)
@@ -329,6 +360,10 @@ case "workflow-d":
 case "real-apps":
     let o = parseRealApps(rest)
     let runner = RealAppsRunner(options: o)
+    MainActor.assumeIsolated { runHeadlessAppTask { await runner.run() } }
+case "ux-guard":
+    let o = parseUXGuard(rest)
+    let runner = UXGuardRunner(options: o)
     MainActor.assumeIsolated { runHeadlessAppTask { await runner.run() } }
 case "speech-e":
     runSpeechBenchmark(parseSpeech(rest))

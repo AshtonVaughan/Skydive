@@ -615,10 +615,30 @@ public actor AdaptiveRouter {
         case .shortcut(let chord):
             try input.shortcut(chord, expectedPID: context.appPID, expectedWindowID: context.windowID)
         case .type(let text):
+            let focused = UniversalAppObserver.focus(in: context)
+            guard !focused.secure else { throw DesktopStateEngine.Failure.staleWindow }
+            if let node = focused.node, node.value == "",
+               try input.setAXValue(text, on: node.handle, expectedPID: context.appPID,
+                                    expectedWindowID: context.windowID) { break }
             try input.typeText(text, expectedPID: context.appPID, expectedWindowID: context.windowID)
         case .scroll(let dy):
             try input.scroll(by: dy, expectedPID: context.appPID, expectedWindowID: context.windowID)
         case .click(let x, let y):
+            let point = CGPoint(x: x, y: y)
+            let role = decision.targetRole.flatMap { $0.hasPrefix("AX") ? $0 : nil }
+            let control = DesktopStateEngine.liveHandle(at: point, in: context, role: role)
+            if let handle = control {
+                // A pixel target within a canvas, slider or text editor may
+                // refer to an exact offset. Preserve those point semantics.
+                let precise = DesktopStateEngine.read(handle, [kAXRoleAttribute])?.first as? String
+                if role != nil || ["AXButton", "AXCheckBox", "AXLink", "AXRadioButton", "AXSwitch"].contains(precise ?? "") {
+                    if try input.pressAX(handle, expectedPID: context.appPID, expectedWindowID: context.windowID) { break }
+                    guard let fresh = DesktopStateEngine.liveHandle(at: point, in: context, role: role),
+                          CFEqual(handle, fresh) else { throw DesktopStateEngine.Failure.staleWindow }
+                }
+            } else if role != nil {
+                throw DesktopStateEngine.Failure.staleWindow
+            }
             // Each explicit command permits a fresh click after the cooldown.
             guard try input.click(at: CGPoint(x: x, y: y), newCommand: true, expectedPID: context.appPID,
                                   expectedWindowID: context.windowID, expectedWindowFrame: context.frame,

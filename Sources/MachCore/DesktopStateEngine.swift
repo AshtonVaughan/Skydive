@@ -300,7 +300,18 @@ public enum DesktopStateEngine {
     /// A single AX hit test plus batched attributes avoids a full tree walk on
     /// repeat commands. Resolve a child glyph to its enclosing control.
     static func liveControl(at point: CGPoint, in context: DesktopContext, role: String) -> TrackedObject? {
-        guard context.frame.contains(point), roles.contains(role), AXIsProcessTrusted() else { return nil }
+        liveNode(at: point, in: context, role: role)?.target
+    }
+
+    /// A direct native press must bind to the same control under the live
+    /// hit point. Never carry a handle in the cross-observation cache.
+    static func liveHandle(at point: CGPoint, in context: DesktopContext, role: String? = nil) -> AXUIElement? {
+        liveNode(at: point, in: context, role: role)?.handle
+    }
+
+    private static func liveNode(at point: CGPoint, in context: DesktopContext, role: String?)
+        -> (target: TrackedObject, handle: AXUIElement)? {
+        guard context.frame.contains(point), role.map(roles.contains) ?? true, AXIsProcessTrusted() else { return nil }
         let app = AXUIElementCreateApplication(context.appPID)
         AXUIElementSetMessagingTimeout(app, 0.05)
         var element: AXUIElement?
@@ -310,11 +321,13 @@ public enum DesktopStateEngine {
                     kAXTitleAttribute, kAXDescriptionAttribute, kAXPlaceholderValueAttribute, kAXParentAttribute]
         for _ in 0..<4 {
             guard let current = element, let values = read(current, keys) else { return nil }
-            if values[2] as? String == role {
-                guard values[3] as? Bool == true, let bounds = frame(values), bounds.contains(point),
-                      let label = values[4...6].compactMap({ ($0 as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) })
-                        .first(where: { !$0.isEmpty }) else { return nil }
-                return TrackedObject(in: context, role: role, text: label, frame: bounds, confidence: 1)
+            if let actual = values[2] as? String, roles.contains(actual), role == nil || actual == role {
+                guard values[3] as? Bool == true, let bounds = frame(values), bounds.contains(point) else { return nil }
+                let label = values[4...6].compactMap { ($0 as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .first(where: { !$0.isEmpty }) ?? ""
+                if role != nil && label.isEmpty { return nil }
+                let item = TrackedObject(in: context, role: actual, text: label, frame: bounds, confidence: 1)
+                return (item, current)
             }
             guard CFGetTypeID(values[7]) == AXUIElementGetTypeID() else { return nil }
             element = (values[7] as! AXUIElement)
@@ -403,5 +416,55 @@ public enum DesktopStateEngine {
         guard let best = matches.max(by: { $0.confidence < $1.confidence }),
               matches.allSatisfy({ $0.frame.intersects(best.frame) }) else { return nil }
         return best
+    }
+}
+
+/// A direct set replaces the entire value. Ordinary typing can use it only
+/// for an empty text control. A replacement must match the complete prior
+/// value supplied by the observation, never a truncated prefix.
+package enum AXValueEdit: Equatable {
+    case text(String)
+    case number(Double)
+
+    package static func prepare(_ string: String, role: String, old: String,
+                                replace: Bool, expectedOldValue: String?,
+                                minimum: Double? = nil, maximum: Double? = nil) throws -> AXValueEdit? {
+        guard !string.isEmpty, string.utf8.count <= 4096,
+              string.rangeOfCharacter(from: .controlCharacters.union(.newlines)) == nil else {
+            throw InputGuardBlocked(reason: "Invalid value for an editable control.")
+        }
+        if replace || expectedOldValue != nil {
+            guard let expectedOldValue, expectedOldValue == old else {
+                throw InputGuardBlocked(reason: "The control value changed before replacement.")
+            }
+        }
+        if !replace && !old.isEmpty {
+            return nil
+        }
+        switch role {
+        case kAXTextFieldRole, kAXTextAreaRole, kAXComboBoxRole, kAXSearchFieldSubrole:
+            return .text(string)
+        case kAXSliderRole, kAXIncrementorRole:
+            guard replace, let value = Double(string), value.isFinite,
+                  minimum.map({ $0 <= value }) ?? true, maximum.map({ $0 >= value }) ?? true else {
+                throw InputGuardBlocked(reason: "The requested control value is outside its allowed range.")
+            }
+            return .number(value)
+        default: return nil
+        }
+    }
+
+    var payload: CFTypeRef {
+        switch self {
+        case .text(let text): return text as CFString
+        case .number(let number): return NSNumber(value: number)
+        }
+    }
+
+    func matches(_ value: AnyObject?) -> Bool {
+        switch self {
+        case .text(let text): return value as? String == text
+        case .number(let number): return (value as? NSNumber)?.doubleValue == number
+        }
     }
 }

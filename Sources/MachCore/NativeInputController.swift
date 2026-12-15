@@ -179,65 +179,123 @@ public enum TopmostWindowGuard {
 
 /// One automation session. Input is only enabled while both passive taps are live.
 public final class NativeInputController: Sendable {
-    private struct Session {
-        var started = false
-        var clicks: ClickGate
-        var dispatchedNs: UInt64?
+    // This private Quartz source is immutable after initialization and used
+    // only by the single writer selected below.
+    private final class Origin: @unchecked Sendable {
         let source: CGEventSource?
+        init(_ tag: Int64) {
+            source = CGEventSource(stateID: .privateState)
+            source?.userData = tag
+            source?.localEventsSuppressionInterval = 0
+        }
     }
 
-    private let session: Mutex<Session>
-    private let takeover = TakeoverMonitor()
+    @TaskLocal private static var current: InputLease?
+    private let writing = Atomic(false)
+    private let started = Mutex(false)
+    private let clicks: Mutex<ClickGate>
+    private let takeover: TakeoverMonitor
+    private let origin: Origin
     private let overlay: SkydiveCursorOverlay?
+    private var fence: InputFence { takeover.fence }
 
-    /// Movement beyond the threshold in screen points bypasses the cooldown.
-    /// At the same location a confirmed disappearance is also required.
     public init(minReclickMs: Int = 80, movementThreshold: CGFloat = 6,
                 overlay: SkydiveCursorOverlay? = nil) {
         self.overlay = overlay
-        let source = CGEventSource(stateID: .privateState)
-        source?.userData = takeover.tag
-        source?.localEventsSuppressionInterval = 0
-        let gate = ClickGate(minReclickMs: max(0, minReclickMs), threshold: max(0, movementThreshold))
-        session = Mutex(Session(clicks: gate, source: source))
+        let fence = InputFence(post: { $0.post(tap: .cghidEventTap) }) { [weak overlay] in
+            if let overlay { Task { @MainActor in overlay.hide() } }
+        }
+        takeover = TakeoverMonitor(fence)
+        origin = Origin(fence.tag)
+        clicks = Mutex(ClickGate(minReclickMs: max(0, minReclickMs), threshold: max(0, movementThreshold)))
     }
 
     deinit { stopMonitoring() }
 
-    public var aborted: Bool { takeover.aborted.load(ordering: .acquiring) }
-    public var lastClickPoint: CGPoint? { session.withLock { $0.clicks.last?.point } }
-    public var lastClickNs: UInt64? { session.withLock { $0.clicks.last?.ns } }
-    public var lastDispatchNs: UInt64? { session.withLock { $0.dispatchedNs } }
+    public var aborted: Bool { fence.aborted }
+    package var yielded: Bool { fence.yielded }
+    package var sessionEpoch: UInt64 { fence.sessionEpoch }
+    public var lastClickPoint: CGPoint? { clicks.withLock { $0.last?.point } }
+    public var lastClickNs: UInt64? { clicks.withLock { $0.last?.ns } }
+    public var lastDispatchNs: UInt64? { fence.lastDispatchNs }
 
-    /// Safe from another thread even during a post. There is no delayed input queue.
-    public func abort() {
-        takeover.aborted.store(true, ordering: .releasing)
+    package func lease() -> InputLease { fence.lease() }
+    package func valid(_ proposal: InputLease) -> Bool { fence.valid(proposal) }
+    package func everDispatched(_ proposal: InputLease) -> Bool { fence.everDispatched(proposal) }
+
+    package nonisolated(nonsending) func withLease<R>(_ lease: InputLease, _ operation: nonisolated(nonsending) () async throws -> R) async throws -> R {
+        guard valid(lease) else { throw InputRevoked() }
+        try lease.consume()
+        defer { lease.finish() }
+        return try await Self.$current.withValue(lease) { try await operation() }
     }
 
-    /// Goal sessions opt into immediate cancellation on any physical pointer
-    /// input. The high-rate reaction loop retains its movement threshold.
-    public func startMonitoring(stopOnMouseActivity: Bool = false) throws {
-        try session.withLock { state in
-            guard !aborted, !state.started else { throw InputError.sessionEnded }
-            guard CGPreflightPostEventAccess(), state.source != nil else { throw InputError.postAccess }
-            state.started = true
-            try takeover.start(stopOnMouseActivity: stopOnMouseActivity)
+    package func withLease<R>(_ lease: InputLease, _ operation: () throws -> R) throws -> R {
+        guard valid(lease) else { throw InputRevoked() }
+        try lease.consume()
+        defer { lease.finish() }
+        return try Self.$current.withValue(lease, operation: operation)
+    }
+
+    // Reserve one writer without holding any lock across AX IPC, window
+    // checks, or paced gestures. A waiting writer must submit a new action.
+    private func withWriter<R>(_ explicit: InputLease? = nil, _ action: (InputLease) throws -> R) throws -> R {
+        let ticket = explicit ?? Self.current ?? lease()
+        guard !ticket.isFinished, valid(ticket), !writing.exchange(true, ordering: .acquiringAndReleasing) else { throw InputRevoked() }
+        defer { writing.store(false, ordering: .releasing) }
+        try Task.checkCancellation()
+        return try action(ticket)
+    }
+
+    public func abort() { fence.interrupt(cancel: true) }
+    package func pause() { fence.interrupt(cancel: false) }
+    package func requestContinue() { fence.requestContinue() }
+
+    @discardableResult
+    package func resumeIfIdle(quietMs: Int = 1_500) -> Bool { fence.resumeIfIdle(quietMs: quietMs) }
+
+    package func resumeWhenIdle(quietMs: Int = 1_500) async throws {
+        while !resumeIfIdle(quietMs: quietMs) {
+            if aborted { throw CancellationError() }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+    }
+
+    @MainActor
+    package func setComposer(frames: [CGRect], keyboardFocused: Bool) {
+        let height = CGDisplayBounds(CGMainDisplayID()).height
+        let event = NSApp?.currentEvent
+        let submitKey = event.flatMap { event -> Int64? in
+            guard event.type == .keyDown, event.window != nil,
+                  event.keyCode == kVK_Return || event.keyCode == kVK_ANSI_KeypadEnter,
+                  CGEventSource.keyState(.hidSystemState, key: event.keyCode) else { return nil }
+            return Int64(event.keyCode)
+        }
+        fence.setComposer(frames: frames.map {
+            CGRect(x: $0.minX, y: height - $0.maxY, width: $0.width, height: $0.height)
+        }, keyboardFocused: keyboardFocused, submitKey: submitKey)
+    }
+
+    /// All live sessions now monitor every pointer and keyboard event.
+    public func startMonitoring(stopOnMouseActivity _: Bool = true) throws {
+        try started.withLock { started in
+            guard !aborted, !started else { throw InputError.sessionEnded }
+            guard CGPreflightPostEventAccess(), origin.source != nil else { throw InputError.postAccess }
+            try takeover.start()
+            started = true
         }
     }
 
     public func stopMonitoring() {
-        // A drag can own the serialization lock for multiple display ticks.
-        // Revoke permission now so it releases at its last safe location.
-        takeover.disable()
-        session.withLock { state in
-            if state.started { takeover.stop() }
+        started.withLock { started in
+            guard started else { return }
+            takeover.stop()
+            started = false
         }
     }
 
-    /// Call only when the previous target was observed to disappear. An unchanged
-    /// frame (no novelty) is not evidence of disappearance.
     public func noteDisappearance() {
-        session.withLock { $0.clicks.disappeared = true }
+        clicks.withLock { $0.disappeared = true }
     }
 
     // Do not turn a guard failure into a user cancellation. The caller needs
@@ -254,10 +312,10 @@ public final class NativeInputController: Sendable {
     public func click(at point: CGPoint, newCommand: Bool = false, expectedPID: pid_t? = nil,
                       expectedWindowID: CGWindowID? = nil, expectedWindowFrame: CGRect? = nil,
                       targetLabel: String? = nil) throws -> Bool {
-        try session.withLock { state in
+        try withWriter { lease in
             guard takeover.canPost, point.x.isFinite, point.y.isFinite,
-                  state.clicks.allows(point, now: MachClock.nowNanos(), newCommand: newCommand),
-                  let source = state.source else { return false }
+                  clicks.withLock({ $0.allows(point, now: MachClock.nowNanos(), newCommand: newCommand) }),
+                  let source = origin.source else { return false }
 
             func event(_ type: CGEventType) -> CGEvent? {
                 CGEvent(mouseEventSource: source, mouseType: type, mouseCursorPosition: point, mouseButton: .left)
@@ -274,20 +332,15 @@ public final class NativeInputController: Sendable {
                                                    expectedWindowID: expectedWindowID,
                                                    expectedWindowFrame: expectedWindowFrame)
             }
-            takeover.expectMove(to: point)
-            guard takeover.canPost else { return false }
-            move.post(tap: .cghidEventTap)
-            guard takeover.canPost else { return false }
-            state.dispatchedNs = MachClock.nowNanos()
-            down.post(tap: .cghidEventTap)
-            // Always balance an already-posted down, even if takeover races the pair.
-            up.post(tap: .cghidEventTap)
-            state.clicks.record(point, now: MachClock.nowNanos())
+            try fence.send(move, under: lease)
+            try fence.send(down, under: lease, release: up)
+            fence.release(lease)
+            clicks.withLock { $0.record(point, now: MachClock.nowNanos()) }
             // Keep rendering entirely off the input path. Only an authorized,
             // balanced down/up pair can produce a ripple.
             if let overlay {
                 Task { @MainActor [self] in
-                    guard !aborted else { return }
+                    guard valid(lease) else { return }
                     overlay.click(at: point, status: targetLabel.map { "Clicking " + $0 } ?? "Clicking…")
                 }
             }
@@ -299,8 +352,8 @@ public final class NativeInputController: Sendable {
     public func scroll(by pixels: Int, at point: CGPoint? = nil, expectedPID: pid_t? = nil,
                        expectedWindowID: CGWindowID? = nil, expectedWindowFrame: CGRect? = nil) throws {
         guard let dy = Int32(exactly: pixels) else { throw InputError.invalidTextOrScroll }
-        try session.withLock { state in
-            guard takeover.canPost, let source = state.source,
+        try withWriter { lease in
+            guard takeover.canPost, let source = origin.source,
                   let wheel = CGEvent(scrollWheelEvent2Source: source, units: .pixel,
                                       wheelCount: 1, wheel1: dy, wheel2: 0, wheel3: 0)
             else { throw InputError.sessionEnded }
@@ -314,7 +367,7 @@ public final class NativeInputController: Sendable {
                 if point != nil {
                     // Wheel events can follow the physical pointer even with
                     // an explicit location. Check again after hover effects.
-                    try movePointer(to: pointer, source: source)
+                    try movePointer(to: pointer, source: source, lease: lease)
                     try TopmostWindowGuard.verifyClick(at: pointer, expectedPID: expectedPID,
                                                        expectedWindowID: expectedWindowID,
                                                        expectedWindowFrame: expectedWindowFrame)
@@ -322,9 +375,8 @@ public final class NativeInputController: Sendable {
                 wheel.location = pointer
             }
             guard takeover.canPost else { throw InputError.sessionEnded }
-            state.dispatchedNs = MachClock.nowNanos()
-            wheel.post(tap: .cghidEventTap)
-            showIntent(dy > 0 ? "Scrolling up" : "Scrolling down")
+            try fence.send(wheel, under: lease)
+            showIntent(dy > 0 ? "Scrolling up" : "Scrolling down", under: lease)
         }
     }
 
@@ -334,8 +386,8 @@ public final class NativeInputController: Sendable {
         guard text.utf8.count <= 4096, !text.isEmpty,
               text.rangeOfCharacter(from: .controlCharacters.union(.newlines)) == nil
         else { throw InputError.invalidTextOrScroll }
-        try session.withLock { state in
-            guard let source = state.source else { throw InputError.sessionEnded }
+        try withWriter { lease in
+            guard let source = origin.source else { throw InputError.sessionEnded }
             let destination = expectedPID ?? NSWorkspace.shared.frontmostApplication?.processIdentifier
             var first = true
             for scalar in text.unicodeScalars {
@@ -352,9 +404,8 @@ public final class NativeInputController: Sendable {
                         down.flags = .maskShift
                         up.flags = .maskShift
                     }
-                    if first { state.dispatchedNs = MachClock.nowNanos() }
-                    down.post(tap: .cghidEventTap)
-                    up.post(tap: .cghidEventTap)
+                    try fence.send(down, under: lease, release: up)
+                    fence.release(lease)
                 } else {
                     var u16 = Array(String(scalar).utf16)
                     guard let down = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: true),
@@ -362,12 +413,11 @@ public final class NativeInputController: Sendable {
                     else { throw InputError.sessionEnded }
                     down.keyboardSetUnicodeString(stringLength: u16.count, unicodeString: &u16)
                     up.keyboardSetUnicodeString(stringLength: u16.count, unicodeString: &u16)
-                    if first { state.dispatchedNs = MachClock.nowNanos() }
-                    down.post(tap: .cghidEventTap)
-                    up.post(tap: .cghidEventTap)
+                    try fence.send(down, under: lease, release: up)
+                    fence.release(lease)
                 }
                 if first {
-                    showIntent("Typing…")
+                    showIntent("Typing…", under: lease)
                     first = false
                 }
                 usleep(1200)
@@ -436,8 +486,8 @@ public final class NativeInputController: Sendable {
     /// Uses macOS virtual key positions (US ANSI for letters, numbers and punctuation).
     public func shortcut(_ chord: String, expectedPID: pid_t? = nil, expectedWindowID: CGWindowID? = nil) throws {
         let shortcut = try Shortcut(chord)
-        try session.withLock { state in
-            guard takeover.canPost, let source = state.source else { throw InputError.sessionEnded }
+        try withWriter { lease in
+            guard takeover.canPost, let source = origin.source else { throw InputError.sessionEnded }
             guard let down = CGEvent(keyboardEventSource: source, virtualKey: shortcut.key, keyDown: true),
                   let up = CGEvent(keyboardEventSource: source, virtualKey: shortcut.key, keyDown: false)
             else { throw InputError.postAccess }
@@ -447,17 +497,23 @@ public final class NativeInputController: Sendable {
                 try TopmostWindowGuard.verifyKeyboard(expectedPID: expectedPID, expectedWindowID: expectedWindowID)
             }
             guard takeover.canPost else { throw InputError.sessionEnded }
-            state.dispatchedNs = MachClock.nowNanos()
-            down.post(tap: .cghidEventTap)
-            up.post(tap: .cghidEventTap)
-            showIntent("Pressing " + chord)
+            try fence.send(down, under: lease, release: up)
+            fence.release(lease)
+            showIntent("Pressing " + chord, under: lease)
         }
     }
 
-    package func showIntent(_ message: String) {
+    @MainActor
+    package func previewIntent(at point: CGPoint, under proposal: InputLease) {
+        guard valid(proposal) else { return }
+        overlay?.move(to: point)
+    }
+
+    package func showIntent(_ message: String, under proposal: InputLease? = nil) {
         guard let overlay else { return }
+        let lease = proposal ?? Self.current ?? lease()
         Task { @MainActor [self] in
-            if !aborted { overlay.showStatus(message) }
+            if valid(lease) { overlay.showStatus(message) }
         }
     }
 }
@@ -465,12 +521,11 @@ public final class NativeInputController: Sendable {
 // Intentional compound pointer gestures retain one serialization slot. The
 // reaction loop does not allocate any of their state on a normal single click.
 extension NativeInputController {
-    private func movePointer(to point: CGPoint, source: CGEventSource) throws {
+    private func movePointer(to point: CGPoint, source: CGEventSource, lease: InputLease) throws {
         guard let move = CGEvent(mouseEventSource: source, mouseType: .mouseMoved,
                                  mouseCursorPosition: point, mouseButton: .left) else { throw InputError.postAccess }
-        takeover.expectMove(to: point)
         guard takeover.canPost else { throw InputError.sessionEnded }
-        move.post(tap: .cghidEventTap)
+        try fence.send(move, under: lease)
     }
 
     private func verifyPointer(_ point: CGPoint, pid: pid_t, window: CGWindowID, frame: CGRect) throws {
@@ -500,11 +555,11 @@ extension NativeInputController {
 
     private func buttonGesture(at point: CGPoint, button: CGMouseButton, count: Int, pid: pid_t,
                                window: CGWindowID, frame: CGRect) throws -> Bool {
-        try session.withLock { state in
-            guard takeover.canPost, let source = state.source,
-                  state.clicks.allows(point, now: MachClock.nowNanos(), newCommand: true) else { return false }
+        try withWriter { lease in
+            guard takeover.canPost, let source = origin.source,
+                  clicks.withLock({ $0.allows(point, now: MachClock.nowNanos(), newCommand: true) }) else { return false }
             try verifyPointer(point, pid: pid, window: window, frame: frame)
-            try movePointer(to: point, source: source)
+            try movePointer(to: point, source: source, lease: lease)
             for index in 1...count {
                 guard takeover.canPost else { return false }
                 func event(_ type: CGEventType) -> CGEvent? {
@@ -520,14 +575,13 @@ extension NativeInputController {
                 // Hover and the first click can both expose a different target.
                 try verifyPointer(point, pid: pid, window: window, frame: frame)
                 guard takeover.canPost else { return false }
-                if index == 1 { state.dispatchedNs = MachClock.nowNanos() }
-                down.post(tap: .cghidEventTap)
-                up.post(tap: .cghidEventTap)
-                state.clicks.record(point, now: MachClock.nowNanos())
+                try fence.send(down, under: lease, release: up)
+                fence.release(lease)
+                clicks.withLock { $0.record(point, now: MachClock.nowNanos()) }
             }
             if let overlay {
                 Task { @MainActor [self] in
-                    if !aborted { overlay.click(at: point, status: count == 2 ? "Double-clicking…" : "Right-clicking…") }
+                    if valid(lease) { overlay.click(at: point, status: count == 2 ? "Double-clicking…" : "Right-clicking…") }
                 }
             }
             return true
@@ -539,24 +593,25 @@ extension NativeInputController {
     @discardableResult
     public func drag(from start: CGPoint, to end: CGPoint, expectedPID: pid_t, expectedWindowID: CGWindowID,
                      expectedWindowFrame: CGRect) async throws -> Bool {
-        try await withTaskCancellationHandler {
+        let proposal = Self.current ?? lease()
+        return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 DispatchQueue.global(qos: .userInteractive).async { [self] in
                     continuation.resume(with: Result {
                         try dragGesture(from: start, to: end, pid: expectedPID, window: expectedWindowID,
-                                        frame: expectedWindowFrame)
+                                        frame: expectedWindowFrame, proposal: proposal)
                     })
                 }
             }
         } onCancel: {
-            self.abort()
+            if self.valid(proposal) { self.abort() }
         }
     }
 
     private func dragGesture(from start: CGPoint, to end: CGPoint, pid: pid_t, window: CGWindowID,
-                             frame: CGRect) throws -> Bool {
-        try session.withLock { state in
-            guard takeover.canPost, let source = state.source, start != end else { return false }
+                             frame: CGRect, proposal: InputLease) throws -> Bool {
+        try withWriter(proposal) { lease in
+            guard takeover.canPost, let source = origin.source, start != end else { return false }
             try verifyPointer(start, pid: pid, window: window, frame: frame)
             try verifyPointer(end, pid: pid, window: window, frame: frame)
             let dx = end.x - start.x, dy = end.y - start.y
@@ -569,21 +624,15 @@ extension NativeInputController {
                 return event
             }
 
-            try movePointer(to: start, source: source)
+            try movePointer(to: start, source: source, lease: lease)
             let down = try event(.leftMouseDown, at: start)
             let up = try event(.leftMouseUp, at: start)
             try verifyPointer(start, pid: pid, window: window, frame: frame)
             guard takeover.canPost else { return false }
             let dispatch = MachClock.nowNanos()
-            state.dispatchedNs = dispatch
-            down.post(tap: .cghidEventTap)
-            // Always release at the last authorized position, never jump to
-            // the proposed destination after cancellation or an occlusion.
-            defer {
-                up.timestamp = CGEventTimestamp(DispatchTime.now().uptimeNanoseconds)
-                up.post(tap: .cghidEventTap)
-            }
-            showIntent("Dragging…")
+            try fence.send(down, under: lease, release: up)
+            defer { fence.release(lease) }
+            showIntent("Dragging…", under: lease)
             for tick in 1...ticks {
                 guard takeover.canPost else { return false }
                 let wait = Double(tick) / 120 - MachClock.elapsedMs(since: dispatch) / 1000
@@ -593,17 +642,11 @@ extension NativeInputController {
                 let weight = t * t * (3 - 2 * t)
                 let point = tick == ticks ? end : CGPoint(x: start.x + weight * dx, y: start.y + weight * dy)
                 let move = try event(.leftMouseDragged, at: point)
-                // Relative controls can consume deltas instead of positions.
-                move.setIntegerValueField(.mouseEventDeltaX, value: Int64(point.x.rounded() - up.location.x.rounded()))
-                move.setIntegerValueField(.mouseEventDeltaY, value: Int64(point.y.rounded() - up.location.y.rounded()))
                 try verifyPointer(point, pid: pid, window: window, frame: frame)
-                takeover.expectMove(to: point)
-                guard takeover.canPost else { return false }
-                up.location = point
-                move.post(tap: .cghidEventTap)
+                try fence.send(move, under: lease)
                 if let overlay, tick % 4 == 0 || tick == ticks {
                     Task { @MainActor [self] in
-                        if !aborted { overlay.move(to: point, status: "Dragging…") }
+                        if valid(lease) { overlay.move(to: point, status: "Dragging…") }
                     }
                 }
             }
@@ -617,6 +660,7 @@ extension NativeInputController {
 
     public func openApplication(named name: String, expectedPID: pid_t, expectedWindowID: CGWindowID?) async throws {
         guard takeover.canPost else { throw InputError.sessionEnded }
+        let proposal = Self.current ?? lease()
         guard let url = await ApplicationLookup.resolve(name) else { throw InputError.unknownApp }
         try Task.checkCancellation()
         let configuration = NSWorkspace.OpenConfiguration()
@@ -629,15 +673,15 @@ extension NativeInputController {
         // itself is serialized, never the launch completion or app startup.
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             do {
-                try session.withLock { state in
+                try withWriter(proposal) { lease in
                     try authorize {
                         try TopmostWindowGuard.verifyKeyboard(expectedPID: expectedPID,
                                                               expectedWindowID: expectedWindowID)
                     }
                     try Task.checkCancellation()
                     guard takeover.canPost else { throw InputError.sessionEnded }
-                    showIntent("Opening " + name)
-                    state.dispatchedNs = MachClock.nowNanos()
+                    showIntent("Opening " + name, under: lease)
+                    try fence.acceptNative(lease)
                     NSWorkspace.shared.openApplication(at: url, configuration: configuration) { app, error in
                         if let error { continuation.resume(throwing: error) }
                         else if app?.activationPolicy == .regular { continuation.resume() }
@@ -652,7 +696,7 @@ extension NativeInputController {
     /// Use only the live, revalidated AX node and never weaken the geometric
     /// guard to allow a synthetic click outside the captured document.
     package func pressMenuItem(_ element: AXUIElement, expectedPID: pid_t, expectedWindowID: CGWindowID?) throws {
-        try session.withLock { state in
+        try withWriter { lease in
             guard takeover.canPost else { throw InputError.sessionEnded }
             try authorize {
                 var owner: pid_t = 0
@@ -665,11 +709,130 @@ extension NativeInputController {
                 try TopmostWindowGuard.verifyKeyboard(expectedPID: expectedPID, expectedWindowID: expectedWindowID)
             }
             guard takeover.canPost else { throw InputError.sessionEnded }
-            state.dispatchedNs = MachClock.nowNanos()
+            try fence.acceptNative(lease)
             guard AXUIElementPerformAction(element, kAXPressAction as CFString) == .success else {
                 throw InputError.menuPress
             }
-            showIntent("Selecting menu item…")
+            showIntent("Selecting menu item…", under: lease)
+        }
+    }
+}
+
+extension NativeInputController {
+    /// The caller has already resolved an observation ID or a fresh hit test.
+    /// Reconfirm its owner, window, and editability before native dispatch.
+    private func nativeRole(_ element: AXUIElement, pid: pid_t, window: CGWindowID?) throws -> String {
+        guard takeover.canPost else { throw InputError.sessionEnded }
+        var owner: pid_t = 0
+        let keys = [kAXRoleAttribute, kAXSubroleAttribute, kAXEnabledAttribute, kAXHiddenAttribute,
+                    "AXProtectedContent", kAXWindowAttribute]
+        guard AXUIElementGetPid(element, &owner) == .success, owner == pid,
+              let fields = DesktopStateEngine.read(element, keys),
+              let role = fields[0] as? String, fields[2] as? Bool != false, fields[3] as? Bool != true,
+              fields[4] as? Bool != true, role != kAXSecureTextFieldSubrole,
+              fields[1] as? String != kAXSecureTextFieldSubrole else {
+            throw InputGuardBlocked(reason: "The native target is stale, disabled or protected.")
+        }
+        if window != nil, CFGetTypeID(fields[5]) == AXUIElementGetTypeID() {
+            guard let focused = DesktopStateEngine.focusedWindow(pid), CFEqual(focused, fields[5]) else {
+                throw InputGuardBlocked(reason: "The native control belongs to a different window.")
+            }
+        }
+        try authorize { try TopmostWindowGuard.verifyKeyboard(expectedPID: pid, expectedWindowID: window) }
+        return role
+    }
+
+    /// An unsupported action may fall back to guarded pointer input. An IPC
+    /// timeout has an unknown outcome and must not cause a duplicate press.
+    package static func acceptedAX(_ result: AXError) throws -> Bool {
+        switch result {
+        case .success: return true
+        case .actionUnsupported, .attributeUnsupported, .notImplemented: return false
+        default: throw InputGuardBlocked(reason: "The native control did not confirm the action.")
+        }
+    }
+
+    package func pressAX(_ element: AXUIElement, expectedPID: pid_t, expectedWindowID: CGWindowID?) throws -> Bool {
+        try withWriter { lease in
+            let role = try nativeRole(element, pid: expectedPID, window: expectedWindowID)
+            guard DesktopStateEngine.roles.contains(role) else { return false }
+            var names: CFArray?
+            if AXUIElementCopyActionNames(element, &names) == .success,
+               (names as? [String])?.contains(kAXPressAction) == true {
+                try fence.acceptNative(lease)
+                let accepted = try Self.acceptedAX(AXUIElementPerformAction(element, kAXPressAction as CFString))
+                if accepted { showIntent("Activating control…", under: lease) }
+                return accepted
+            }
+            // Editable fields frequently expose focus instead of AXPress.
+            guard [kAXTextFieldRole, kAXTextAreaRole, kAXComboBoxRole, kAXSearchFieldSubrole].contains(role)
+            else { return false }
+            var writable = DarwinBoolean(false)
+            let focus = kAXFocusedAttribute as CFString
+            guard AXUIElementIsAttributeSettable(element, focus, &writable) == .success, writable.boolValue
+            else { return false }
+            try fence.acceptNative(lease)
+            guard try Self.acceptedAX(AXUIElementSetAttributeValue(element, focus, kCFBooleanTrue)) else { return false }
+            return DesktopStateEngine.read(element, [kAXFocusedAttribute])?.first as? Bool == true
+        }
+    }
+
+    /// Some controls forbid AXValue writes but support selecting text. Scope
+    /// selection to this field, and verify the complete old value and range
+    /// before falling back to keyboard input. Never synthesize Select All.
+    package func selectForReplacement(_ element: AXUIElement, previous: String,
+                                      expectedPID: pid_t, expectedWindowID: CGWindowID) throws -> Bool {
+        try withWriter { lease in
+            let role = try nativeRole(element, pid: expectedPID, window: expectedWindowID)
+            guard [kAXTextFieldRole, kAXSearchFieldSubrole, kAXComboBoxRole].contains(role) else { return false }
+            let key = kAXSelectedTextRangeAttribute as CFString
+            var writable = DarwinBoolean(false)
+            var range = CFRange(location: 0, length: previous.utf16.count)
+            guard AXUIElementIsAttributeSettable(element, key, &writable) == .success, writable.boolValue,
+                  let value = AXValueCreate(.cfRange, &range),
+                  let current = DesktopStateEngine.read(element, [kAXValueAttribute, kAXFocusedAttribute]),
+                  current[0] as? String == previous, current[1] as? Bool == true else { return false }
+            try fence.acceptNative(lease)
+            guard AXUIElementSetAttributeValue(element, key, value) == .success,
+                  let check = DesktopStateEngine.read(element, [kAXValueAttribute, kAXFocusedAttribute,
+                                                                 kAXSelectedTextRangeAttribute]),
+                  check[0] as? String == previous, check[1] as? Bool == true,
+                  CFGetTypeID(check[2]) == AXValueGetTypeID() else { return false }
+            var live = CFRange()
+            return AXValueGetValue(check[2] as! AXValue, .cfRange, &live) &&
+                live.location == 0 && live.length == range.length
+        }
+    }
+
+    package func setAXValue(_ value: String, on element: AXUIElement, expectedPID: pid_t,
+                            expectedWindowID: CGWindowID?, replace: Bool = false,
+                            expectedOldValue: String? = nil) throws -> Bool {
+        try withWriter { lease in
+            let role = try nativeRole(element, pid: expectedPID, window: expectedWindowID)
+            let key = kAXValueAttribute as CFString
+            var writable = DarwinBoolean(false)
+            guard AXUIElementIsAttributeSettable(element, key, &writable) == .success, writable.boolValue,
+                  let fields = DesktopStateEngine.read(element, [kAXValueAttribute, kAXMinValueAttribute,
+                                                                 kAXMaxValueAttribute, kAXFocusedAttribute]),
+                  replace || fields[3] as? Bool == true,
+                  let old = fields[0] as? String ?? (fields[0] as? NSNumber)?.stringValue else { return false }
+            guard let edit = try AXValueEdit.prepare(value, role: role, old: old, replace: replace,
+                                                     expectedOldValue: expectedOldValue,
+                                                     minimum: (fields[1] as? NSNumber)?.doubleValue,
+                                                     maximum: (fields[2] as? NSNumber)?.doubleValue) else { return false }
+            let payload = edit.payload
+            try fence.acceptNative(lease)
+            guard try Self.acceptedAX(AXUIElementSetAttributeValue(element, key, payload)) else { return false }
+            guard let receipt = DesktopStateEngine.read(element, [kAXValueAttribute])?.first else {
+                throw InputGuardBlocked(reason: "The new control value could not be verified.")
+            }
+            if edit.matches(receipt) {
+                showIntent("Updating value…", under: lease)
+                return true
+            }
+            // Only a confirmed unchanged target can safely use the fallback.
+            if (receipt as? String ?? (receipt as? NSNumber)?.stringValue) == old { return false }
+            throw InputGuardBlocked(reason: "The control reported an unexpected value after editing.")
         }
     }
 }
@@ -695,24 +858,16 @@ private struct ClickGate {
 /// The thread owns this context for the entire lifetime of the C callback.
 /// No event-tap callback acquires the controller's input serialization lock.
 private final class TakeoverMonitor: Sendable {
-    let tag = Int64.random(in: 1...Int64.max)
-    let aborted = Atomic(false)
+    let fence: InputFence
     private let active = Atomic(false)
-    private let strictPointer = Atomic(false)
     private let loop = Mutex<CFRunLoop?>(nil)
-    private let expected = Mutex<(point: CGPoint, ns: UInt64)?>(nil)
     private let exited = DispatchGroup()
 
-    var canPost: Bool {
-        active.load(ordering: .acquiring) && !aborted.load(ordering: .acquiring)
-    }
+    init(_ fence: InputFence) { self.fence = fence }
 
-    func expectMove(to point: CGPoint) {
-        expected.withLock { $0 = (point, MachClock.nowNanos()) }
-    }
+    var canPost: Bool { active.load(ordering: .acquiring) && fence.running }
 
-    func start(stopOnMouseActivity: Bool) throws {
-        strictPointer.store(stopOnMouseActivity, ordering: .releasing)
+    func start() throws {
         let ready = DispatchSemaphore(value: 0)
         exited.enter()
         let thread = Thread { [self] in
@@ -723,18 +878,15 @@ private final class TakeoverMonitor: Sendable {
         thread.qualityOfService = .userInteractive
         thread.start()
         ready.wait()
-        guard canPost else {
+        guard active.load(ordering: .acquiring) else {
             stop()
             throw InputError.listenAccess
         }
     }
 
-    func disable() {
-        active.store(false, ordering: .releasing)
-    }
-
     func stop() {
-        disable()
+        active.store(false, ordering: .releasing)
+        fence.interrupt(cancel: true)
         loop.withLock { runLoop in
             guard let runLoop else { return }
             // Also works if stop races the thread's first CFRunLoopRun.
@@ -751,7 +903,7 @@ private final class TakeoverMonitor: Sendable {
         var taps: [CFMachPort] = []
         defer {
             if active.exchange(false, ordering: .acquiringAndReleasing) {
-                aborted.store(true, ordering: .releasing) // unexpected run loop exit
+                fence.interrupt(cancel: true) // unexpected run loop exit
             }
             for tap in taps { CFMachPortInvalidate(tap) }
             loop.withLock { $0 = nil }
@@ -759,11 +911,11 @@ private final class TakeoverMonitor: Sendable {
 
         // Quartz can silently remove key events from a mixed mask when access
         // is denied. Separate taps make that a startup failure.
-        var pointer: [CGEventType] = [.mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged]
-        if strictPointer.load(ordering: .acquiring) {
-            pointer += [.leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel]
-        }
-        let masks: [[CGEventType]] = [[.keyDown], pointer]
+        let masks: [[CGEventType]] = [
+            [.keyDown, .keyUp, .flagsChanged],
+            [.mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged,
+             .leftMouseDown, .rightMouseDown, .otherMouseDown, .leftMouseUp, .rightMouseUp, .otherMouseUp, .scrollWheel]
+        ]
         for types in masks {
             let mask = types.reduce(CGEventMask(0)) { $0 | (1 << $1.rawValue) }
             guard let tap = CGEvent.tapCreate(
@@ -771,7 +923,7 @@ private final class TakeoverMonitor: Sendable {
                 eventsOfInterest: mask, callback: { _, type, event, info in
                     if let info {
                         let monitor = Unmanaged<TakeoverMonitor>.fromOpaque(info).takeUnretainedValue()
-                        monitor.observe(type, event)
+                        monitor.fence.observe(type, event)
                     }
                     return Unmanaged.passUnretained(event)
                 }, userInfo: Unmanaged.passUnretained(self).toOpaque()
@@ -783,32 +935,12 @@ private final class TakeoverMonitor: Sendable {
             taps.append(tap)
             CFRunLoopAddSource(current, source, .defaultMode)
         }
-        if let cursor = CGEvent(source: nil)?.location { expected.withLock { $0 = (cursor, 0) } }
         loop.withLock { $0 = current }
         active.store(true, ordering: .releasing)
         ready.signal()
         CFRunLoopRun()
     }
 
-    func observe(_ type: CGEventType, _ event: CGEvent) {
-        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-            aborted.store(true, ordering: .releasing)
-            return
-        }
-        guard event.getIntegerValueField(.eventSourceUserData) != tag else { return }
-        if type == .keyDown {
-            let key = event.getIntegerValueField(.keyboardEventKeycode)
-            guard key == kVK_Escape ||
-                (key == kVK_ANSI_Period && event.flags.contains([.maskCommand, .maskShift])) else { return }
-        } else if !strictPointer.load(ordering: .acquiring) {
-            // Allow one millisecond for pointer relocation. Keys have no grace period.
-            guard let anchor = expected.withLock({ $0 }),
-                  MachClock.nowNanos() &- anchor.ns >= 1_000_000 else { return }
-            let point = event.location
-            guard hypot(point.x - anchor.point.x, point.y - anchor.point.y) > 60 else { return }
-        }
-        aborted.store(true, ordering: .releasing)
-    }
 }
 
 private struct Shortcut {

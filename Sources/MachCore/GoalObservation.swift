@@ -14,10 +14,45 @@ final class GoalObservation {
     private let tree: UniversalAppObserver.Result
     var snapshot: UniversalAppObserver.Snapshot { tree.snapshot }
     private let changes = GoalChanges()
+    private let selection: String?
+    var focusHandle: AXUIElement? { tree.focus?.handle }
+
+    private static func selectionOf(_ node: UniversalAppObserver.Node?) -> String? {
+        guard let node, !node.secure,
+              let value = DesktopStateEngine.read(node.handle, [kAXSelectedTextRangeAttribute], timeout: 0.05)?.first,
+              CFGetTypeID(value) == AXValueGetTypeID() else { return nil }
+        var range = CFRange()
+        guard AXValueGetValue(value as! AXValue, .cfRange, &range) else { return nil }
+        return "\(range.location):\(range.length)"
+    }
+
+    func matchesBeforeInterruption(_ earlier: GoalObservation) -> Bool {
+        guard context == earlier.context else { return false }
+        if let focus = tree.focus {
+            guard let old = earlier.tree.focus, old.agrees(with: focus) else { return false }
+        }
+        // A caret blink can change a few pixels. Require stronger equality
+        // on canvases where there is no editable element to cross-check.
+        let delta = ObservationImage.measuredDelta(capture.frame, from: earlier.capture.frame)
+        return PlanningPolicy.mayResume(before: earlier.snapshot, after: snapshot,
+                                        sameSelection: selection == earlier.selection,
+                                        hasTextRange: selection != nil, delta: delta)
+    }
+
+    func targetForQuestion(_ id: Int) throws -> PendingClarification.Target {
+        let live = try verifiedElement(id)
+        guard ["AXTextField", "AXSearchField", "AXComboBox", "AXSlider", "AXIncrementor"].contains(live.item.role),
+              !live.secure, let value = live.value, value.count < 120 else {
+            throw DesktopStateEngine.Failure.staleWindow
+        }
+        return .init(context: context, id: id, role: live.item.role, label: live.item.text,
+                     frame: live.item.frame, value: value, selection: Self.selectionOf(live))
+    }
 
     private init(context: DesktopContext, tree: UniversalAppObserver.Result, words: [TrackedObject],
                  capture: SemanticCapture, crop: DeepSeekCloudBrain.Crop) {
         self.context = context
+        self.selection = Self.selectionOf(tree.focus)
         self.controls = tree.controls
         self.words = words
         self.capture = capture
@@ -42,11 +77,11 @@ final class GoalObservation {
             masking: tree.masked, screenRect: capture.frame.screenRect).map(\.text)
     }
 
-    func verifiedElement(_ id: Int) throws -> TrackedObject {
+    func verifiedElement(_ id: Int) throws -> UniversalAppObserver.Node {
         guard let entry = tree.byID[id], !entry.isMenu, context.windowID != kCGNullWindowID else {
             throw DesktopStateEngine.Failure.staleWindow
         }
-        return try UniversalAppObserver.validate(entry, context: context).item
+        return try UniversalAppObserver.validate(entry, context: context)
     }
 
     func verifiedMenuItem(_ id: Int) throws -> AXUIElement {
@@ -60,7 +95,7 @@ final class GoalObservation {
               try DesktopStateEngine.frontmostOrDesktop() == context else { throw DesktopStateEngine.Failure.staleWindow }
         switch (tree.focus, live.node) {
         case (nil, nil): return
-        case let (before?, after?) where before.agrees(with: after): return
+        case let (before?, after?) where before.agrees(with: after) && selection == Self.selectionOf(after): return
         default: throw DesktopStateEngine.Failure.staleWindow
         }
     }

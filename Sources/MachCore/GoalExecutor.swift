@@ -124,13 +124,18 @@ extension GoalObservation {
     }
 
     func destination(for action: DesktopAction) -> CGPoint? {
-        if case .element(let id) = action, let item = snapshot.element(id), !item.menu {
+        let key: Int
+        switch action {
+        case .element(let id), .ask(let id, _): key = id
+        default: return action.primaryPoint
+        }
+        if let item = snapshot.element(key), !item.menu {
             return CGPoint(x: item.frame.midX, y: item.frame.midY)
         }
         return action.primaryPoint
     }
 
-    func dispatch(_ action: DesktopAction, input: NativeInputController) async throws -> Bool {
+    func dispatch(_ action: DesktopAction, input: NativeInputController, answer: String? = nil) async throws -> Bool {
         try Task.checkCancellation()
         guard !input.aborted, try DesktopStateEngine.frontmostOrDesktop() == context else {
             throw DesktopStateEngine.Failure.staleWindow
@@ -143,14 +148,46 @@ extension GoalObservation {
             if snapshot.element(key)?.menu == true {
                 try input.pressMenuItem(verifiedMenuItem(key), expectedPID: pid, expectedWindowID: window)
             } else {
-                let item = try verifiedElement(key)
+                let live = try verifiedElement(key)
+                let item = live.item
                 guard id != 0, frame.contains(item.activationPoint) else { throw DesktopStateEngine.Failure.staleWindow }
+                if try input.pressAX(live.handle, expectedPID: pid, expectedWindowID: id) { return true }
+                _ = try verifiedElement(key)
                 return try input.click(at: item.activationPoint, newCommand: true, expectedPID: pid,
                                        expectedWindowID: id, expectedWindowFrame: frame,
                                        targetLabel: item.role == "AXButton" ? String(item.text.prefix(48)) : nil)
             }
+        case let .ask(key, _):
+            guard let answer else { return false }
+            let live = try verifiedElement(key)
+            if try input.setAXValue(answer, on: live.handle, expectedPID: pid, expectedWindowID: id,
+                                    replace: true, expectedOldValue: live.value) { return true }
+            guard ["AXTextField", "AXSearchField", "AXComboBox"].contains(live.item.role),
+                  let old = live.value else { return false }
+            if !live.focused {
+                _ = try verifiedElement(key)
+                guard try input.click(at: live.item.activationPoint, newCommand: true, expectedPID: pid,
+                                      expectedWindowID: id, expectedWindowFrame: frame) else { return false }
+            }
+            guard let focus = UniversalAppObserver.focus(in: context).node, live.agrees(with: focus) else { return false }
+            if !old.isEmpty {
+                guard try input.selectForReplacement(live.handle, previous: old, expectedPID: pid,
+                                                     expectedWindowID: id) else { return false }
+            }
+            guard let checked = UniversalAppObserver.focus(in: context).node,
+                  live.agrees(with: checked) else { return false }
+            try input.typeText(answer, expectedPID: pid, expectedWindowID: id)
         case let .click(x, y):
-            return try input.click(at: CGPoint(x: x, y: y), newCommand: true, expectedPID: pid,
+            let point = CGPoint(x: x, y: y)
+            let candidates = snapshot.elements.filter { !$0.menu && $0.frame.contains(point) &&
+                ["AXButton", "AXCheckBox", "AXRadioButton", "AXLink", "AXSwitch"].contains($0.role) }
+            if candidates.count == 1, let candidate = candidates.first {
+                let entry = try verifiedElement(candidate.id)
+                if try input.pressAX(entry.handle, expectedPID: pid, expectedWindowID: id) { return true }
+                _ = try verifiedElement(candidate.id)
+            }
+            guard unchanged(at: point) else { throw DesktopStateEngine.Failure.staleWindow }
+            return try input.click(at: point, newCommand: true, expectedPID: pid,
                                    expectedWindowID: id, expectedWindowFrame: frame)
         case let .doubleClick(x, y):
             return try input.doubleClick(at: CGPoint(x: x, y: y), expectedPID: pid, expectedWindowID: id,
@@ -164,6 +201,9 @@ extension GoalObservation {
             return try await input.drag(from: CGPoint(x: x, y: y), to: end, expectedPID: pid,
                                         expectedWindowID: id, expectedWindowFrame: frame)
         case .type(let text):
+            try verifyFocus()
+            if let handle = focusHandle, snapshot.focused?.value == "",
+               try input.setAXValue(text, on: handle, expectedPID: pid, expectedWindowID: window) { return true }
             try verifyFocus()
             try input.typeText(text, expectedPID: pid, expectedWindowID: window)
         case .shortcut(let chord):

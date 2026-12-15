@@ -107,7 +107,10 @@ final class CursorCanvas {
     }
 
     private func show() {
-        if !panel.isVisible { panel.orderFrontRegardless() }
+        if !panel.isVisible {
+            panel.orderFrontRegardless()
+            ScreenCapturePipeline.overlayWindowsDidChange()
+        }
     }
 
     func fadeOut(duration: TimeInterval) {
@@ -116,7 +119,10 @@ final class CursorCanvas {
     }
 
     func clear() {
-        if panel.isVisible { panel.orderOut(nil) }
+        if panel.isVisible {
+            panel.orderOut(nil)
+            ScreenCapturePipeline.overlayWindowsDidChange()
+        }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         pointer.removeAllAnimations()

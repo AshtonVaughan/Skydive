@@ -27,7 +27,7 @@ func cursorDemo(_ arguments: ArraySlice<String>) async throws {
         (export, "Clicking Export PDF"),
         (point(0.37, 0.65), "Preview complete")
     ]
-    let cursor = SkydiveCursorOverlay(cursorSpeed: .smooth)
+    let cursor = SkydiveCursorOverlay(cursorSpeed: .balanced)
     defer { cursor.close() }
     let clock = ContinuousClock()
     let start = clock.now

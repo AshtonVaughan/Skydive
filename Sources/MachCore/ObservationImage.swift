@@ -147,11 +147,12 @@ package final class ObservationImage {
     /// Measure real RGBA changes, rather than estimating a percentage from
     /// hash distance. Resized windows are compared in normalized coordinates.
     static func visualDeltaPct(_ frame: CapturedFrame, from before: CapturedFrame) -> Double {
-        guard let shared, let reading = try? shared.measure(frame.texture, bounds: frame.contentPixels,
-            previous: before.texture, priorBounds: before.contentPixels) else {
-            // Without evidence never count a failed measurement as progress.
-            return 0
-        }
-        return reading.visualDeltaPct
+        // Without evidence never count a failed measurement as progress.
+        measuredDelta(frame, from: before) ?? 0
+    }
+
+    static func measuredDelta(_ frame: CapturedFrame, from before: CapturedFrame) -> Double? {
+        try? shared?.measure(frame.texture, bounds: frame.contentPixels,
+                             previous: before.texture, priorBounds: before.contentPixels).visualDeltaPct
     }
 }

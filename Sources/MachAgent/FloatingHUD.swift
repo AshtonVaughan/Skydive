@@ -3,8 +3,6 @@ import Carbon.HIToolbox
 import MachCore
 import Synchronization
 
-/// Start AppKit synchronously on the process's main thread. In particular,
-/// never activate the agent or make the panel key when presenting the HUD.
 @MainActor
 func runHUD(_ arguments: ArraySlice<String>) throws {
     let options = try SemanticOptions(command: "hud", arguments: arguments)
@@ -18,281 +16,74 @@ func runHUD(_ arguments: ArraySlice<String>) throws {
 }
 
 private enum HUDMode: String, CaseIterable {
-    case guide = "Guide", assist = "Assist", execute = "Execute", local = "Local-Only"
+    case control = "Control", collaborate = "Collaborate", teach = "Teach", observe = "Observe", execute = "Execute"
 
     var hint: String {
         switch self {
-        case .guide: return "Preview a command and highlight its target."
-        case .assist: return "Preview · Cloud may see the screen."
-        case .execute: return "Live control · Cloud may see the screen."
-        case .local: return "Preview using local tools only."
+        case .control: return "Run one action"
+        case .collaborate: return "Confirm each action"
+        case .teach: return "Show instructions only"
+        case .observe: return "Watch for changes locally"
+        case .execute: return "Run a multi-step goal"
         }
     }
+
+    var canAct: Bool { self != .teach && self != .observe }
 }
 
-/// A nonactivating panel can temporarily borrow keyboard focus from another
-/// app for text editing. Only the command field should request it.
+/// Each submitted command owns its task, input fence and clarification.
+/// Late callbacks can never clear a newer task or answer its question.
 @MainActor
-private final class CommandField: NSTextField {
-    override var needsPanelToBecomeKey: Bool { true }
-    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-}
-
-@MainActor
-private final class CommandPanel: NSPanel {
-    override var canBecomeMain: Bool { false }
-    override var canBecomeKey: Bool { true }
-
-    // Accessory apps have no Edit menu to forward standard field shortcuts.
-    override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        if let editor = firstResponder as? NSTextView, editor.isFieldEditor,
-           event.modifierFlags.intersection([.command, .option, .control, .shift]) == .command {
-            switch event.charactersIgnoringModifiers?.lowercased() {
-            case "a": editor.selectAll(nil)
-            case "x": editor.cut(nil)
-            case "c": editor.copy(nil)
-            case "v": editor.paste(nil)
-            case "z": editor.undoManager?.undo()
-            default: return super.performKeyEquivalent(with: event)
-            }
-            return true
-        }
-        return super.performKeyEquivalent(with: event)
-    }
-}
-
-@MainActor
-private final class FloatingHUD: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
+private final class FloatingHUD: NSObject, NSApplicationDelegate {
     private let options: SemanticOptions
     private let cursor: SkydiveCursorOverlay
-
-    init(options: SemanticOptions) {
-        self.options = options
-        self.cursor = SkydiveCursorOverlay(cursorSpeed: options.cursorSpeed)
-        super.init()
-    }
-
-    private let panel = CommandPanel(contentRect: NSRect(x: 0, y: 0, width: 492, height: 142),
-                                     styleMask: [.nonactivatingPanel, .titled, .fullSizeContentView, .hudWindow],
-                                     backing: .buffered, defer: false)
-    private let speeds = NSPopUpButton(frame: .zero, pullsDown: false)
-    private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-    private let toggleItem = NSMenuItem()
-    private let field = CommandField()
-    private let submitButton = NSButton()
-    private let modes = NSSegmentedControl(labels: HUDMode.allCases.map(\.rawValue), trackingMode: .selectOne,
-                                           target: nil, action: nil)
-    private let dot = NSView()
-    private let feedback = NSTextField(labelWithString: "")
-    private var mode = HUDMode.guide
+    private let hud = SkydiveHUD()
+    private let overlay = SkydiveOverlayEngine()
+    private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+    private var mode = HUDMode.teach
+    private var deep: Bool
     private var router = AdaptiveRouter()
     private var gate: NativeInputController?
     private var command: Task<Void, Never>?
     private var watcher: Task<Void, Never>?
-    private var monitors: [Any] = []
+    private var folding: Task<Void, Never>?
+    private var speech: SpeechEngine?
+    private var voiceTask: Task<Void, Never>?
+    private nonisolated let voiceGate = Mutex<(UUID?, NativeInputController?)>((nil, nil))
+    private var pending: AsyncStream<String>.Continuation?
     private var signals: [DispatchSourceSignal] = []
+    private let keys = HUDKeys()
+    private var label = ""
+
+    init(options: SemanticOptions) {
+        self.options = options
+        deep = options.thinking
+        cursor = SkydiveCursorOverlay(cursorSpeed: options.cursorSpeed)
+        super.init()
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        buildPanel()
-        buildMenu()
-        installStops()
-        showPanel()
-        // The system's proxy window for a menu bar item may report a sentinel
-        // number outside the 32-bit WindowServer ID range.
-        let ids = [panel, statusItem.button?.window].compactMap { window -> CGWindowID? in
-            guard let number = window?.windowNumber, number > 0 else { return nil }
-            return CGWindowID(exactly: number)
+        item.button?.image = NSImage(systemSymbolName: "cursorarrow.rays", accessibilityDescription: "Project Mach")
+        hud.onSubmit = { [weak self] in self?.submit($0) }
+        hud.onStop = { [weak self] in self?.stop() }
+        hud.onVoice = { [weak self] in self?.toggleVoice() }
+        hud.onUpdate = { [weak self] frames, focus in
+            self?.gate?.setComposer(frames: frames, keyboardFocused: focus)
         }
-        ScreenCapturePipeline.setOverlayWindowIDs(Set(ids))
-    }
-
-    func applicationWillTerminate(_ notification: Notification) {
-        stop()
-        cursor.close()
-        monitors.forEach(NSEvent.removeMonitor)
-        signals.forEach { $0.cancel() }
-        NSStatusBar.system.removeStatusItem(statusItem)
-        ScreenCapturePipeline.setOverlayWindowIDs([])
-    }
-
-    private func buildPanel() {
-        panel.title = "Project Mach — Assistant"
-        panel.titleVisibility = .hidden
-        panel.titlebarAppearsTransparent = true
-        panel.titlebarSeparatorStyle = .none
-        panel.hidesOnDeactivate = false
-        panel.becomesKeyOnlyIfNeeded = true
-        panel.isFloatingPanel = true
-        panel.level = .floating
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
-        panel.isMovableByWindowBackground = true
-        panel.isReleasedWhenClosed = false
-        panel.sharingType = .none
-        panel.animationBehavior = .none
-        panel.appearance = NSAppearance(named: .darkAqua)
-        panel.isOpaque = false
-        panel.backgroundColor = .clear
-        panel.hasShadow = true
-
-        let body = NSVisualEffectView(frame: NSRect(origin: .zero, size: panel.frame.size))
-        body.material = .hudWindow
-        body.state = .active
-        body.blendingMode = .behindWindow
-        body.wantsLayer = true
-        panel.contentView = body
-
-        let mark = NSImageView()
-        mark.image = NSImage(systemSymbolName: "bolt.horizontal.fill", accessibilityDescription: nil)
-        mark.setAccessibilityElement(false)
-        mark.contentTintColor = .systemCyan
-        let name = NSTextField(labelWithString: "Mach")
-        name.font = .systemFont(ofSize: 16, weight: .semibold)
-        modes.selectedSegment = 0
-        modes.target = self
-        modes.action = #selector(changeMode)
-        modes.setAccessibilityLabel("Mode")
-        for (index, option) in HUDMode.allCases.enumerated() {
-            modes.setToolTip(option.hint, forSegment: index)
+        hud.onFocus = { [weak self] in
+            guard let self, self.pending == nil, self.mode.canAct else { return }
+            self.gate?.pause()
         }
-        let stop = NSButton(title: "STOP", image: NSImage(systemSymbolName: "stop.fill",
-                            accessibilityDescription: nil) ?? NSImage(), target: self, action: #selector(self.stop))
-        // Native accent bezels dim when this accessory isn't active. Preserve
-        // the emergency affordance even while another app owns focus.
-        stop.isBordered = false
-        stop.wantsLayer = true
-        stop.layer?.backgroundColor = NSColor(srgbRed: 0.78, green: 0.16, blue: 0.20, alpha: 1).cgColor
-        stop.layer?.cornerRadius = 9
-        stop.layer?.cornerCurve = .continuous
-        stop.contentTintColor = .white
-        stop.font = .systemFont(ofSize: 12, weight: .bold)
-        stop.imagePosition = .imageLeft
-        stop.imageHugsTitle = true
-        stop.toolTip = "Stop Mach (Esc or ⌘⇧.)"
-        stop.sendAction(on: .leftMouseDown)
-
-        let entry = NSView()
-        entry.wantsLayer = true
-        entry.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.09).cgColor
-        entry.layer?.cornerRadius = 12
-        entry.layer?.cornerCurve = .continuous
-        entry.layer?.borderColor = NSColor.white.withAlphaComponent(0.16).cgColor
-        entry.layer?.borderWidth = 1
-        field.isBordered = false
-        field.drawsBackground = false
-        field.usesSingleLineMode = true
-        field.cell?.isScrollable = true
-        field.font = .systemFont(ofSize: 16)
-        field.focusRingType = .none
-        field.placeholderString = "Ask Mach to do something…"
-        field.setAccessibilityLabel("Command")
-        field.delegate = self
-        submitButton.isBordered = false
-        submitButton.image = NSImage(systemSymbolName: "arrow.up.circle.fill", accessibilityDescription: nil)?
-            .withSymbolConfiguration(.init(pointSize: 26, weight: .medium))
-        submitButton.contentTintColor = .systemCyan
-        submitButton.target = self
-        submitButton.action = #selector(submit)
-        submitButton.toolTip = "Submit command (Return)"
-        submitButton.setAccessibilityLabel("Submit command")
-        dot.wantsLayer = true
-        dot.layer?.cornerRadius = 4
-        feedback.font = .monospacedDigitSystemFont(ofSize: 13, weight: .medium)
-        feedback.textColor = NSColor(white: 0.91, alpha: 1)
-        feedback.lineBreakMode = .byTruncatingTail
-        feedback.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-
-        speeds.controlSize = .small
-        speeds.setAccessibilityLabel("Cursor speed")
-        speeds.toolTip = "Cursor speed. Instant disables cursor feedback for live actions."
-        for speed in CursorSpeed.allCases {
-            speeds.addItem(withTitle: speed.rawValue.capitalized)
-            speeds.lastItem?.image = NSImage(systemSymbolName: "cursorarrow.motionlines",
-                accessibilityDescription: nil)?.withSymbolConfiguration(.init(pointSize: 12, weight: .medium))
+        overlay.onDismiss = { [weak self] id in
+            if id == "question" { self?.stop() }
         }
-        speeds.selectItem(withTitle: cursor.cursorSpeed.rawValue.capitalized)
-        speeds.target = self
-        speeds.action = #selector(changeSpeed)
-        for view in [mark, name, modes, stop, entry, dot, feedback, speeds] {
-            view.translatesAutoresizingMaskIntoConstraints = false
-            body.addSubview(view)
-        }
-        for view in [field, submitButton] {
-            view.translatesAutoresizingMaskIntoConstraints = false
-            entry.addSubview(view)
-        }
-        NSLayoutConstraint.activate([
-            mark.leadingAnchor.constraint(equalTo: body.leadingAnchor, constant: 16),
-            mark.centerYAnchor.constraint(equalTo: modes.centerYAnchor),
-            mark.widthAnchor.constraint(equalToConstant: 18),
-            name.leadingAnchor.constraint(equalTo: mark.trailingAnchor, constant: 5),
-            name.centerYAnchor.constraint(equalTo: modes.centerYAnchor),
-            modes.leadingAnchor.constraint(equalTo: name.trailingAnchor, constant: 16),
-            modes.centerYAnchor.constraint(equalTo: body.topAnchor, constant: 28),
-            stop.leadingAnchor.constraint(equalTo: modes.trailingAnchor, constant: 12),
-            stop.centerYAnchor.constraint(equalTo: modes.centerYAnchor),
-            stop.trailingAnchor.constraint(equalTo: body.trailingAnchor, constant: -16),
-            stop.widthAnchor.constraint(equalToConstant: 78),
-            stop.heightAnchor.constraint(equalToConstant: 28),
-            entry.leadingAnchor.constraint(equalTo: body.leadingAnchor, constant: 16),
-            entry.trailingAnchor.constraint(equalTo: body.trailingAnchor, constant: -16),
-            entry.topAnchor.constraint(equalTo: body.topAnchor, constant: 52),
-            entry.heightAnchor.constraint(equalToConstant: 46),
-            field.leadingAnchor.constraint(equalTo: entry.leadingAnchor, constant: 12),
-            field.trailingAnchor.constraint(equalTo: submitButton.leadingAnchor, constant: -8),
-            field.centerYAnchor.constraint(equalTo: entry.centerYAnchor),
-            submitButton.trailingAnchor.constraint(equalTo: entry.trailingAnchor, constant: -8),
-            submitButton.centerYAnchor.constraint(equalTo: entry.centerYAnchor),
-            submitButton.widthAnchor.constraint(equalToConstant: 32),
-            submitButton.heightAnchor.constraint(equalToConstant: 32),
-            dot.leadingAnchor.constraint(equalTo: entry.leadingAnchor, constant: 3),
-            dot.centerYAnchor.constraint(equalTo: body.bottomAnchor, constant: -22),
-            dot.widthAnchor.constraint(equalToConstant: 8),
-            dot.heightAnchor.constraint(equalToConstant: 8),
-            feedback.leadingAnchor.constraint(equalTo: dot.trailingAnchor, constant: 9),
-            feedback.trailingAnchor.constraint(equalTo: speeds.leadingAnchor, constant: -8),
-            speeds.centerYAnchor.constraint(equalTo: dot.centerYAnchor),
-            speeds.trailingAnchor.constraint(equalTo: entry.trailingAnchor),
-            speeds.widthAnchor.constraint(equalToConstant: 106),
-            feedback.centerYAnchor.constraint(equalTo: dot.centerYAnchor)
-        ])
-        if let area = NSScreen.main?.visibleFrame {
-            panel.setFrameOrigin(NSPoint(x: area.maxX - panel.frame.width - 24, y: area.maxY - panel.frame.height - 24))
-        }
-        status(mode.hint)
-    }
-
-    private func buildMenu() {
-        let button = statusItem.button
-        button?.image = NSImage(systemSymbolName: "bolt.horizontal.fill", accessibilityDescription: "Project Mach")
-        button?.toolTip = "Project Mach"
-        let menu = NSMenu()
-        toggleItem.target = self
-        toggleItem.action = #selector(toggle)
-        menu.addItem(toggleItem)
-        let stop = menu.addItem(withTitle: "Stop Mach", action: #selector(self.stop), keyEquivalent: ".")
-        stop.target = self
-        stop.keyEquivalentModifierMask = [.command, .shift]
-        menu.addItem(.separator())
-        menu.addItem(withTitle: "Quit Mach", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
-        statusItem.menu = menu
-    }
-
-    private func installStops() {
-        // Preview commands may run without input posting rights. Execute also
-        // arms the lower-latency Quartz takeover tap before any work starts.
-        func isStop(_ e: NSEvent) -> Bool {
-            e.keyCode == kVK_Escape ||
-                (e.keyCode == kVK_ANSI_Period && e.modifierFlags.contains([.command, .shift]))
-        }
-        if let local = NSEvent.addLocalMonitorForEvents(matching: .keyDown, handler: { [weak self] e in
-            guard isStop(e) else { return e }
-            self?.stop()
-            return nil
-        }) { monitors.append(local) }
-        if let global = NSEvent.addGlobalMonitorForEvents(matching: .keyDown, handler: { [weak self] e in
-            guard let self, isStop(e), self.gate != nil || self.cursor.isVisible else { return }
-            self.stop()
-        }) { monitors.append(global) }
+        keys.start(toggle: { [weak self] in self?.toggle() },
+                   voice: { [weak self] in self?.toggleVoice() },
+                   dragEnd: { [weak self] in self?.hud.snapAfterDrag() },
+                   stop: { [weak self] in
+                       guard let self, self.gate == nil || !self.mode.canAct else { return }
+                       self.stop()
+                   })
         for number in [SIGTERM, SIGINT] {
             signal(number, SIG_IGN)
             let source = DispatchSource.makeSignalSource(signal: number, queue: .main)
@@ -300,213 +91,383 @@ private final class FloatingHUD: NSObject, NSApplicationDelegate, NSTextFieldDel
             source.resume()
             signals.append(source)
         }
+        hud.show()
+        updateMenu()
+        let windows = hud.panels + [item.button?.window].compactMap { $0 }
+        ScreenCapturePipeline.setOverlayWindowIDs(Set(windows.compactMap { window in
+            window.windowNumber > 0 ? CGWindowID(exactly: window.windowNumber) : nil
+        }))
     }
 
-    private func status(_ text: String, color: NSColor = .systemGreen) {
-        dot.layer?.backgroundColor = color.cgColor
-        feedback.stringValue = text
-        feedback.toolTip = text
+    func applicationWillTerminate(_ notification: Notification) {
+        stop()
+        cursor.close()
+        overlay.close()
+        hud.close()
+        keys.close()
+        signals.forEach { $0.cancel() }
+        NSStatusBar.system.removeStatusItem(item)
+        ScreenCapturePipeline.setOverlayWindowIDs([])
     }
 
-    private func showPanel() {
-        toggleItem.title = "Hide Mach"
-        panel.orderFrontRegardless()
+    private func updateMenu() {
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        func entry(_ title: String, _ selector: Selector, tag: Int = 0, selected: Bool = false,
+                   enabled: Bool = true) -> NSMenuItem {
+            let row = menu.addItem(withTitle: title, action: selector, keyEquivalent: "")
+            row.target = self
+            row.state = selected ? .on : .off
+            row.tag = tag
+            row.isEnabled = enabled
+            return row
+        }
+        func heading(_ text: String) {
+            menu.addItem(.separator())
+            menu.addItem(.sectionHeader(title: text))
+        }
+        _ = entry(hud.visible ? "Hide Mach     ⌃Space" : "Show Mach     ⌃Space", #selector(toggle))
+        _ = entry(speech == nil ? "Start voice     ⌘D" : "End voice     ⌘D", #selector(toggleVoice),
+                  enabled: mode != .observe)
+        _ = entry("Stop", #selector(stop))
+        _ = entry("Clear annotations", #selector(clear))
+        heading("Mode")
+        for (index, value) in HUDMode.allCases.enumerated() {
+            entry(value.rawValue, #selector(selectMode), tag: index, selected: mode == value).toolTip = value.hint
+        }
+        heading("Model speed")
+        _ = entry("Default", #selector(selectModel), selected: !deep, enabled: gate == nil)
+        _ = entry("Deep", #selector(selectModel), tag: 1, selected: deep, enabled: gate == nil)
+        heading("Action speed")
+        for (index, speed) in CursorSpeed.allCases.enumerated() {
+            let title = "\(speed.rawValue.capitalized)  ·  \(Int((speed.glideDuration * 1000).rounded())) ms"
+            _ = entry(title, #selector(selectSpeed), tag: index, selected: cursor.cursorSpeed == speed, enabled: gate == nil)
+        }
+        menu.addItem(.separator())
+        menu.addItem(withTitle: "Quit Mach", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        item.menu = menu
+        item.button?.toolTip = "Mach · \(mode.rawValue) · \(mode.hint)"
+        keys.setVisible(hud.visible)
+    }
+
+    @objc private func selectModel(_ sender: NSMenuItem) {
+        guard gate == nil else { return }
+        deep = sender.tag == 1
+        updateMenu()
+    }
+
+    @objc private func selectSpeed(_ sender: NSMenuItem) {
+        guard gate == nil else { return }
+        cursor.cursorSpeed = CursorSpeed.allCases[sender.tag]
+        updateMenu()
+    }
+
+    @objc private func selectMode(_ sender: NSMenuItem) {
+        stop()
+        mode = HUDMode.allCases[sender.tag]
+        hud.show()
+        updateMenu()
+        if mode == .observe { submit("Observe") }
+        else { feedback("\(mode.rawValue) · \(mode.hint)") }
     }
 
     @objc private func toggle() {
-        if panel.isVisible {
+        if hud.visible {
             stop()
-            cursor.hide()
-            panel.orderOut(nil)
-            toggleItem.title = "Show Mach"
+            hud.hide()
         } else {
-            showPanel()
+            hud.show(focus: true)
         }
+        updateMenu()
     }
 
-    @objc private func changeSpeed() {
-        guard CursorSpeed.allCases.indices.contains(speeds.indexOfSelectedItem) else { return }
+    @objc private func clear() {
+        if pending != nil { stop() }
+        overlay.clearAnnotations()
         cursor.hide()
-        cursor.cursorSpeed = CursorSpeed.allCases[speeds.indexOfSelectedItem]
-    }
-
-    @objc private func changeMode() {
-        let selected = modes.selectedSegment
-        guard HUDMode.allCases.indices.contains(selected) else { return }
-        if gate != nil { stop() }
-        cursor.hide()
-        modes.selectedSegment = selected
-        mode = HUDMode.allCases[selected]
-        let hint = options.localOnly && (mode == .execute || mode == .assist)
-            ? (mode == .execute ? "Live multi-step control on this Mac." : "Preview a goal step on this Mac.") : mode.hint
-        status(hint, color: mode == .execute ? .systemOrange : .systemGreen)
-    }
-
-    func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
-        guard selector == #selector(NSResponder.insertNewline(_:)) else { return false }
-        submit()
-        return true
-    }
-
-    private func releaseEditor() {
-        panel.makeFirstResponder(nil)
-        if panel.isKeyWindow {
-            // Relinquish the borrowed keyboard focus before posting commands.
-            panel.orderOut(nil)
-            panel.orderFrontRegardless()
-        }
     }
 
     @objc private func stop() {
-        let showFeedback = (cursor.isVisible || gate != nil) && cursor.cursorSpeed != .instant
         gate?.abort()
         command?.cancel()
+        pending?.finish()
+        if pending != nil { hud.releaseEditor(clearDraft: true) }
+        pending = nil
+        stopVoice()
         reset()
+        overlay.clearAnnotations()
         cursor.hide()
-        releaseEditor()
+        hud.releaseEditor()
         let previous = router
         router = AdaptiveRouter()
         Task { await previous.close() }
-        mode = .guide
-        modes.selectedSegment = 0
-        status("Stopped. Guide mode is ready.", color: .systemOrange)
-        if showFeedback { cursor.showStatus("Stopped") }
+        feedback("Stopped")
     }
 
     private func reset() {
         watcher?.cancel()
         watcher = nil
+        gate?.stopMonitoring()
         command = nil
         gate = nil
-        speeds.isEnabled = true
-        field.isEnabled = true
-        submitButton.isEnabled = true
+        voiceGate.withLock { $0.1 = nil }
+        updateMenu()
     }
 
-    @objc private func submit() {
-        let prompt = (field.currentEditor()?.string ?? field.stringValue).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard gate == nil, !prompt.isEmpty else { return }
-        let owner = NSWorkspace.shared.frontmostApplication?.processIdentifier
-        let liveFeedback = mode == .execute && cursor.cursorSpeed != .instant
-        let input = NativeInputController(overlay: liveFeedback ? cursor : nil)
-        gate = input
-        cursor.hide()
-        releaseEditor()
-        speeds.isEnabled = false
-        field.isEnabled = false
-        submitButton.isEnabled = false
-        status(mode == .local ? "Resolving locally…" : "Resolving command…", color: .systemOrange)
-        command = Task { [weak self, router, mode] in
-            guard let self, self.gate === input else { return }
-            defer {
-                input.stopMonitoring()
-                if self.gate === input { self.reset() }
+    private func feedback(_ message: String, fold: Bool = false) {
+        label = message
+        folding?.cancel()
+        hud.present(message, voice: speech != nil, busy: gate != nil, compact: fold)
+        guard !fold else { return }
+        folding = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(2.5))
+            guard !Task.isCancelled, let self, self.pending == nil else { return }
+            let compact = self.gate != nil || self.speech != nil
+            let text = self.gate != nil ? self.label : self.speech != nil ? "Listening" : ""
+            self.hud.present(text, voice: self.speech != nil, busy: self.gate != nil, compact: compact)
+        }
+    }
+
+    private func stopVoice() {
+        voiceGate.withLock { $0.0 = nil }
+        voiceTask?.cancel()
+        voiceTask = nil
+        let old = speech
+        speech = nil
+        old?.stop()
+    }
+
+    @objc private func toggleVoice() {
+        guard mode != .observe else { feedback("Voice is off while observing"); return }
+        if !hud.visible { hud.show() }
+        if speech != nil {
+            stopVoice()
+            feedback(gate != nil ? label : "")
+            if pending != nil { hud.expand() }
+            updateMenu()
+            return
+        }
+        let session = UUID()
+        voiceGate.withLock { $0.0 = session }
+        let token = SpeechEngine(locale: options.locale, onAbort: { [weak self] in
+            self?.voiceGate.withLock { $0.0 == session ? $0.1 : nil }?.abort()
+            Task { @MainActor in
+                guard let self, self.voiceGate.withLock({ $0.0 == session }) else { return }
+                self.stop()
+            }
+        })
+        speech = token
+        updateMenu()
+        feedback("Starting voice")
+        voiceTask = Task { [weak self, token] in
+            let handler: @Sendable (Error) -> Void = { [weak self, weak token] error in
+                Task { @MainActor in
+                    guard let self, let token, self.speech === token else { return }
+                    self.stopVoice()
+                    self.updateMenu()
+                    self.feedback(error.localizedDescription)
+                }
             }
             do {
-                if mode == .execute {
-                    try input.startMonitoring(stopOnMouseActivity: true)
-                    self.watcher = Task { [weak self] in
-                        while !Task.isCancelled, self?.gate === input {
-                            if input.aborted { self?.stop(); return }
-                            try? await Task.sleep(for: .milliseconds(8))
-                        }
+                try await token.start(onPartial: { [weak self, weak token] words in
+                    Task { @MainActor in
+                        guard let self, let token, self.speech === token, self.gate?.yielded != true else { return }
+                        self.feedback(words, fold: self.pending == nil)
+                    }
+                }, onFinal: { [weak self, weak token] words in
+                    Task { @MainActor in
+                        guard let self, let token, self.speech === token, !SpeechEngine.isInterruption(words) else { return }
+                        self.submit(words)
+                    }
+                }, onError: handler)
+                guard let self, self.speech === token else { token.stop(); return }
+                self.feedback("Listening")
+            } catch { handler(error) }
+        }
+    }
+
+    private func submit(_ raw: String) {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let verb = text.lowercased().trimmingCharacters(in: .punctuationCharacters)
+        guard !text.isEmpty else { return }
+        if ["stop", "cancel", "abort"].contains(verb) { stop(); return }
+        if overlay.handleCommand(text) { return }
+        if let pending {
+            hud.releaseEditor(clearDraft: true)
+            pending.yield(text)
+            pending.finish()
+            self.pending = nil
+            return
+        }
+        if verb == "continue", let gate {
+            hud.releaseEditor(clearDraft: true)
+            gate.requestContinue()
+            return
+        }
+        guard gate == nil else {
+            feedback("Stop the current task before starting another.")
+            return
+        }
+        hud.releaseEditor()
+        let owner = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        let live = mode.canAct && cursor.cursorSpeed != .instant
+        let input = NativeInputController(overlay: live ? cursor : nil)
+        gate = input
+        voiceGate.withLock { $0.1 = input }
+        hud.updateFrames()
+        updateMenu()
+        clear()
+        feedback(mode == .observe ? "Watching locally" : "Working")
+        command = Task { [weak self, router, mode] in
+            guard let self, self.gate === input else { return }
+            var final = ""
+            defer {
+                if self.gate === input {
+                    if input.aborted { self.stop() }
+                    else {
+                        self.reset()
+                        self.feedback(final)
                     }
                 }
-                if mode == .execute || mode == .assist {
-                    guard let owner, owner != getpid(), !self.panel.isKeyWindow else {
+            }
+            do {
+                switch mode {
+                case .observe:
+                    try await observeLocally { [weak self] change in
+                        guard let self, self.gate === input else { return }
+                        self.feedback(change, fold: true)
+                    }
+                case .teach:
+                    let result = try await router.route(prompt: text, localOnly: self.options.localOnly,
+                        thinking: self.deep, shareScreen: self.options.share, pushDashboard: self.options.push,
+                        holoMode: self.options.holoMode, pushPipeline: self.options.pushPipeline)
+                    try Task.checkCancellation()
+                    guard self.gate === input, NSWorkspace.shared.frontmostApplication?.processIdentifier == owner else {
+                        throw AgentError("The frontmost app changed. Ask again.")
+                    }
+                    self.guide(result)
+                    final = String(format: "%@ · %.1f ms", result.tier.rawValue.capitalized, result.latencyMs)
+                case .control, .collaborate, .execute:
+                    guard let owner, owner != getpid(), !self.hud.hasFocus else {
                         throw AgentError("Choose a destination app before starting.")
                     }
-                    var config = self.options.configuration
-                    config.execute = mode == .execute
-                    config.initialOwner = owner
-                    let latest = Mutex<AgentStep?>(nil)
-                    let result = try await CoherentAgentEngine.run(goal: prompt, options: config,
-                        router: router, input: input, uncover: { [weak self] point in
-                            self?.uncover(CGPoint(x: point.x, y: CGDisplayBounds(CGMainDisplayID()).height - point.y))
-                        }) { [weak self] step in
-                            latest.withLock { $0 = step }
-                            Task { @MainActor [weak self] in
-                                guard let self, self.gate === input else { return }
-                                self.status(Self.describe(step))
-                            }
-                        }
-                    guard self.gate === input, !input.aborted else { self.stopIfCurrent(input); return }
-                    let step = latest.withLock { $0 }
-                    let summary = step.map(Self.describe) ?? "No available action"
-                    let label: String
-                    switch result {
-                    case .done: label = step?.outcome ?? "Verified"
-                    case .preview: label = "Preview · " + summary
-                    case .noProgress: label = "Stopped · No progress"
-                    case .maxSteps: label = "Step limit reached"
-                    case .dispatched: label = "Sent · " + (step?.outcome ?? "Outcome unconfirmed")
-                    default: label = step?.outcome ?? result.rawValue
-                    }
-                    self.status(label, color: [.done, .preview].contains(result) ? .systemGreen : .systemOrange)
-                    self.feedback.toolTip = summary
-                    return
+                    try input.startMonitoring()
+                    self.watch(input)
+                    final = try await self.run(text, input: input, owner: owner, router: router)
                 }
-                let result = try await router.route(prompt: prompt, localOnly: mode == .local || self.options.localOnly,
-                    pushDashboard: self.options.push, holoMode: self.options.holoMode, pushPipeline: self.options.pushPipeline)
-                try Task.checkCancellation()
-                guard self.gate === input, !input.aborted else { self.stopIfCurrent(input); return }
-                guard NSWorkspace.shared.frontmostApplication?.processIdentifier == owner else {
-                    throw AgentError("The active application changed. Try the command again.")
-                }
-                let label = "Preview"
-                if case .click(let x, let y) = result.action {
-                    let point = NSPoint(x: CGFloat(x), y: CGDisplayBounds(CGMainDisplayID()).height - CGFloat(y))
-                    self.uncover(point)
-                    self.guide(to: CGPoint(x: x, y: y), decision: result)
-                }
-                let timing = String(format: "%.2f ms", result.latencyMs)
-                let fields = result.action == .done
-                    ? ["Unresolved", timing, result.action.description, result.detail]
-                    : [label, result.tier.rawValue, timing, result.action.description]
-                self.status(fields.joined(separator: "  ·  "),
-                            color: result.action == .done ? .systemOrange : .systemGreen)
-                if result.action != .done { self.feedback.toolTip = result.detail + " — " + self.feedback.stringValue }
             } catch {
-                guard self.gate === input else { return }
-                if input.aborted || Task.isCancelled { self.stop() }
-                else {
-                    self.cursor.hide()
-                    self.status(error.localizedDescription, color: .systemRed)
-                }
+                final = error.localizedDescription
             }
         }
     }
 
-    private static func describe(_ step: AgentStep) -> String {
-        let timing = String(format: "%.1f ms", step.latencyMs)
-        return [step.model ?? step.tier, timing, step.action, step.outcome].joined(separator: " · ")
+    private func watch(_ input: NativeInputController) {
+        watcher = Task { [weak self] in
+            var paused = false
+            while !Task.isCancelled, let self, self.gate === input {
+                if input.aborted { self.stop(); return }
+                if input.yielded != paused {
+                    paused = input.yielded
+                    self.feedback(paused ? "Waiting for mouse to stop moving" : "Working", fold: true)
+                }
+                try? await Task.sleep(for: .milliseconds(10))
+            }
+        }
     }
 
-    private func stopIfCurrent(_ input: NativeInputController) {
-        if gate === input { stop() }
+    private func run(_ goal: String, input: NativeInputController, owner: pid_t, router: AdaptiveRouter) async throws -> String {
+        var config = options.configuration
+        config.execute = true
+        config.cursorSpeed = cursor.cursorSpeed
+        config.thinking = deep
+        config.initialOwner = owner
+        if mode == .control { config.maxSteps = 1 }
+        config.onStatus = { [weak self] status in
+            guard let self, self.gate === input, self.pending == nil else { return }
+            self.feedback(status, fold: true)
+        }
+        config.onQuestion = { [weak self] question in
+            await self?.ask(question, input: input)
+        }
+        if mode == .collaborate {
+            config.onApproval = { [weak self] action in
+                let response = await self?.ask("\(action)\nContinue?", input: input)
+                return ["yes", "continue", "confirm"].contains(response?.lowercased()
+                    .trimmingCharacters(in: .punctuationCharacters) ?? "")
+            }
+        }
+        let last = Mutex<AgentStep?>(nil)
+        let result = try await CoherentAgentEngine.run(goal: goal, options: config, router: router, input: input,
+            uncover: { [weak self] point in
+                guard let self, self.gate === input else { return }
+                self.hud.uncover(point)
+            }, onStep: { step in last.withLock { $0 = step } })
+        let step = last.withLock { $0 }
+        switch result {
+        case .noProgress: return "No progress. Check the target."
+        case .maxSteps where mode != .control: return "Step limit reached"
+        case .done: return step?.outcome ?? "Verified"
+        default: return step?.outcome ?? result.rawValue
+        }
     }
 
-    private func guide(to point: CGPoint, decision: RouteDecision) {
-        let fallback = CGRect(x: point.x - 15, y: point.y - 15, width: 30, height: 30)
-        let rect = decision.targetFrame.flatMap { frame in
-            frame.contains(point) && frame.width <= 440 && frame.height <= 140 ? frame : nil
-        } ?? fallback
-        cursor.move(to: point, status: "Guiding…")
-        cursor.annotateCircle(rect: rect, label: decision.targetLabel, duration: 1.8)
-        let cocoa = CGPoint(x: point.x, y: CGDisplayBounds(CGMainDisplayID()).height - point.y)
-        guard let screen = NSScreen.screens.first(where: { $0.frame.contains(cocoa) }) else { return }
-        let direction: CGFloat = rect.minX - screen.frame.minX > 160 ? -1 : 1
-        let end = CGPoint(x: rect.midX + direction * (rect.width / 2 + 14), y: point.y)
-        let start = CGPoint(x: end.x + direction * 92, y: end.y + (cocoa.y < screen.frame.midY ? -48 : 48))
-        cursor.annotateArrow(from: start, to: end, duration: 1.6)
+    private func ask(_ question: String, input: NativeInputController) async -> String? {
+        guard gate === input, !input.aborted, !Task.isCancelled, pending == nil else { return nil }
+        let (stream, answer) = AsyncStream<String>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        pending = answer
+        overlay.askQuestion(id: "question", text: question, at: cardOrigin())
+        feedback(speech == nil ? "Your answer" : "Listening")
+        if speech == nil { hud.expand() }
+        defer {
+            if gate === input {
+                hud.releaseEditor(clearDraft: true)
+                pending = nil
+                overlay.removeAnnotation(id: "question")
+            }
+        }
+        for await answer in stream { return answer }
+        return nil
     }
 
-    /// Keep the stop button visible while moving the HUD clear of the target.
-    private func uncover(_ point: NSPoint) {
-        guard panel.frame.insetBy(dx: -38, dy: -38).contains(point),
-              let area = NSScreen.screens.first(where: { $0.frame.contains(point) })?.visibleFrame else { return }
-        let x = point.x > area.midX ? area.minX + 24 : area.maxX - panel.frame.width - 24
-        let y = point.y > area.midY ? area.minY + 24 : area.maxY - panel.frame.height - 24
-        panel.setFrameOrigin(NSPoint(x: x, y: y))
+    private func cardOrigin() -> CGPoint {
+        let area = hud.screen?.visibleFrame ?? CGDisplayBounds(CGMainDisplayID())
+        return CGPoint(x: area.midX - 182, y: CGDisplayBounds(CGMainDisplayID()).height - area.maxY + 164)
+    }
+
+    private func guide(_ decision: RouteDecision) {
+        let id = "instruction"
+        let origin = cardOrigin()
+        switch decision.action {
+        case let .click(x, y), let .rightClick(x, y), let .doubleClick(x, y):
+            let point = CGPoint(x: x, y: y)
+            let target = decision.targetLabel ?? "the indicated control"
+            let verb = switch decision.action {
+            case .rightClick: "Right-click"
+            case .doubleClick: "Double-click"
+            default: "Click"
+            }
+            hud.uncover(point)
+            let rect = decision.targetFrame.flatMap { frame in
+                frame.contains(point) && frame.width <= 440 && frame.height <= 140 ? frame : nil
+            } ?? CGRect(x: point.x - 14, y: point.y - 14, width: 28, height: 28)
+            var at = origin
+            let card = CGRect(origin: at, size: CGSize(width: 365, height: 84))
+            if card.insetBy(dx: -40, dy: -40).intersects(rect) { at.y = rect.maxY + 62 }
+            overlay.displayCard(id: id, text: "\(verb) \(target).", at: at, width: 365)
+            overlay.drawCircle(id: "target", rect: rect.insetBy(dx: -4, dy: -4), owner: id)
+            guard let frame = overlay.cardFrame(id: id) else { return }
+            let start = CGPoint(x: min(max(point.x, frame.minX - 10), frame.maxX + 10),
+                                y: min(max(point.y, frame.minY - 10), frame.maxY + 10))
+            let distance = max(1, hypot(start.x - point.x, start.y - point.y))
+            let tip = CGPoint(x: point.x + (start.x - point.x) * 24 / distance,
+                              y: point.y + (start.y - point.y) * 24 / distance)
+            overlay.drawArrow(id: "guide", from: start, to: tip, owner: id)
+        case let .shortcut(keys): overlay.displayCard(id: id, text: "Press \(keys).", at: origin)
+        case let .scroll(delta), let .scrollAt(_, _, delta):
+            overlay.displayCard(id: id, text: delta < 0 ? "Scroll down." : "Scroll up.", at: origin)
+        case .done: overlay.displayCard(id: id, text: decision.detail, at: origin)
+        case let .completed(text), let .plan(text): overlay.displayCard(id: id, text: text, at: origin)
+        default: overlay.displayCard(id: id, text: decision.action.safeDescription, at: origin)
+        }
     }
 }

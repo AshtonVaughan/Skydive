@@ -32,7 +32,7 @@ func checkGoalPlanning() throws {
         let options = try SemanticOptions(command: command, arguments: ["--prompt", "Click Name"])
         guard options.holoMode == .single else { throw AgentError("\(command) must default to Holo single.") }
     }
-    guard defaults.maxSteps == 25, defaults.proEscalation, !defaults.execute, defaults.holoMode == .single,
+    guard defaults.maxSteps == 25, defaults.thinkingEscalation, !defaults.execute, defaults.holoMode == .single,
           scoped.localOnly, scoped.maxSteps == 2, scoped.holoMode == .foveated, scoped.windowTitle == "Fixture",
           scoped.push, !scoped.pushPipeline,
           (try? SemanticOptions(command: "complete-goal", arguments: ["--goal", "x", "--max-steps", "0"])) == nil,

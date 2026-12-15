@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import MachShared
 
 /// Evidence for an individual action. A redraw is weaker evidence than a
 /// value change, and neither alone establishes completion of the objective.
@@ -109,6 +110,56 @@ extension DesktopAction {
     }
 }
 
+/// Only the run that observed a control can redeem its question. Neither
+/// the pending operation nor its answer is part of a report or planner JSON.
+package struct PendingClarification: Sendable {
+    package struct Target: Equatable, Sendable {
+        let context: DesktopContext
+        let id: Int
+        let role: String
+        let label: String
+        let frame: CGRect
+        let value: String?
+        let selection: String?
+
+        package init(context: DesktopContext, id: Int, role: String, label: String,
+                     frame: CGRect, value: String?, selection: String? = nil) {
+            self.context = context
+            self.id = id
+            self.role = role
+            self.label = label
+            self.frame = frame
+            self.value = value
+            self.selection = selection
+        }
+
+        var numeric: Bool {
+            ["AXSlider", "AXIncrementor"].contains(role) || value.flatMap(Double.init) != nil
+        }
+    }
+
+    package let id = UUID()
+    package let target: Target
+    package let question: String
+    let epoch: UInt64
+    let started: UInt64
+
+    func cleanAnswer(_ raw: String) -> String? {
+        let answer = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !answer.isEmpty, answer.count <= 512,
+              !["stop", "cancel", "continue", "clear"].contains(answer.lowercased()),
+              answer.rangeOfCharacter(from: .controlCharacters.union(.newlines)) == nil else { return nil }
+        if !target.numeric { return answer }
+        if let n = Double(answer), n.isFinite { return answer }
+        let parser = NumberFormatter()
+        parser.locale = Locale(identifier: "en_US")
+        parser.numberStyle = .spellOut
+        guard let value = parser.number(from: answer), value.doubleValue.isFinite,
+              parser.string(from: value)?.lowercased() == answer.lowercased() else { return nil }
+        return value.stringValue
+    }
+}
+
 /// One task owns this value. Only an explicit report serializes its contents.
 /// Persist facts across observations without ingesting the system clipboard.
 package struct AgentSessionMemory: Encodable, Sendable {
@@ -124,6 +175,29 @@ package struct AgentSessionMemory: Encodable, Sendable {
     package private(set) var ledger: [AgentStep] = []
     private var prior: (action: DesktopAction, point: CGPoint?, pid: pid_t, window: CGWindowID)?
     private var unchanged = 0
+    package private(set) var clarification: PendingClarification?
+
+    @discardableResult
+    package mutating func ask(_ question: String, about target: PendingClarification.Target,
+                              epoch: UInt64, now: UInt64 = MachClock.nowNanos()) -> UUID {
+        let item = PendingClarification(target: target, question: question, epoch: epoch, started: now)
+        clarification = item
+        return item.id
+    }
+
+    package mutating func dismissQuestion() { clarification = nil }
+
+    /// A stale response cannot consume a newer question. Redeeming a
+    /// matching ID burns it before returning a value to the single writer.
+    package mutating func redeem(_ id: UUID, answer: String, live: PendingClarification.Target,
+                                 epoch: UInt64, now: UInt64 = MachClock.nowNanos()) -> String? {
+        guard let item = clarification, id == item.id else { return nil }
+        clarification = nil
+        guard item.target == live, epoch == item.epoch, now >= item.started,
+              now - item.started <= 30_000_000_000 else { return nil }
+        return item.cleanAnswer(answer)
+    }
+
     private enum CodingKeys: String, CodingKey { case objective, plan, subgoal, notes, stuck, ledger }
 
     package init(objective: String) {

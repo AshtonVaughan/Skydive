@@ -17,7 +17,8 @@ struct SemanticOptions: Sendable {
     var cursorSpeed = CursorSpeed.fast
     var goal: String?
     var maxSteps = 25
-    var proEscalation = true
+    var quietMs = 1500
+    var thinkingEscalation = true
     var reportURL: URL?
     var windowTitle: String?
     var persist = false
@@ -42,8 +43,13 @@ struct SemanticOptions: Sendable {
             case "--prompt" where command == "assist" || command == "route": prompts.append(try value())
             case "--goal" where command == "complete-goal" && goal == nil: goal = try value()
             case "--window-title" where command == "complete-goal": windowTitle = try value()
-            case "--pro-escalation" where goals: proEscalation = true
-            case "--no-pro-escalation" where goals: proEscalation = false
+            case "--thinking-escalation" where goals: thinkingEscalation = true
+            case "--no-thinking-escalation" where goals: thinkingEscalation = false
+            case "--quiet-ms" where goals:
+                guard let ms = Int(try value()), (0...60_000).contains(ms) else {
+                    throw AgentError("--quiet-ms must be between 0 and 60000.")
+                }
+                quietMs = ms
             case "--json-report" where goals:
                 reportURL = URL(fileURLWithPath: (try value() as NSString).expandingTildeInPath)
             case "--max-steps" where goals:
@@ -51,7 +57,7 @@ struct SemanticOptions: Sendable {
                 maxSteps = n
             case "--cursor-speed" where goals:
                 guard let speed = CursorSpeed(rawValue: try value()) else {
-                    throw AgentError("--cursor-speed must be smooth, fast or instant.")
+                    throw AgentError("--cursor-speed must be deliberate, balanced, fast or instant.")
                 }
                 cursorSpeed = speed
             case "--holo-mode":
@@ -91,9 +97,11 @@ struct SemanticOptions: Sendable {
     var configuration: GoalConfiguration {
         var config = GoalConfiguration()
         config.maxSteps = maxSteps
+        config.cursorSpeed = cursorSpeed
+        config.quietMs = quietMs
         config.execute = execute
         config.localOnly = localOnly
-        config.proEscalation = proEscalation
+        config.thinkingEscalation = thinkingEscalation
         config.thinking = thinking
         config.windowTitle = windowTitle
         config.mode = holoMode
@@ -131,8 +139,12 @@ private struct DecisionOutput: Encodable {
 }
 
 private func decide(_ prompt: String, options: SemanticOptions, router: AdaptiveRouter,
-                    input: NativeInputController) async throws {
+                    input: NativeInputController, lease: InputLease) async throws {
     guard !input.aborted else { throw CancellationError() }
+    guard input.valid(lease) else {
+        output(["event": "discarded", "reason": "Input changed before planning."])
+        return
+    }
     let destination = options.execute ? try DesktopStateEngine.frontmost() : nil
     let result = try await router.route(prompt: prompt, localOnly: options.localOnly, thinking: options.thinking,
                                         shareScreen: options.share, pushDashboard: options.push,
@@ -141,7 +153,14 @@ private func decide(_ prompt: String, options: SemanticOptions, router: Adaptive
     guard !input.aborted else { throw CancellationError() }
     let executed: Bool
     if options.execute {
-        executed = try await router.execute(result, using: input, expectedContext: destination)
+        do {
+            executed = try await input.withLease(lease) {
+                try await router.execute(result, using: input, expectedContext: destination)
+            }
+        } catch where !input.valid(lease) && !input.aborted {
+            output(["event": "discarded", "reason": "Physical input invalidated this proposal."])
+            return
+        }
     } else { executed = false }
     writeDecision(result, executed: executed)
 }
@@ -173,7 +192,7 @@ func runSemantic(_ options: SemanticOptions) async throws {
     defer { overlay?.close() }
     let input = NativeInputController(overlay: overlay)
     let router = AdaptiveRouter(experienceCache: ExperienceCache(file: options.persist ? ExperienceCache.defaultURL : nil))
-    if options.execute { try input.startMonitoring(stopOnMouseActivity: options.goal != nil) }
+    if options.execute { try input.startMonitoring() }
     defer { input.stopMonitoring() }
     let signals = [SIGINT, SIGTERM].map { number in
         signal(number, SIG_IGN)
@@ -190,7 +209,9 @@ func runSemantic(_ options: SemanticOptions) async throws {
     let worker = Task {
         if let goal = options.goal {
             do {
-                let stop = try await CoherentAgentEngine.run(goal: goal, options: options.configuration,
+                var configuration = options.configuration
+                configuration.onStatus = { status in output(["event": "status", "message": status]) }
+                let stop = try await CoherentAgentEngine.run(goal: goal, options: configuration,
                     router: router, input: input) { step in writeTelemetry(step) }
                 output(["event": "goal-ended", "reason": stop.rawValue])
             } catch where input.aborted {
@@ -199,7 +220,10 @@ func runSemantic(_ options: SemanticOptions) async throws {
         } else if options.command == "voice" {
             try await listen(options: options, router: router, input: input)
         } else {
-            for prompt in options.prompts { try await decide(prompt, options: options, router: router, input: input) }
+            let requests = options.prompts.map { ($0, input.lease()) }
+            for (prompt, lease) in requests {
+                try await decide(prompt, options: options, router: router, input: input, lease: lease)
+            }
         }
     }
     // The input gate closes synchronously on takeover. This watcher also
@@ -218,7 +242,7 @@ func runSemantic(_ options: SemanticOptions) async throws {
 }
 
 private func listen(options: SemanticOptions, router: AdaptiveRouter, input: NativeInputController) async throws {
-    let (commands, sink) = AsyncThrowingStream<String, Error>.makeStream(bufferingPolicy: .bufferingNewest(1))
+    let (commands, sink) = AsyncThrowingStream<(String, InputLease), Error>.makeStream(bufferingPolicy: .bufferingNewest(1))
     let latency = Mutex<Double?>(nil)
     let speech = SpeechEngine(locale: options.locale, onAbort: { input.abort() }, onInterrupt: { ms in
         latency.withLock { $0 = ms }
@@ -230,7 +254,12 @@ private func listen(options: SemanticOptions, router: AdaptiveRouter, input: Nat
     let final: @Sendable (String) -> Void = { text in
         guard !input.aborted, !SpeechEngine.isInterruption(text) else { return }
         let command = text.trimmingCharacters(in: CharacterSet(charactersIn: ".!? \n"))
-        if !command.isEmpty { sink.yield(command) }
+        guard !command.isEmpty else { return }
+        if command.lowercased() == "continue" { input.requestContinue() }
+        // A new utterance after a quiet interval gets a fresh lease. Never
+        // renew a buffered command whose authorization has expired.
+        input.resumeIfIdle(quietMs: options.quietMs)
+        sink.yield((command, input.lease()))
     }
     let producer = Task {
         do {
@@ -269,7 +298,12 @@ private func listen(options: SemanticOptions, router: AdaptiveRouter, input: Nat
             }
         }
     }
-    for try await text in commands {
-        try await decide(text, options: options, router: router, input: input)
+    for try await (text, lease) in commands {
+        if input.yielded {
+            output(["event": "status", "message": "Waiting for mouse to stop moving"])
+            try await input.resumeWhenIdle(quietMs: options.quietMs)
+        }
+        if text.lowercased() == "continue" { continue }
+        try await decide(text, options: options, router: router, input: input, lease: lease)
     }
 }

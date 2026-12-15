@@ -72,7 +72,7 @@ Under the pixel prompt the model mixed conventions: x in pixels (ratio 1.00), y 
 | Holo-3.1-0.8B (MLX 8-bit / MXFP8) | 0.8B | 78.6 % WebClick (8-bit) vs 73.6 % (4-bit) | 38.9 ms vision encode, **92.3 ms TTFT @ 720p** on M5 Max with MLX-VLM PR #2822 | published | deployed; **we measure 233 ms TTFT @ 1280×720 on M6**, suggesting the PR #2822 path is not in our build |
 | GoClick-Base | 0.2B | 75.2 % ScreenSpot-v2 | 37.7 ms TTFT, 4.1 ms/token (NVIDIA L20) | published | not integrated |
 | GoClick-Large | 0.8B | 81.1 % ScreenSpot-v2 | — | published | not integrated |
-| MobileCLIP2-S0 | 11.4M image encoder | (embeddings, not grounding) | ~1.5 ms (mobile) | published | not integrated |
+| MobileCLIP2-S0 | 11.4M image encoder | (embeddings, not grounding) | ~1.5 ms (mobile) | published | **not shipped**: checkpoints are under Apple's ML research model licence (research / non-commercial). Production visual identity uses Apple Vision `VNFeaturePrintObservation` + Metal 4 template tracking (selected, not yet integrated) |
 | Offstage macOS-Ground v2 4B MLX 8-bit | 4B, ~4.8 GB | 97.26 % native macOS 27 controls, 91.33 % ScreenSpot-v2 Desktop | — | published | not integrated; fits the memory budget (see MEMORY-BUDGET) |
 | Dexter-1 0.8B (MLX) | 0.8B | — | ≥ 700 ms round-trip on Apple silicon | published | not integrated |
 | Qwen3-VL 2B (Opensky) | 2B | — | 1,142 ms median local pointing, M3 Max (7 screenshots) | published | not integrated |

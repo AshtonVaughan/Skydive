@@ -73,6 +73,7 @@ public enum DesktopAction: Sendable, Equatable, Codable, CustomStringConvertible
     case wait(Int)
     case note(String, String)
     case plan(String)
+    case ask(Int, String)
     case completed(String)
     case done
 
@@ -90,6 +91,7 @@ public enum DesktopAction: Sendable, Equatable, Codable, CustomStringConvertible
         case let .open(name): return "OPEN \(name)"
         case let .wait(ms): return "WAIT \(ms)"
         case let .note(key, value): return "NOTE \(key) \(value)"
+        case let .ask(id, text): return "ASK \(id) \(text)"
         case let .plan(summary): return "PLAN \(summary)"
         case let .completed(summary): return "DONE \(summary)"
         case .done: return "DONE"
@@ -98,7 +100,7 @@ public enum DesktopAction: Sendable, Equatable, Codable, CustomStringConvertible
 
     fileprivate var endsReply: Bool {
         switch self {
-        case .done, .completed: true
+        case .done, .completed, .ask: true
         default: false
         }
     }
@@ -143,6 +145,11 @@ public enum DesktopAction: Sendable, Equatable, Codable, CustomStringConvertible
             let key = String(payload[..<split])
             let value = payload[payload.index(after: split)...].trimmingCharacters(in: .whitespaces)
             if !key.isEmpty, !key.contains(where: \.isWhitespace), !value.isEmpty { return .note(key, value) }
+        case "ASK" where fields.count >= 3:
+            let question = line[fields[2].startIndex...].trimmingCharacters(in: .whitespaces)
+            if let id = Int(fields[1]), (1...60).contains(id), question.count <= 180 {
+                return .ask(id, question)
+            }
         case "PLAN" where !payload.isEmpty: return .plan(payload)
         case "DONE" where fields.count == 1:
             return .done
@@ -154,15 +161,14 @@ public enum DesktopAction: Sendable, Equatable, Codable, CustomStringConvertible
 }
 
 package enum PlanningModel: String, Codable, Sendable {
-    case flash, thinking, pro
+    case flash, thinking
 
-    package var modelName: String { self == .pro ? "deepseek-v4-pro" : "deepseek-flash" }
+    package var modelName: String { "deepseek-flash" }
     package var thinkingEnabled: Bool { self != .flash }
     fileprivate var tokenLimit: Int {
         switch self {
         case .flash: 512
         case .thinking: 2048
-        case .pro: 4096
         }
     }
 }
@@ -393,7 +399,7 @@ public struct DeepSeekCloudBrain: Sendable {
         func px(_ x: Int) throws -> Int { try pixel(x, origin: imageRect?.origin.x, extent: imageRect?.size.width) }
         func py(_ y: Int) throws -> Int { try pixel(y, origin: imageRect?.origin.y, extent: imageRect?.size.height) }
         switch action {
-        case .element(let id):
+        case .element(let id), .ask(let id, _):
             guard context?.element(id)?.enabled == true else { throw CloudError.invalidAction }
             return action
         case .click(let x, let y): return try .click(px(x), py(y))
@@ -537,6 +543,8 @@ public struct DeepSeekCloudBrain: Sendable {
 
         PLAN brief current subgoal updates the checklist. Start complex tasks and revisions with PLAN.
         NOTE key value remembers a relevant fact before a switch. Do not store secrets.
+        ASK id question requests a missing absolute value for an enabled numeric or text control.
+        Include its label and current value. End the turn here. Never guess or ask for sensitive data.
         OPEN application name starts or activates an app. Only use an app name, never a path or URL.
         E id clicks an enabled current AX element by integer ID. Prefer E when available.
         \(coordinates)
@@ -585,7 +593,7 @@ public struct DeepSeekCloudBrain: Sendable {
         } else {
             content = task
         }
-        let routedName = model == .pro ? "deepseek/deepseek-v4-pro" : "deepseek/deepseek-v4.1-flash-1214"
+        let routedName = "deepseek/deepseek-v4.1-flash-1214"
         var body: [String: Any] = [
             "model": openRouter ? routedName : model.modelName, "stream": true, "max_tokens": model.tokenLimit,
             "messages": [

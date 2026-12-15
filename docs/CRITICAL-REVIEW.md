@@ -79,3 +79,10 @@
 - **Never trust save-panel defaults.** On this Mac TextEdit's Export panel defaulted to iCloud Drive. An agent that "saves a file" can write into the user's cloud storage without noticing.
 - **Probing protected folders (Downloads/Documents/Desktop) raises macOS privacy prompts** under the parent app's identity. Benchmarks and the agent should never enumerate those folders speculatively.
 
+
+## Update — UX guard benchmark (2026-12-16)
+
+- `ux-guard` passes 4/4 (`benchmarks/ux-guard-v1.json`). M5 and M7/M8 validate a **reference** fence and slot-fill pipeline inside `mach-bench`. The OS-level numbers are real: event-tap delivery 0.31 ms p50, verified modifier release 0.57 ms p50, AX round-trips ≈ 0.13 ms, overlay commit 6.5 ms p95. The agent's own takeover and clarification paths still have to be benchmarked once integrated; until then the dashboard `takeover` / `cancel-pending` stages describe the reference, and their notes say so.
+- **AX return codes are not ground truth.** `AXPress` on a button in a non-key window returned `kAXErrorFailure` (−25200) on 13 of 25 calls *after* the action ran. An agent that retries on that error will double-click; one that trusts it will report false failures. Verify the effect instead.
+- **Capture isolation needs a positive control.** The overlay's sRGB colour arrives colour-converted in captures (255,0,200 → 214,55,191), so a naive "0 overlay pixels" test passes trivially. `ux-guard` calibrates the signature from an unexcluded control capture (39,211 pixels found) before asserting 0 with `SCContentFilter` exclusion.
+- The Skydive-style visual shell (top-centre capsule, six-lobed voice orb, retained Teach cards, `Observe` mode) is **not yet in code**; the README marks it as such.

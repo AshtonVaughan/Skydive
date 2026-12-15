@@ -78,6 +78,57 @@ public actor ScreenCapturePipeline {
 
     public nonisolated static func setOverlayWindowIDs(_ ids: Set<CGWindowID>) {
         overlays.withLock { $0 = ids }
+        overlayWindowsDidChange()
+    }
+
+    /// Delivered synchronously within this process, including when a panel
+    /// is first created during a display capture. Other running agents get
+    /// a content-free wakeup to rediscover the list of excluded applications.
+    public nonisolated static func overlayWindowsDidChange() {
+        NotificationCenter.default.post(name: OverlayChanges.name, object: nil)
+        DistributedNotificationCenter.default().postNotificationName(OverlayChanges.name,
+            object: String(getpid()), userInfo: nil, deliverImmediately: true)
+    }
+
+    private static func excludedApplications(in content: SCShareableContent) -> [SCRunningApplication] {
+        let ids = overlays.withLock { $0 }
+        let owners = Set(content.windows.compactMap { ids.contains($0.windowID) ? $0.owningApplication?.processID : nil })
+        return content.applications.filter {
+            $0.processID == getpid() || owners.contains($0.processID) ||
+                $0.applicationName == "mach-agent" || $0.applicationName == "Mach Agent"
+        }
+    }
+
+    private var filterTask: Task<Void, Never>?
+    package private(set) var filterUpdates = 0
+
+    private func refreshDisplay(_ source: SCStream, id: CGDirectDisplayID, revision: UInt64) async throws {
+        guard stream === source else { return }
+        let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false)
+        guard stream === source else { return }
+        guard let display = content.displays.first(where: { $0.displayID == id }) else {
+            throw CaptureError("The captured display is no longer connected.")
+        }
+        let filter = SCContentFilter(display: display, excludingApplications: Self.excludedApplications(in: content),
+                                     exceptingWindows: [])
+        try await source.updateContentFilter(filter)
+        guard stream === source else { return }
+        filterUpdates += 1
+        output.acceptFilter(revision)
+    }
+
+    private func watchOverlays(_ changes: OverlayChanges, source: SCStream, display: CGDirectDisplayID) {
+        filterTask = Task { [weak self, changes, output] in
+            do {
+                for await revision in changes.revisions {
+                    guard !Task.isCancelled, let self else { break }
+                    try await self.refreshDisplay(source, id: display, revision: revision)
+                }
+            } catch {
+                // A failed filter update must never expose an unfiltered frame.
+                output.finish(source, error: error)
+            }
+        }
     }
 
     private nonisolated let output: FrameOutput
@@ -90,6 +141,8 @@ public actor ScreenCapturePipeline {
     public init(device: MTLDevice, retainLatest: Bool = false) throws {
         output = try FrameOutput(device: device, retainLatest: retainLatest)
     }
+
+    deinit { filterTask?.cancel() }
 
     /// Semantic sessions can inspect the newest complete surface without
     /// stealing an update from the GPU tracker. Invalidated on suspend/stop.
@@ -134,6 +187,9 @@ public actor ScreenCapturePipeline {
         // a display filter so an idle HUD or cursor stays excluded when shown.
         let visibleOnly: Bool
         if case .display = target { visibleOnly = false } else { visibleOnly = true }
+        let filterSession = UUID()
+        output.beginFiltering(filterSession)
+        let changes = visibleOnly ? nil : OverlayChanges(output, session: filterSession)
         let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: visibleOnly)
         try Task.checkCancellation()
         guard generation == currentGeneration else { throw CancellationError() }
@@ -141,9 +197,7 @@ public actor ScreenCapturePipeline {
         let ids = Self.overlays.withLock { $0 }
         // Exclude entire processes, including other running agent instances.
         // This covers panels they add later when the display layout changes.
-        let excluded = content.applications.filter { app in
-            app.processID == getpid() || app.applicationName == "mach-agent" || app.applicationName == "Mach Agent"
-        }
+        let excluded = Self.excludedApplications(in: content)
         let excludedPIDs = Set(excluded.map(\.processID)).union([getpid()])
         let candidates = content.windows.lazy.filter {
             !ids.contains($0.windowID) && !excludedPIDs.contains($0.owningApplication?.processID ?? -1)
@@ -174,11 +228,12 @@ public actor ScreenCapturePipeline {
 
         let filter: SCContentFilter
         let frame: CGRect
+        let mainDisplay = CGMainDisplayID()
         if let window {
             filter = SCContentFilter(desktopIndependentWindow: window)
             frame = window.frame
         } else {
-            guard let display = content.displays.first(where: { $0.displayID == CGMainDisplayID() }) else {
+            guard let display = content.displays.first(where: { $0.displayID == mainDisplay }) else {
                 throw CaptureError("Main display is unavailable for capture")
             }
             filter = SCContentFilter(display: display, excludingApplications: excluded, exceptingWindows: [])
@@ -207,6 +262,7 @@ public actor ScreenCapturePipeline {
                 throw CancellationError()
             }
             stream = source
+            if let changes { watchOverlays(changes, source: source, display: mainDisplay) }
         } catch {
             output.finish(source, error: error)
             try? source.removeStreamOutput(output, type: .screen)
@@ -218,10 +274,34 @@ public actor ScreenCapturePipeline {
         generation &+= 1
         guard let source = stream else { return }
         stream = nil
+        filterTask?.cancel()
+        filterTask = nil
         output.finish(source)
         try? await source.stopCapture()
         try? source.removeStreamOutput(output, type: .screen)
     }
+}
+
+/// Fold panel bursts into the newest revision. Serial consumption prevents
+/// a delayed filter update from replacing a more recent exclusion list.
+private final class OverlayChanges: @unchecked Sendable {
+    static let name = Notification.Name("org.project-mach.overlay-change")
+    let revisions: AsyncStream<UInt64>
+    private let tokens: [(NotificationCenter, NSObjectProtocol)]
+
+    init(_ output: FrameOutput, session: UUID) {
+        let (events, sink) = AsyncStream<UInt64>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        revisions = events
+        tokens = [NotificationCenter.default, DistributedNotificationCenter.default()].map { center in
+            let token = center.addObserver(forName: Self.name, object: nil, queue: nil) { change in
+                if change.object as? String != String(getpid()),
+                   let revision = output.invalidateFilter(session) { sink.yield(revision) }
+            }
+            return (center, token)
+        }
+    }
+
+    deinit { for (center, token) in tokens { center.removeObserver(token) } }
 }
 
 /// The callback queue serializes texture-cache access. The condition protects
@@ -243,6 +323,39 @@ private final class FrameOutput: NSObject, SCStreamOutput, SCStreamDelegate, @un
     private let retainLatest: Bool
     private var latest: CapturedFrame?
     var snapshot: CapturedFrame? { condition.withLock { latest } }
+    private var revision: UInt64 = 0
+    private var accepted: UInt64 = 0
+
+    private var filterSession: UUID?
+    private var validAfter: UInt64 = 0
+
+    func beginFiltering(_ session: UUID) {
+        condition.withLock {
+            filterSession = session
+            accepted = revision
+            validAfter = 0
+        }
+    }
+
+    func invalidateFilter(_ session: UUID) -> UInt64? {
+        condition.withLock {
+            guard filterSession == session else { return nil }
+            revision &+= 1
+            pending = nil
+            latest = nil
+            return revision
+        }
+    }
+
+    func acceptFilter(_ number: UInt64) {
+        condition.withLock {
+            if revision == number {
+                accepted = number
+                validAfter = mach_absolute_time()
+            }
+        }
+    }
+
     private var failure: Error?
     private var captured = 0
     private var dropped = 0
@@ -280,6 +393,7 @@ private final class FrameOutput: NSObject, SCStreamOutput, SCStreamDelegate, @un
         condition.withLock {
             guard active === stream else { return }
             active = nil
+            filterSession = nil
             failure = error
             pending = nil
             latest = nil
@@ -350,7 +464,10 @@ private final class FrameOutput: NSObject, SCStreamOutput, SCStreamDelegate, @un
             .map { $0.intersection(pixels) }.filter { !$0.isEmpty }
 
         condition.withLock {
-            guard active === stream else { return }
+            // A previously queued callback can arrive after the new filter
+            // was installed. Reject surfaces produced by the earlier filter.
+            guard active === stream, accepted == revision,
+                  (info[.displayTime] as? UInt64 ?? callbackTicks) >= validAfter else { return }
             let scale = info[.scaleFactor] as? CGFloat ?? initialScale
             let contentScale = info[.contentScale] as? CGFloat ?? 1
             let screen = windowID != nil ? (screenRect ?? initialFrame) : initialFrame

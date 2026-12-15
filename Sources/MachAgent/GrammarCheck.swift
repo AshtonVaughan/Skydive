@@ -7,7 +7,7 @@ func checkGrammar() throws {
         .click(0, 1000), .doubleClick(1, 2), .rightClick(3, 4), .drag(0, 1, 999, 1000),
         .element(4), .type("  résumé  "), .shortcut("CMD+SHIFT+G"), .scroll(-100), .scrollAt(0, 999, 40),
         .open("Example Editor"), .wait(300), .note("report", "Q3 final.pdf"),
-        .plan("Verify report title"), .completed("Title reads \"Q3 final\""), .done
+        .plan("Verify report title"), .ask(3, "Set to what value?"), .completed("Title reads \"Q3 final\""), .done
     ]
     for action in commands {
         guard try DesktopAction.parse(action.description) == action,
@@ -24,7 +24,7 @@ func checkGrammar() throws {
         throw AgentError("Bounded wait or key=value parsing failed.")
     }
     for line in ["DC -1 2", "RC 3 1001", "DRAG 1 2 3", "DRAG 0 0 1 1001", "S 10 20", "S 0 0 2147483648",
-                 "OPEN", "OPEN /bin/sh", "OPEN https://example.com", "WAIT -1", "NOTE key", "NOTE =v",
+                 "ASK 0 Value?", "ASK 1", "ASK 61 Value?", "OPEN", "OPEN /bin/sh", "OPEN https://example.com", "WAIT -1", "NOTE key", "NOTE =v",
                  "NOTE key=", "PLAN ", "K RETURN\nOPEN Other", "T " + String(repeating: "x", count: 4096)] {
         guard (try? DesktopAction.parse(line)) == nil else { throw AgentError("Malformed action accepted.") }
     }
@@ -43,7 +43,7 @@ func checkGrammar() throws {
     }
     try checkPlanningStream()
     try checkPlanningPayload(rect)
-    print("Universal commands, normalized gestures, planning stream and Flash / thinking / Pro payload checks passed.")
+    print("Universal commands, normalized gestures, planning stream and Flash thinking payload checks passed.")
 }
 
 private func checkPlanningStream() throws {
@@ -81,8 +81,7 @@ private func checkPlanningPayload(_ rect: CGRect) throws {
     let state = #"{"notes":{"id":"173"},"elements":[{"id":4,"label":"Search"}]}"#
     let crop = DeepSeekCloudBrain.Crop(jpeg: Data([0xff, 0xd8, 0xff, 0xd9]), pixelRect: rect)
     let cases: [(PlanningModel, String, String)] = [
-        (.flash, "deepseek-flash", "disabled"), (.thinking, "deepseek-flash", "enabled"),
-        (.pro, "deepseek-v4-pro", "enabled")
+        (.flash, "deepseek-flash", "disabled"), (.thinking, "deepseek-flash", "enabled")
     ]
     for (model, name, thinking) in cases {
         let data = try DeepSeekCloudBrain.requestBody(prompt: context.objective, context: context, crop: crop,

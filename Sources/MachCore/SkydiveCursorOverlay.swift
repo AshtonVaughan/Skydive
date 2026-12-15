@@ -2,12 +2,13 @@ import AppKit
 import QuartzCore
 
 public enum CursorSpeed: String, CaseIterable, Sendable {
-    case smooth, fast, instant
+    case deliberate, balanced, fast, instant
 
     public var glideDuration: TimeInterval {
         switch self {
-        case .smooth: 0.140
-        case .fast: 0.035
+        case .deliberate: 0.350
+        case .balanced: 0.180
+        case .fast: 0.070
         case .instant: 0
         }
     }
@@ -53,7 +54,7 @@ public final class SkydiveCursorOverlay: NSObject {
     public var isVisible: Bool { canvases.contains { $0.panel.isVisible } }
     package var panels: [NSPanel] { canvases.map(\.panel) }
 
-    public init(cursorSpeed: CursorSpeed = .smooth) {
+    public init(cursorSpeed: CursorSpeed = .balanced) {
         self.cursorSpeed = cursorSpeed
         lastTip = Self.mouseLocation()
         super.init()

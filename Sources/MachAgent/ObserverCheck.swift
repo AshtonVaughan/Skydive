@@ -73,6 +73,23 @@ func checkObserver() async throws {
         throw AgentError("A multi-action turn did not respect focus, search values and modal boundaries.")
     }
 
+    func resumes(_ next: UniversalAppObserver.Snapshot, _ delta: Double? = 0, sameSelection: Bool = true) -> Bool {
+        PlanningPolicy.mayResume(before: emptySearch, after: next, sameSelection: sameSelection,
+                                  hasTextRange: true, delta: delta)
+    }
+    guard resumes(emptySearch), !resumes(typedSearch), !resumes(emptySearch, sameSelection: false),
+          !resumes(search("", modal: true)), !resumes(emptySearch, nil), !resumes(emptySearch, 0.5) else {
+        throw AgentError("Reconciliation failed to preserve a manual edit, modal or selection change.")
+    }
+    print("Resume checks passed for unchanged targets, changed text, selections, modals and missing pixel evidence.")
+    var knobs = UniversalAppObserver.Discovery()
+    knobs.controls = [row(kAXSliderRole, "Strength", 600, value: "24.5")]
+    let slider = observer.summarize(knobs, context: context, words: [], fingerprint: "slider").snapshot
+    guard let knob = slider.elements.first,
+          PlanningPolicy.localQuestion("Adjust the strength", in: slider) == .ask(knob.id, "Strength is 24.5. What value?"),
+          PlanningPolicy.localQuestion("Adjust strength to 30", in: slider) == nil else {
+        throw AgentError("The local question did not bind uniquely to the intended numeric control.")
+    }
     let fixture = try textFixture()
     let words = try UniversalAppObserver.ocr(fixture, in: context, controlCount: 7, masking: [], screenRect: { $0 })
     let skipped = try UniversalAppObserver.ocr(fixture, in: context, controlCount: 8, masking: [], screenRect: { $0 })

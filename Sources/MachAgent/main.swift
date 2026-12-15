@@ -24,14 +24,15 @@ func requireCapture() throws {
 
 private let usage = """
 mach-agent check-perms
+mach-agent overlay-demo [--duration 5]
 mach-agent cursor-demo [--duration <seconds>]
 mach-agent hud [--holo-mode single|foveated] [--push-dashboard] [--push-pipeline]
-               [--pro-escalation | --no-pro-escalation] [--local-only] [--max-steps 25]
-               [--cursor-speed smooth|fast|instant] [--json-report <path>]
+               [--thinking-escalation | --no-thinking-escalation] [--thinking] [--local-only] [--max-steps 25]
+               [--cursor-speed deliberate|balanced|fast|instant] [--json-report <path>] [--quiet-ms 1500]
 mach-agent complete-goal --goal <instruction> [--max-steps 25] [--execute] [--local-only]
-                         [--pro-escalation | --no-pro-escalation] [--json-report <path>]
+                         [--thinking-escalation | --no-thinking-escalation] [--thinking] [--json-report <path>] [--quiet-ms 1500]
                          [--holo-mode single|foveated] [--window-title <substring>]
-                         [--cursor-speed smooth|fast|instant] [--push-dashboard] [--push-pipeline]
+                         [--cursor-speed deliberate|balanced|fast|instant] [--push-dashboard] [--push-pipeline]
 mach-agent stability [--duration <seconds>] [--fps <60...120>] [--push-dashboard]
 mach-agent react [--window-title <substring>] [--duration <seconds>] [--fps <60...120>]
                  [--min-reclick-ms <ms>] [--header-mask-px <pixels>] [--push-dashboard] [--dry-run]
@@ -48,15 +49,16 @@ mach-agent self-test
 
 react posts live clicks on the main display unless scoped to a window or run with --dry-run.
 Defaults are 30 seconds, 120 fps, 80 ms for same-place reacquisition and no header mask.
---roi-inset-top is an alias for --header-mask-px. Escape, Cmd+Shift+. or a mouse move
-of more than 60 points stops live control. Ctrl+C also stops a dry run.
+--roi-inset-top is an alias for --header-mask-px. Physical input pauses live actions.
+Press Escape twice within one second to cancel. Ctrl+C also stops a dry run.
 route, voice and complete-goal preview one action until --execute is supplied.
 complete-goal re-observes the frontmost window after each action. Use "then" between
 explicit steps. --window-title requires a matching focused window and pins that window.
-Goal planning in complete-goal and HUD Assist/Execute may send the objective, notes, visible
+Goal planning in complete-goal and HUD sessions may send the objective, notes, visible
 text, app names and a window image (main display for a windowless app) to the cloud, even
 during preview. Use --local-only to keep inference on this Mac. Complex tasks and recovery
-default to deepseek-v4-pro. --no-pro-escalation uses Flash with thinking instead.
+enable thinking on deepseek-flash by default. --no-thinking-escalation disables automatic
+escalation. --thinking forces thinking. The model is always Flash.
 --json-report replaces the named file with the latest trace including UI text and notes.
 Holo defaults to single mode with a 1280 px maximum side. Foveated mode is experimental.
 cursor-demo shows four simulated clicks over four seconds without sending any input.
@@ -66,7 +68,11 @@ For semantic commands --push-dashboard logs only. --push-pipeline also writes st
 assist always previews. Repeat --prompt to reuse a session and its tracked controls.
 route, assist and voice keep experience in memory by default. --persist-experience
 writes verified click records, prompts and titles to ~/.cache/project-mach/experience.json.
-hud opens in Guide mode. Only Execute posts events. Escape or Cmd+Shift+. stops commands.
+hud opens in Teach mode. Observe watches locally. Control, Collaborate and Execute may act.
+Control+Space toggles the HUD. Cmd+D toggles voice. Stop or hiding the HUD cancels the task.
+Choose a mode, model speed and action speed in the menu bar. Live goals yield for 1500 ms
+of physical idle by default. Say or type "continue" to request an earlier target check.
+overlay-demo shows the capsule, orb and annotations without sending input.
 stability measures the main display for 30 seconds at up to 60 fps by default.
 Local recognition can use the focused window and loopback Holo. For route, assist and voice, cloud fallback sends
 the prompt only unless --share-screen (or --share-roi) also allows UI labels and an
@@ -155,6 +161,10 @@ private func run(_ command: String, _ options: ArraySlice<String>) async throws 
         try checkVisionCoordinates()
         try checkExperience()
         try checkInputGuard()
+        try await checkTakeover()
+        try await checkOverlay()
+        try await checkCaptureIsolation()
+        try checkClarification()
         try checkGroundingPayloads()
         try await checkCursorOverlay()
         try checkGoalPlanning()
@@ -172,6 +182,8 @@ do {
     let options = CommandLine.arguments.dropFirst(2)
     if command == "hud" {
         try runHUD(options)
+    } else if command == "overlay-demo" {
+        try runOverlayDemo(options)
     } else {
         // Initialize the AppKit window-server connection on the main thread
         // before the first asynchronous hit test, without activating this CLI.

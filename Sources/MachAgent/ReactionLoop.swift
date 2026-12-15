@@ -69,6 +69,13 @@ private struct ReactionLoop {
     }
 
     mutating func process(_ frame: CapturedFrame) throws {
+        let lease = input.lease()
+        if input.yielded {
+            previous = nil
+            engine.reset()
+            input.resumeIfIdle()
+            return // Never reuse the frame that preceded resumption.
+        }
         if let lastBounds, lastBounds != frame.screenFrame {
             previous = nil
             engine.reset()
@@ -112,8 +119,15 @@ private struct ReactionLoop {
         decisionNs = MachClock.nowNanos()
         if !config.dryRun {
             do {
-                guard try input.click(at: screen, expectedWindowID: frame.windowID,
-                                      expectedWindowFrame: frame.windowID == nil ? nil : frame.screenFrame) else { return }
+                let clicked = try input.withLease(lease) {
+                    try input.click(at: screen, expectedWindowID: frame.windowID,
+                                    expectedWindowFrame: frame.windowID == nil ? nil : frame.screenFrame)
+                }
+                guard clicked else { return }
+            } catch is InputRevoked {
+                previous = nil
+                engine.reset()
+                return
             } catch let block as InputGuardBlocked {
                 metrics.blocked += 1
                 throw block

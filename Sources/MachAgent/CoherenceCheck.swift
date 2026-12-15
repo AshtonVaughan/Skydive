@@ -25,11 +25,11 @@ func checkCoherence() throws {
     let initial = PlanningPolicy.initialReason(goal: "Copy the rate from one app and paste it into another", apps: [])
     let normal = PlanningPolicy.initialReason(goal: "Click the selection", apps: [])
     guard initial != nil, normal == nil,
-          PlanningPolicy.model(pro: true, thinking: false, stuck: false, reason: initial) == .pro,
-          PlanningPolicy.model(pro: false, thinking: false, stuck: true, reason: nil) == .thinking,
-          PlanningPolicy.model(pro: true, thinking: false, stuck: true, reason: nil) == .pro,
-          PlanningPolicy.model(pro: true, thinking: false, stuck: false, reason: nil) == .flash,
-          PlanningPolicy.model(pro: true, thinking: true, stuck: false, reason: nil) == .thinking else {
+          PlanningPolicy.model(escalate: true, thinking: false, stuck: false, reason: initial) == .thinking,
+          PlanningPolicy.model(escalate: false, thinking: false, stuck: true, reason: nil) == .flash,
+          PlanningPolicy.model(escalate: true, thinking: false, stuck: true, reason: nil) == .thinking,
+          PlanningPolicy.model(escalate: true, thinking: false, stuck: false, reason: nil) == .flash,
+          PlanningPolicy.model(escalate: true, thinking: true, stuck: false, reason: nil) == .thinking else {
         throw AgentError("Unexpected cloud escalation policy.")
     }
     let search: [DesktopAction] = [.element(4), .type("term"), .shortcut("RETURN")]
@@ -42,11 +42,11 @@ func checkCoherence() throws {
         throw AgentError("Unsafe batch or unsupported completion claim accepted.")
     }
     let args = try SemanticOptions(command: "complete-goal",
-        arguments: ["--goal", "Preview", "--no-pro-escalation", "--json-report", "trace.json"])
+        arguments: ["--goal", "Preview", "--no-thinking-escalation", "--json-report", "trace.json"])
     let hud = try SemanticOptions(command: "hud", arguments: ["--max-steps", "5", "--local-only"])
-    guard !args.configuration.proEscalation, args.reportURL?.lastPathComponent == "trace.json",
+    guard !args.configuration.thinkingEscalation, args.reportURL?.lastPathComponent == "trace.json",
           hud.configuration.maxSteps == 5, hud.localOnly, hud.cursorSpeed == .fast else {
         throw AgentError("Coherent CLI configuration check failed.")
     }
-    print("Coherence checks passed for cross-app notes, checklist, loops, Flash/Pro escalation, batches and completion evidence.")
+    print("Coherence checks passed for cross-app notes, checklist, loops, Flash thinking escalation, batches and completion evidence.")
 }

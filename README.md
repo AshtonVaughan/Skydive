@@ -17,6 +17,7 @@ Machine: Mac18,5 · Apple M6 (12 CPU / 12 GPU) · 24 GB · macOS 27.2.1 · 1920�
 | **C** held-out GUI grounding, 24 trials | DeepSeek **91.7 %** @ 761 ms first action · Holo single (1280×720) **83.3 %** @ 329 ms · Holo foveated **4.2 %** @ 347 ms (defect, see below) · OCR 33.3 % @ 9 ms · OCR→DeepSeek 87.5 % | `officialC-v4-24trials-seed42.json` |
 | **D** reversible macOS workflows (reference driver) | Tasks 1–4 pass (form→JSON, TextEdit CMD+S, recovery after 3 window moves with 0 stray clicks); routing 19/20, local 75 %. Earlier keystroke loss traced to the driver's keycode handling and fixed | `officialD-v4-reference-run1.json` |
 | **Real apps** (Safari, Finder, TextEdit, Preview, Calculator), reference driver | **5/5 tasks** in the official run: 10.5 s mean per task, 26 clicks, 488 keystrokes, **0 misclicks**; repeats 5/5 and 4/5 (Finder timing edge case, since fixed) | `realapps-reference-v1*.json` |
+| **UX guard** (`mach-bench ux-guard`) | **4/4 sections pass**: takeover → halt + held-input release p50 **0.57 ms** / p95 4.5 ms (200 trials, 0 post-barrier commits, 0 stranded modifiers); double-Escape ≤ 1 s hard cancel ✓ / 1.05 s ✗; retained-overlay update p95 **6.5 ms**; `SCContentFilter` isolation **0** overlay pixels captured (control: 39,211); background AX co-presence 50/50 with **0 px** cursor movement and 0 focus steals; clarification slot-fill 0 stale commits | `ux-guard-v1.json` |
 | **E** on-device speech + barge-in | **not measured**: blocked on Speech Recognition permission | — |
 | **F** capture + GPU-diff stability (15 s) | 56 fps, 0 dropped, GPU diff p50 0.89–0.92 ms, drift 2–3.5 %, 53.5 MB flat, thermals nominal | `benchF-stability-*.json` |
 | Micro | gpu-diff 0.33 ms · input post 9.6 µs · AX chain 88 µs · SCK→MTLTexture 10.8 µs · Vision fast 41 ms @1080p | `micro-20261215-232715.json` |
@@ -37,6 +38,21 @@ Five multi-step tasks in real macOS apps. Each is verified from ground truth the
 `--driver reference` is a scripted Accessibility + CGEvent driver that measures the primitives. `--driver external` hands each task to your agent and only verifies; only external runs are agent scores.
 
 Full tables, competitor baselines and caveats: [`docs/BENCHMARK-RESULTS.md`](docs/BENCHMARK-RESULTS.md).
+
+## Interaction design
+
+The interaction model follows the Skydive-style experience: the agent works alongside the user on the same desktop, shows what it is about to do, and yields immediately when the user takes the mouse. Status reflects the code as of 2026-12-16.
+
+| Element | Behaviour | Status |
+|---|---|---|
+| Agent cursor + click ripples | Separate on-screen cursor glides to targets; ripple on click; animates at the display's maximum rate (up to 120 Hz; 75 Hz on the reference panel) | **Implemented** (`SkydiveCursorOverlay`, `CursorCanvas`) |
+| Floating HUD | Guide / Assist / Execute / Local-Only modes; only Execute posts input | **Implemented** (`mach-agent hud`) |
+| Overlay capture isolation | Agent overlays never feed back into its own perception: `SCContentFilter(display:excludingApplications:…)` excludes the agent process | **Implemented** in capture (`ScreenCapturePipeline`); verified by `ux-guard` M3 |
+| Background-first AX co-presence | Prefer `AXPress` / `AXValue` on background windows: no cursor movement, no focus steal | **Measured** (`ux-guard` CP); router integration in progress |
+| User takeover → halt | Physical input bumps an epoch, closes the writer barrier and releases held synthetic keys ("Waiting for mouse" yield, then reconcile) | Design **verified** in the `ux-guard` M5 reference fence; agent integration in progress |
+| Double-Escape hard cancel | Two Escapes within ≤ 1.0 s cancel everything; slower presses do not | Classifier verified (`ux-guard` M5); agent integration in progress |
+| Inline contextual clarification | Missing parameters are asked for inline at the control and committed only if the context is unchanged | Design **verified** (`ux-guard` M7/M8 reference); agent integration in progress |
+| Top-centre translucent capsule, six-lobed voice orb, retained Teach cards, `Observe` mode ($0 cloud) | Visual shell and fifth operating mode | **Not yet in code** |
 
 ## Quickstart
 
@@ -71,6 +87,7 @@ DEEPSEEK_API_KEY=$(security find-generic-password -s ProjectMach -a DEEPSEEK_API
 .build/release/mach-bench speech-e --repeats 3          # first run asks for Speech Recognition access
 .build/release/mach-bench real-apps --driver reference  # Safari, Finder, TextEdit, Preview, Calculator (5 tasks)
 .build/release/mach-bench real-apps --driver external   # fixtures + instructions; your agent performs the tasks
+.build/release/mach-bench ux-guard --push-dashboard     # takeover fence, overlay isolation, AX co-presence, slot-fill
 ```
 
 Use `--holo-mode single` until the foveated defect is fixed. The `mach-agent` default is currently `foveated`.

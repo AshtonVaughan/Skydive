@@ -5,13 +5,18 @@ package struct GoalConfiguration: Sendable {
     package var maxSteps = 25
     package var execute = false
     package var localOnly = false
-    package var proEscalation = true
+    package var thinkingEscalation = true
     package var thinking = false
     package var windowTitle: String?
     package var mode = GroundingMode.defaultMode
     package var pushDashboard = false
     package var pushPipeline = false
     package var reportURL: URL?
+    package var cursorSpeed = CursorSpeed.fast
+    package var quietMs = 1500
+    package var onStatus: (@MainActor @Sendable (String) -> Void)?
+    package var onQuestion: (@MainActor @Sendable (String) async -> String?)?
+    package var onApproval: (@MainActor @Sendable (String) async -> Bool)?
     package var initialOwner: pid_t?
     package init() {}
 }
@@ -40,9 +45,31 @@ package struct PlanningPolicy {
         return nil
     }
 
-    package static func model(pro: Bool, thinking: Bool, stuck: Bool, reason: String?) -> PlanningModel {
-        if stuck || reason != nil { return pro ? .pro : .thinking }
-        return thinking ? .thinking : .flash
+    package static func model(escalate: Bool, thinking: Bool, stuck: Bool, reason: String?) -> PlanningModel {
+        thinking || (escalate && (stuck || reason != nil)) ? .thinking : .flash
+    }
+
+    package static func mayResume(before: UniversalAppObserver.Snapshot, after: UniversalAppObserver.Snapshot,
+                                  sameSelection: Bool, hasTextRange: Bool, delta: Double?) -> Bool {
+        guard sameSelection, let delta, !after.secureFocus, !after.modal,
+              !after.axChanged(from: before), before.ocr == after.ocr else { return false }
+        return delta == 0 || (hasTextRange && delta < 0.01 && before.fingerprint == after.fingerprint)
+    }
+
+    /// Resolve a missing value only for an exact, unique field label.
+    /// An answer to a question is data, never a new planner command.
+    package static func localQuestion(_ prompt: String, in snapshot: UniversalAppObserver.Snapshot) -> DesktopAction? {
+        let text = prompt.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let verb = ["adjust ", "change ", "set "].first(where: text.hasPrefix) else { return nil }
+        var name = String(text.dropFirst(verb.count))
+        if name.hasPrefix("the ") { name.removeFirst(4) }
+        let targets = snapshot.elements.filter { element in
+            ["AXSlider", "AXIncrementor", "AXTextField", "AXSearchField", "AXComboBox"].contains(element.role)
+                && element.label.lowercased() == name && !name.isEmpty && element.value != nil
+        }
+        guard targets.count == 1, let target = targets.first, let old = target.value, old.count < 120 else { return nil }
+        let display = Double(old)?.isFinite == true ? " is " + old : ""
+        return .ask(target.id, target.label + display + ". What value?")
     }
 
     /// Only editing a known field may carry a command into the next observation.
@@ -96,6 +123,13 @@ package struct PlanningPolicy {
     }
 }
 
+private extension DesktopAction {
+    var isWait: Bool {
+        if case .wait = self { return true }
+        return false
+    }
+}
+
 private struct Turn {
     var action: DesktopAction
     var tier: String
@@ -127,6 +161,7 @@ package final class CoherentAgentEngine {
     private var observingMs = 0.0
     private var planning = false
     private var pending: Turn?
+    private var proposal: InputLease?
     private var metaTurns = 0
     private var requesting: (model: PlanningModel, reason: String?)?
     private let started = MachClock.nowNanos()
@@ -169,6 +204,71 @@ package final class CoherentAgentEngine {
     private func check() throws {
         try Task.checkCancellation()
         if input.aborted { throw CancellationError() }
+        if let proposal, !input.valid(proposal) { throw InputRevoked() }
+    }
+
+    /// Cancellation is an optimization. The writer separately authenticates
+    /// the same lease after any suspension, even for uncooperative clients.
+    private func revocable<T>(_ lease: InputLease, _ operation: @escaping () async throws -> T) async throws -> T {
+        try check()
+        return try await withThrowingTaskGroup(of: T.self) { group in
+            group.addTask { try await operation() }
+            group.addTask { [input] in
+                while input.valid(lease) { try await Task.sleep(for: .milliseconds(12)) }
+                throw InputRevoked()
+            }
+            defer { group.cancelAll() }
+            guard let result = try await group.next() else { throw CancellationError() }
+            try check()
+            return result
+        }
+    }
+
+    /// Reacquisition always discards pending gestures and cloud continuations.
+    /// An edit, changed selection, modal or different document parks the
+    /// writer until the original target returns. Never restore user data.
+    private func reconcile(_ original: GoalObservation, dispatched: Bool) async throws -> GoalObservation? {
+        pending = nil
+        requesting = nil
+        proposal = nil
+        memory.dismissQuestion()
+        await scene?.close()
+        if scene !== original { await original.close() }
+        await options.onStatus?("Waiting for mouse to stop moving")
+        while true {
+            try await input.resumeWhenIdle(quietMs: options.quietMs)
+            let fresh = input.lease()
+            try check()
+            let live: GoalObservation
+            do { live = try await observe() }
+            catch where input.yielded { continue }
+            guard input.valid(fresh) else {
+                await live.close()
+                snapshots.removeLast()
+                continue
+            }
+            if dispatched {
+                // An already accepted AX request or partial drag cannot
+                // safely be sent twice, even when the screen looks unchanged.
+                await options.onStatus?("Input interrupted. Check the result before continuing.")
+                return nil
+            }
+            if live.matchesBeforeInterruption(original), input.valid(fresh) {
+                proposal = fresh
+                await options.onStatus?("Working")
+                return live
+            }
+            await live.close()
+            if !input.yielded { input.pause() }
+            await options.onStatus?("Selection or content changed. Restore the target to resume.")
+            // Do not spin or retain a screenshot history while paused.
+            snapshots.removeLast()
+            let parkedEpoch = input.sessionEpoch
+            while input.sessionEpoch == parkedEpoch && input.yielded {
+                try await Task.sleep(for: .milliseconds(120))
+                if input.resumeIfIdle(quietMs: Int.max) { break }
+            }
+        }
     }
 
     private func observe() async throws -> GoalObservation {
@@ -200,8 +300,16 @@ package final class CoherentAgentEngine {
 
     private func loop() async throws -> GoalStop {
         guard !memory.plan.isEmpty, options.maxSteps > 0 else { return .unresolved }
+        // Take the first lease before observing. Each subsequent step also
+        // checks the epoch of the observation supplying its coordinates.
+        var lease = input.lease()
         var before = try await observe()
-        for number in 1...options.maxSteps {
+        var number = 1
+        while number <= options.maxSteps {
+            proposal = lease
+            let stepLease = lease
+            let observed = before
+            var retry = false
             requesting = nil
             let start = MachClock.nowNanos(), observationMs = observingMs, index = snapshots.count - 1
             let context = before.context
@@ -227,16 +335,26 @@ package final class CoherentAgentEngine {
                     beforeIndex: index, afterIndex: next == nil ? nil : snapshots.count - 1,
                     directives: turn.directives.map(\.safeDescription), verification: verification,
                     outcome: outcome, stuck: memory.stuck)
-                memory.record(record)
-                onStep(record)
+                if !retry {
+                    memory.record(record)
+                    onStep(record)
+                    number += 1
+                    // Do not bless the prior frame with a newly issued epoch.
+                    let nextLease = input.lease()
+                    if nextLease.epoch == stepLease.epoch { lease = nextLease }
+                }
             }
             do {
                 try validateScope(before)
-                turn = try await propose(before)
+                turn = try await revocable(stepLease) { [self] in try await propose(observed) }
                 try check()
                 for directive in turn.directives {
                     memory.apply(directive)
-                    if case let .plan(summary) = directive { input.showIntent(summary) }
+                    if case let .plan(summary) = directive {
+                        input.showIntent(summary, under: stepLease)
+                        await options.onStatus?(summary)
+                        try check()
+                    }
                 }
                 if turn.metadataOnly {
                     outcome = "Updated working memory"
@@ -258,7 +376,7 @@ package final class CoherentAgentEngine {
                 if case .completed(let summary) = turn.action {
                     // Re-read after model latency. Require independent, current
                     // desktop evidence for all quoted parts of the claim.
-                    input.showIntent("Verifying result…")
+                    input.showIntent("Verifying result…", under: stepLease)
                     await before.close()
                     let live = try await observe()
                     next = live
@@ -286,19 +404,64 @@ package final class CoherentAgentEngine {
                     outcome = "Repeated ineffective action suppressed"
                     return .noProgress
                 }
+                var answer: String?
+                if case let .ask(id, question) = turn.action {
+                    guard let ask = options.onQuestion else {
+                        outcome = "Value required. " + question
+                        return .unresolved
+                    }
+                    let target = try before.targetForQuestion(id)
+                    let token = memory.ask(question, about: target, epoch: stepLease.epoch)
+                    let response = try await revocable(stepLease) {
+                        await withTaskGroup(of: String?.self) { group in
+                            group.addTask { await ask(question) }
+                            group.addTask { try? await Task.sleep(for: .seconds(30)); return nil }
+                            defer { group.cancelAll() }
+                            return await group.next() ?? nil
+                        }
+                    }
+                    guard let response, let value = memory.redeem(token, answer: response,
+                        live: try before.targetForQuestion(id), epoch: input.sessionEpoch) else {
+                        memory.dismissQuestion()
+                        outcome = "Expired or invalid answer"
+                        return .unresolved
+                    }
+                    if target.value == value {
+                        outcome = "Requested value already present"
+                        if turn.model == nil { memory.advanceLocal() }
+                        if !planning && memory.subgoal.isEmpty { return .done }
+                        await before.close()
+                        before = try await observe()
+                        next = before
+                        continue
+                    }
+                    answer = value
+                } else if let approve = options.onApproval, !turn.action.isWait {
+                    let summary = turn.action.safeDescription
+                    guard try await revocable(stepLease, { await approve(summary) }) else {
+                        outcome = "Declined"
+                        return .unresolved
+                    }
+                }
                 if let destination { await uncover(destination) }
                 try check()
+                if !turn.action.isWait && options.cursorSpeed != .instant {
+                    if let destination { await input.previewIntent(at: destination, under: stepLease) }
+                    try await Task.sleep(for: .seconds(options.cursorSpeed.glideDuration))
+                    try check()
+                }
                 if case .open = turn.action, pinned != nil {
                     throw InputGuardBlocked(reason: "App activation is outside the pinned window.")
                 }
                 let dispatchStart = MachClock.nowNanos()
-                if let decision = turn.decision {
-                    sent = try await router.execute(decision, using: input, expectedContext: context)
-                } else {
-                    sent = try await before.dispatch(turn.action, input: input)
+                sent = try await input.withLease(stepLease) {
+                    if let decision = turn.decision {
+                        return try await router.execute(decision, using: input, expectedContext: context)
+                    }
+                    return try await observed.dispatch(turn.action, input: input, answer: answer)
                 }
-                guard sent else { outcome = "Input refused"; return input.aborted ? .takeover : .noProgress }
                 try check()
+                guard sent else { outcome = "Input refused"; return .noProgress }
                 let waiting = MachClock.nowNanos()
                 let event: Bool
                 if case .wait = turn.action {
@@ -311,9 +474,20 @@ package final class CoherentAgentEngine {
                 await before.close()
                 let after = try await observe()
                 next = after
+                try check()
                 let proof = PostActionVerification(before: before, after: after, action: turn.action, event: event)
                 verification = proof
                 outcome = proof.verifiedOutcome
+                if case let .ask(id, _) = turn.action, let answer {
+                    guard let old = before.snapshot.element(id), let new = after.snapshot.element(id),
+                          before.context == after.context, old.frame == new.frame, old.label == new.label,
+                          old.role == new.role, let value = new.value,
+                          value == answer || (Double(value) != nil && Double(value) == Double(answer)) else {
+                        outcome = "Value change unconfirmed. Automatic retry suppressed."
+                        return .unresolved
+                    }
+                    outcome = "Control value verified"
+                }
                 memory.observe(turn.action, pid: context.appPID, window: context.windowID, verification: proof, point: destination)
                 // Do not type the next clause into the old app after a failed
                 // launch, or continue a script across an unexpected dialog.
@@ -334,7 +508,17 @@ package final class CoherentAgentEngine {
                                    tail: Array(turn.tail.dropFirst()))
                 }
                 before = after
-            } catch DesktopStateEngine.Failure.staleWindow where !sent && !input.aborted && !options.localOnly && !memory.stuck {
+            } catch where !input.valid(stepLease) && !input.aborted && !Task.isCancelled {
+                let uncertain = input.everDispatched(stepLease)
+                sent = uncertain
+                outcome = uncertain ? "Interrupted during dispatch. Review required." : "Discarded stale proposal"
+                guard let refreshed = try await reconcile(observed, dispatched: uncertain),
+                      let replacement = proposal else { return .unresolved }
+                before = refreshed
+                lease = replacement
+                retry = true
+            } catch DesktopStateEngine.Failure.staleWindow
+                where !sent && !input.everDispatched(stepLease) && !input.aborted && !options.localOnly && !memory.stuck {
                 // Replan a changed control once. A different application or
                 // window, a guard rejection or takeover always stops the turn.
                 let current = try DesktopStateEngine.frontmostOrDesktop()
@@ -348,6 +532,7 @@ package final class CoherentAgentEngine {
                 before = try await observe()
                 next = before
             } catch {
+                sent = sent || input.everDispatched(stepLease)
                 outcome = input.aborted || error is CancellationError ? "Cancelled" : error.localizedDescription
                 throw error
             }
@@ -381,11 +566,13 @@ package final class CoherentAgentEngine {
         if reason == nil, (newWindow && available >= 42) || (available < 2 && snapshot.ocr.count < 3) || snapshot.modal {
             reason = "Dense, modal or unfamiliar interface"
         }
-        let model = PlanningPolicy.model(pro: options.proEscalation, thinking: options.thinking,
+        let model = PlanningPolicy.model(escalate: options.thinkingEscalation, thinking: options.thinking,
                                          stuck: memory.stuck, reason: reason)
         planning = true
         requesting = (model, reason)
-        input.showIntent(memory.stuck ? "Replanning…" : (model.thinkingEnabled ? "Planning…" : "Checking progress…"))
+        try check()
+        input.showIntent(memory.stuck ? "Replanning…" : (model.thinkingEnabled ? "Planning…" : "Checking progress…"),
+                         under: proposal)
         let context = StructuredDesktopContext(objective: memory.objective, application: snapshot.appName,
             window: snapshot.windowTitle, observationId: UUID().uuidString, visibleElements: observed.plannerElements)
         let json = try memory.stateJSON(snapshot: snapshot, reason: reason ?? "Next step")
@@ -413,7 +600,7 @@ package final class CoherentAgentEngine {
         // Explicit protocol input uses the exact same validation and image
         // coordinate conversion as a planner reply. DONE is a claim, not input.
         if let command = prompt.split(separator: " ").first,
-           ["C", "DC", "RC", "DRAG", "E", "T", "K", "S", "OPEN", "WAIT", "NOTE", "PLAN"].contains(command) {
+           ["C", "DC", "RC", "DRAG", "E", "T", "K", "S", "OPEN", "WAIT", "NOTE", "PLAN", "ASK"].contains(command) {
             let parsed = try DesktopAction.parse(prompt)
             switch parsed {
             case .note, .plan: return Turn(action: parsed, tier: "memory", directives: [parsed], metadataOnly: true)
@@ -431,6 +618,9 @@ package final class CoherentAgentEngine {
             if prefix != "open " { return nil }
         }
         if let action = AdaptiveRouter.shortcut(for: prompt) { return Turn(action: action, tier: "shortcut") }
+        if let action = PlanningPolicy.localQuestion(prompt, in: observed.snapshot) {
+            return Turn(action: action, tier: "accessibility")
+        }
         if let text = try GoalPlan.literalText(prompt) { return Turn(action: .type(text), tier: "shortcut") }
         guard !compound, !lower.hasPrefix("type ") else { return nil }
         if !observed.snapshot.openMenuItems.isEmpty || lower.hasPrefix("open menu ") {

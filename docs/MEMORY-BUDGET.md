@@ -13,7 +13,7 @@
 | `mach-bench` process | < 100 MB | — | `ps` |
 | Dashboard (`node server.mjs`) | 64 MB | — | `ps` |
 | On-device speech (`speechrecognitiond`, system) | **unmeasured** (Benchmark E blocked) | 1 GB | — |
-| Tracking / MobileCLIP2-S0 | not integrated | 0.5 GB | — |
+| Visual identity: Apple Vision `VNFeaturePrintObservation` + Metal 4 tracking (MobileCLIP2 not shipped — research-only licence) | not integrated (Vision model is system-managed) | 0.5 GB | — |
 | **Project Mach total (measured parts)** | **≈ 1.5 GB steady, ≈ 2.4 GB peak** | ≈ 6.5 GB | |
 
 ## 2. Whole-machine snapshot (same moment)

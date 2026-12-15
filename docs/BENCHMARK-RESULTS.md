@@ -141,6 +141,19 @@ Measured details from the valid run:
 5. Drag targets can be one row off while Finder animates a re-sort. Drops are now closed-loop: AX hit-test under the pointer before release, re-aim, or cancel with Escape. 0 misdrops after the change.
 6. Safari and Finder intermittently report no `AXFocusedWindow`; guards fall back to `AXMainWindow`.
 
+### 1.6c UX guard (`mach-bench ux-guard`) — `benchmarks/ux-guard-v1.json`
+
+| Section | What is measured | Result | Target |
+|---|---|---|---|
+| **M5** takeover → halt (200 trials) | tagged HID takeover event → listen-only tap → epoch bump + barrier closed → held synthetic Right-Option released and verified in the combined modifier state | onset → barrier p50 **0.31 ms** / p95 3.95 ms; onset → verified release p50 **0.57 ms** / p95 **4.50 ms** / p99 7.63 ms; 0 missed; **0 post-barrier commits** (10,888 accepted, 2,124 stale refused); **0 stranded modifiers** | p50 < 10 ms, p95 < 25 ms, 0, 0 ✓ |
+| M5 double-Escape | ≤ 1.0 s classifier with real elapsed gaps | 254 ms → Hard Cancel ✓; 955 ms → Hard Cancel ✓; 1050 ms → none ✓ | ✓ |
+| **M3** retained overlay (100 updates) | background producer → main-thread `CATransaction` commit + flush on a click-through `NSPanel` (CAShapeLayer arrow + rounded card, white→green) | p50 **3.23 ms** / p95 **6.49 ms** / p99 8.86 ms | p95 < 10 ms ✓ |
+| M3 capture isolation | `SCScreenshotManager` with `SCContentFilter(display:excludingApplications:[self]:exceptingWindows:[])` vs a control capture without exclusion; card signature calibrated from the control (sRGB 255,0,200 captured as 214,55,191) | **0** overlay pixels with exclusion; **39,211** in the control (≈ 40,800 expected) | 0 ✓ |
+| **CP** background AX co-presence (50 mutations) | `AXPress` / `AXValue` on a never-activated AppKit window | 50/50 effects verified; mutation p50 **0.13 ms** / p95 0.26 ms; cursor displacement **0 px**; focus steals **0**. 13 `AXPress` calls returned −25200 although the action ran | all ✓ |
+| **M7/M8** clarification slot-fill (20 trials) | live value read via AX (114.4) → missing-slot detect → inline prompt render → answer → context check → AX commit → readback | AX read p50 0.14 ms; detect 0.04 ms; prompt render p50 1.25 ms; commit + readback p50 0.25 ms; 10/10 fresh read back 130; 10/10 stale answers rejected; **0 stale commits** | 0 ✓ |
+
+**Scope:** M5 and M7/M8 run a reference implementation inside `mach-bench` (the bench does not link the agent). They verify the design and the OS-level latencies (event-tap delivery, modifier state, AX round-trips, overlay commit). The equivalent paths in `mach-agent` still need the same benchmark once integrated. M5's takeover is a tagged synthetic HID event standing in for the user's hand, posted at the current cursor position (no movement).
+
 ### 1.7 Benchmark F — capture + GPU-diff stability (`mach-agent stability`)
 
 | Run | Frames | Effective fps | Dropped | GPU diff p50 / p95 / p99 | Drift | Footprint |

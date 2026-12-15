@@ -5,8 +5,8 @@ import QuartzCore
 @MainActor
 func checkCursorOverlay() async throws {
     let defaults = try SemanticOptions(command: "complete-goal", arguments: ["--goal", "Save", "--execute"])
-    guard defaults.cursorSpeed == .fast, CursorSpeed.fast.glideDuration == 0.035,
-          CursorSpeed.smooth.glideDuration == 0.14, CursorSpeed.instant.glideDuration == 0,
+    guard defaults.cursorSpeed == .fast, CursorSpeed.fast.glideDuration == 0.070,
+          CursorSpeed.balanced.glideDuration == 0.18, CursorSpeed.deliberate.glideDuration == 0.35, CursorSpeed.instant.glideDuration == 0,
           (try? SemanticOptions(command: "complete-goal",
                                 arguments: ["--goal", "Save", "--cursor-speed", "slow"])) == nil else {
         throw AgentError("Incorrect goal cursor defaults or validation.")
