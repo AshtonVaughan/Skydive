@@ -44,7 +44,26 @@ package final class MemoryStore: Sendable {
     @discardableResult
     package func forget(key: String, bundleID: String? = nil) -> Bool {
         if let bundleID { return apps.forget(bundleID: bundleID, key: key) }
-        return standing.forget(key: key)
+        if standing.forget(key: key) { return true }
+        let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let normalized = trimmed.lowercased().filter { $0.isLetter || $0.isNumber }
+        return storage.update(\.quirks) { quirks in
+            let count = quirks.count
+            quirks.removeAll { $0.key.caseInsensitiveCompare(trimmed) == .orderedSame }
+            if quirks.count != count { return true }
+            if !normalized.isEmpty {
+                quirks.removeAll { $0.key.lowercased().filter { $0.isLetter || $0.isNumber } == normalized }
+                if quirks.count != count { return true }
+            }
+            if trimmed.count >= 3 {
+                quirks.removeAll {
+                    $0.key.localizedCaseInsensitiveContains(trimmed) ||
+                        $0.value.localizedCaseInsensitiveContains(trimmed)
+                }
+            }
+            return quirks.count != count
+        }
     }
 
     package func standingPromptBlock(bundleID: String? = nil) -> String {

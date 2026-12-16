@@ -2,6 +2,16 @@ import ApplicationServices
 import Foundation
 import Synchronization
 
+public struct MenuLookupError: Error, LocalizedError, Sendable {
+    public let reason: String
+
+    public init(reason: String) {
+        self.reason = reason
+    }
+
+    public var errorDescription: String? { reason }
+}
+
 package struct MenuItemEntry: Codable, Sendable {
     package let path: String
     package let enabled: Bool
@@ -81,22 +91,34 @@ package enum MenuBarObserver {
     package static func invokeMenu(path: String, pid: pid_t) throws -> Bool {
         let parts = parseMenuPath(path)
         guard let first = parts.first, !isAppleMenu(first), pid > 0 else {
-            throw InputGuardBlocked(reason: "Invalid application menu path.")
+            throw MenuLookupError(reason: "Invalid application menu path.")
         }
         guard AXIsProcessTrusted() else { throw DesktopStateEngine.Failure.untrusted }
         let tree = Tree(pid: pid, deadline: .now() + .seconds(2))
         var candidates = tree.menuBar()
+        var ancestors = [Item]()
+        var opened = [AXUIElement]()
+        var succeeded = false
+        defer {
+            if !succeeded {
+                for ref in opened.reversed() {
+                    AXUIElementPerformAction(ref, kAXCancelAction as CFString)
+                }
+            }
+        }
         for (index, name) in parts.enumerated() {
             try Task.checkCancellation()
             let role = index == 0 ? kAXMenuBarItemRole : kAXMenuItemRole
             let item = try tree.match(name, role: role, among: candidates)
             if index == parts.count - 1 {
                 try tree.perform(on: item)
+                succeeded = true
                 return true
             }
-            candidates = try tree.submenu(of: item)
+            candidates = try tree.submenu(of: item, ancestors: ancestors, opened: &opened)
+            ancestors.append(item)
         }
-        throw InputGuardBlocked(reason: "Menu item not found.")
+        throw MenuLookupError(reason: "Menu item not found.")
     }
 
     private static func title(_ raw: String) -> String {
@@ -168,11 +190,13 @@ package enum MenuBarObserver {
         }
 
         func commands(of parent: Item) -> [AXUIElement] {
-            guard let first = parent.children.first,
-                  let fields = read(first, [kAXRoleAttribute, kAXChildrenAttribute]) else { return [] }
-            if fields[0] as? String == kAXMenuItemRole { return parent.children }
-            guard fields[0] as? String == kAXMenuRole else { return [] }
-            return fields[1] as? [AXUIElement] ?? []
+            for child in parent.children {
+                guard let fields = read(child, [kAXRoleAttribute, kAXChildrenAttribute]),
+                      let role = fields[0] as? String else { continue }
+                if role == kAXMenuItemRole { return parent.children }
+                if role == kAXMenuRole { return fields[1] as? [AXUIElement] ?? [] }
+            }
+            return []
         }
 
         func collect(maxItems: Int, emit: (MenuItemEntry) -> Void) {
@@ -187,6 +211,7 @@ package enum MenuBarObserver {
             var remaining = maxItems - menus.count
             guard remaining > 0 else { return }
             var lists = menus.map { commands(of: $0).makeIterator() }
+            var nestedQueue = [(prefix: String, enabled: Bool, refs: [AXUIElement], depth: Int)]()
             var more = true
             while more && remaining > 0 {
                 more = false
@@ -195,9 +220,34 @@ package enum MenuBarObserver {
                     guard let ref = lists[i].next() else { continue }
                     more = true
                     guard let command = item(ref, role: kAXMenuItemRole) else { continue }
-                    emit(MenuItemEntry(path: menus[i].title + " > " + command.title,
-                                       enabled: menus[i].enabled && command.enabled, shortcut: command.shortcut))
+                    let path = menus[i].title + " > " + command.title
+                    let enabled = menus[i].enabled && command.enabled
+                    emit(MenuItemEntry(path: path, enabled: enabled, shortcut: command.shortcut))
                     remaining -= 1
+                    let sub = commands(of: command)
+                    if !sub.isEmpty {
+                        nestedQueue.append((prefix: path, enabled: enabled, refs: sub, depth: 2))
+                    }
+                }
+            }
+            // Walk depth 2+ nested submenus (e.g. Format > Font > Show Fonts) breadth-first.
+            var queueIndex = 0
+            while queueIndex < nestedQueue.count && remaining > 0 && DispatchTime.now() < deadline {
+                let node = nestedQueue[queueIndex]
+                queueIndex += 1
+                for ref in node.refs {
+                    guard DispatchTime.now() < deadline, remaining > 0 else { return }
+                    guard let child = item(ref, role: kAXMenuItemRole) else { continue }
+                    let path = node.prefix + " > " + child.title
+                    let enabled = node.enabled && child.enabled
+                    emit(MenuItemEntry(path: path, enabled: enabled, shortcut: child.shortcut))
+                    remaining -= 1
+                    if node.depth < 3 {
+                        let sub = commands(of: child)
+                        if !sub.isEmpty {
+                            nestedQueue.append((prefix: path, enabled: enabled, refs: sub, depth: node.depth + 1))
+                        }
+                    }
                 }
             }
         }
@@ -206,28 +256,42 @@ package enum MenuBarObserver {
             let wanted = key(name)
             var match: Item?
             for ref in refs {
-                guard DispatchTime.now() < deadline else { throw InputGuardBlocked(reason: "Menu lookup timed out.") }
+                guard DispatchTime.now() < deadline else { throw MenuLookupError(reason: "Menu lookup timed out.") }
                 guard let candidate = item(ref, role: role), key(candidate.title) == wanted else { continue }
-                guard match == nil else { throw InputGuardBlocked(reason: "Ambiguous menu item “\(name)”.") }
+                guard match == nil else { throw MenuLookupError(reason: "Ambiguous menu item “\(name)”.") }
                 match = candidate
             }
-            guard let match else { throw InputGuardBlocked(reason: "Menu item “\(name)” not found.") }
-            guard match.enabled else { throw InputGuardBlocked(reason: "Menu item “\(name)” is disabled.") }
+            guard let match else { throw MenuLookupError(reason: "Menu item “\(name)” not found.") }
+            guard match.enabled else { throw MenuLookupError(reason: "Menu item “\(name)” is disabled.") }
             return match
         }
 
-        func submenu(of parent: Item) throws -> [AXUIElement] {
+        private func isAlreadyOpened(_ ref: AXUIElement, in opened: [AXUIElement]) -> Bool {
+            opened.contains { CFEqual($0, ref) }
+        }
+
+        func submenu(of parent: Item, ancestors: [Item], opened: inout [AXUIElement]) throws -> [AXUIElement] {
             let available = commands(of: parent)
             if !available.isEmpty { return available }
-            try perform(on: parent, openingSubmenu: true)
-            for _ in 0..<10 {
+            // Lazy submenus (e.g. nested Format > Font) often require their parent
+            // top-level menu to be opened first before AXShowMenu populates children.
+            for ancestor in ancestors where !isAlreadyOpened(ancestor.ref, in: opened) {
+                try perform(on: ancestor, openingSubmenu: true)
+                opened.append(ancestor.ref)
+                Thread.sleep(forTimeInterval: 0.02)
+            }
+            if !isAlreadyOpened(parent.ref, in: opened) {
+                try perform(on: parent, openingSubmenu: true)
+                opened.append(parent.ref)
+            }
+            for _ in 0..<15 {
                 try Task.checkCancellation()
                 guard let current = item(parent.ref, role: parent.role), current.title == parent.title else { break }
                 let loaded = commands(of: current)
                 if !loaded.isEmpty { return loaded }
                 Thread.sleep(forTimeInterval: 0.01)
             }
-            throw InputGuardBlocked(reason: "Submenu “\(parent.title)” not found.")
+            throw MenuLookupError(reason: "Submenu “\(parent.title)” not found.")
         }
 
         func perform(on target: Item, openingSubmenu: Bool = false) throws {
@@ -235,21 +299,26 @@ package enum MenuBarObserver {
             var owner: pid_t = 0
             guard AXUIElementGetPid(target.ref, &owner) == .success, owner == pid,
                   let live = item(target.ref, role: target.role), live.title == target.title, live.enabled else {
-                throw InputGuardBlocked(reason: "Menu item “\(target.title)” changed or is disabled.")
+                throw MenuLookupError(reason: "Menu item “\(target.title)” changed or is disabled.")
             }
-            var action = kAXPressAction
             if openingSubmenu {
                 if read(live.ref, [kAXSelectedAttribute])?.first as? Bool == true { return }
-                // An empty AXMenu is a lazy submenu. A leaf without that
-                // container could execute a command, so only request AXShowMenu.
-                if live.role == kAXMenuItemRole,
-                   live.children.first.flatMap({ read($0, [kAXRoleAttribute])?.first as? String }) != kAXMenuRole {
-                    action = kAXShowMenuAction
+                // For AXMenuItem submenus (including lazy empty AXMenu containers), always
+                // perform AXShowMenu so we never accidentally trigger a leaf command.
+                let primaryAction = live.role == kAXMenuItemRole ? kAXShowMenuAction : kAXPressAction
+                try Task.checkCancellation()
+                if AXUIElementPerformAction(target.ref, primaryAction as CFString) == .success {
+                    return
                 }
+                if live.role == kAXMenuBarItemRole,
+                   AXUIElementPerformAction(target.ref, kAXShowMenuAction as CFString) == .success {
+                    return
+                }
+                throw MenuLookupError(reason: "The application did not confirm the menu action on “\(target.title)”.")
             }
             try Task.checkCancellation()
-            guard AXUIElementPerformAction(target.ref, action as CFString) == .success else {
-                throw InputGuardBlocked(reason: "The application did not confirm the menu action on “\(target.title)”.")
+            guard AXUIElementPerformAction(target.ref, kAXPressAction as CFString) == .success else {
+                throw MenuLookupError(reason: "The application did not confirm the menu action on “\(target.title)”.")
             }
         }
     }

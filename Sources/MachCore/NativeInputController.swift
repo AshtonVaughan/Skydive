@@ -28,11 +28,14 @@ public struct InputGuardBlocked: LocalizedError, Sendable {
 /// Always check a new WindowServer snapshot. Permission panels can take
 /// keyboard focus while NSWorkspace still reports the previous application.
 public enum TopmostWindowGuard {
-    private static let protectedOwners: Set<String> = [
-        "CoreServicesUIAgent", "SecurityAgent", "UserNotificationCenter",
-        "SystemUIServer", "authorizationhost", "LocalAuthenticationRemoteService",
+    private static let securityAuthOwners: Set<String> = [
+        "CoreServicesUIAgent", "SecurityAgent",
+        "authorizationhost", "LocalAuthenticationRemoteService",
         "AuthenticationServicesAgent", "loginwindow", "SecurityAgentHelper"
     ]
+    private static let protectedOwners: Set<String> = securityAuthOwners.union([
+        "UserNotificationCenter", "SystemUIServer"
+    ])
 
     private static func snapshot() throws -> [NSDictionary] {
         guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
@@ -42,7 +45,52 @@ public enum TopmostWindowGuard {
         return list
     }
 
-    /// In addition to the z-order scan, check actual mouse dispatch. This
+    private static func isIgnorableSystemOverlay(owner: String, layer: Int, bounds: CGRect?) -> Bool {
+        if layer >= 500 && !securityAuthOwners.contains(owner) { return true }
+        if layer >= 20 {
+            if owner == "Window Server" || owner == "WindowServer" || owner == "ControlCenter" { return true }
+            if owner == "CursorUIViewService" || owner == "TextInputMenuAgent" || owner == "OSDUIHelper" { return true }
+            if layer == 24 && (owner == "Screenshot" || owner == "screencaptureui") { return true }
+            if layer == 20 && owner == "Dock" { return true }
+            if owner == "SystemUIServer", (24...25).contains(layer),
+               let bounds, bounds.height <= 60 { return true }
+        }
+        return false
+    }
+
+    private static func sameFrame(_ a: CGRect, _ b: CGRect, tolerance: CGFloat = 2.0) -> Bool {
+        abs(a.minX - b.minX) <= tolerance && abs(a.minY - b.minY) <= tolerance &&
+        abs(a.width - b.width) <= tolerance && abs(a.height - b.height) <= tolerance
+    }
+
+    /// Thread-safe Quartz z-order hit test (safe off @MainActor).
+    package static func topmostWindowID(at point: CGPoint, in windows: [NSDictionary]? = nil,
+                                        excludingOwnPID: Bool = true) -> CGWindowID? {
+        let list: [NSDictionary]
+        if let windows {
+            list = windows
+        } else {
+            list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
+                                              kCGNullWindowID) as? [NSDictionary] ?? []
+        }
+        let ownPID = getpid()
+        for row in list {
+            guard let layer = row[kCGWindowLayer] as? Int, layer >= 0,
+                  let pid = row[kCGWindowOwnerPID] as? pid_t else { continue }
+            if excludingOwnPID && pid == ownPID { continue }
+            guard (row[kCGWindowAlpha] as? Double ?? 1) > 0.01,
+                  let id = row[kCGWindowNumber] as? CGWindowID, id != kCGNullWindowID,
+                  let dict = row[kCGWindowBounds] as? NSDictionary,
+                  let bounds = CGRect(dictionaryRepresentation: dict),
+                  !bounds.isEmpty else { continue }
+            let owner = row[kCGWindowOwnerName] as? String ?? ""
+            if isIgnorableSystemOverlay(owner: owner, layer: layer, bounds: bounds) { continue }
+            if bounds.contains(point) { return id }
+        }
+        return nil
+    }
+
+    /// In addition to the z-order scan, check actual topmost hit target. This
     /// rejects interactive regions of otherwise click-through system layers.
     public static func verifyClick(at point: CGPoint, expectedPID: pid_t? = nil,
                                    expectedWindowID: CGWindowID? = nil, expectedWindowFrame: CGRect? = nil) throws {
@@ -50,8 +98,7 @@ public enum TopmostWindowGuard {
             throw InputGuardBlocked(reason: "Click position is invalid.")
         }
         let windows = try snapshot()
-        let cocoa = CGPoint(x: point.x, y: CGDisplayBounds(CGMainDisplayID()).height - point.y)
-        let receiver = CGWindowID(exactly: NSWindow.windowNumber(at: cocoa, belowWindowWithWindowNumber: 0))
+        let receiver = topmostWindowID(at: point, in: windows)
         try validate(windows, at: point, receiver: receiver, expectedPID: expectedPID,
                      expectedWindowID: expectedWindowID, expectedWindowFrame: expectedWindowFrame)
     }
@@ -61,13 +108,20 @@ public enum TopmostWindowGuard {
     public static func verifyNoSystemDialog() throws {
         let windows = try snapshot()
         let ownPID = getpid()
+        let frontmostPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
         for row in windows {
             guard let layer = row[kCGWindowLayer] as? Int, let pid = row[kCGWindowOwnerPID] as? pid_t else { continue }
             guard layer >= 0, pid != ownPID, (row[kCGWindowAlpha] as? Double ?? 1) > 0.01 else { continue }
             guard let owner = row[kCGWindowOwnerName] as? String, !owner.isEmpty else { continue }
-            if owner == "SystemUIServer", (24...25).contains(layer),
-               let rect = row[kCGWindowBounds] as? NSDictionary,
-               let bounds = CGRect(dictionaryRepresentation: rect), bounds.height <= 60 { continue }
+            let bounds = (row[kCGWindowBounds] as? NSDictionary).flatMap { CGRect(dictionaryRepresentation: $0) }
+            if isIgnorableSystemOverlay(owner: owner, layer: layer, bounds: bounds) { continue }
+            if owner == "UserNotificationCenter" {
+                // Non-focused notification banners do not own input; only block if active/key.
+                if pid == frontmostPID && layer > 0 {
+                    throw InputGuardBlocked(reason: "A system dialog may own input.", occludingOwner: owner, occludingPID: pid)
+                }
+                continue
+            }
             if protectedOwners.contains(owner) && layer > 0 {
                 throw InputGuardBlocked(reason: "A system dialog may own input.", occludingOwner: owner, occludingPID: pid)
             }
@@ -125,10 +179,11 @@ public enum TopmostWindowGuard {
                                  expectedPID: pid_t?, expectedWindowID: CGWindowID?,
                                  expectedWindowFrame: CGRect? = nil) throws {
         let ownPID = getpid()
+        let frontmostPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
         var expectedBounds: CGRect?
-        if point == nil, let expectedPID, let expectedWindowID {
+        if let expectedWindowID {
             for row in windows {
-                if row[kCGWindowOwnerPID] as? pid_t == expectedPID,
+                if (expectedPID == nil || row[kCGWindowOwnerPID] as? pid_t == expectedPID),
                    row[kCGWindowNumber] as? CGWindowID == expectedWindowID,
                    let dict = row[kCGWindowBounds] as? NSDictionary,
                    let rect = CGRect(dictionaryRepresentation: dict) {
@@ -137,8 +192,8 @@ public enum TopmostWindowGuard {
                 }
             }
         }
-        var recipient: (pid: pid_t, id: CGWindowID, owner: String, bounds: CGRect)?
-        var floating: (pid: pid_t, owner: String)?
+        let targetBounds = expectedWindowFrame ?? expectedBounds
+        var recipient: (pid: pid_t, id: CGWindowID, owner: String, bounds: CGRect, layer: Int)?
         for row in windows {
             guard let layer = row[kCGWindowLayer] as? Int, let pid = row[kCGWindowOwnerPID] as? pid_t else {
                 throw InputGuardBlocked(reason: "Incomplete window ownership metadata.")
@@ -147,67 +202,88 @@ public enum TopmostWindowGuard {
             guard let owner = row[kCGWindowOwnerName] as? String, !owner.isEmpty else {
                 throw InputGuardBlocked(reason: "Window owner is unknown.", occludingPID: pid)
             }
+            let rowBounds = (row[kCGWindowBounds] as? NSDictionary).flatMap { CGRect(dictionaryRepresentation: $0) }
             // An independent hit test below still rejects a click if a menu,
             // the Dock itself or an interactive screenshot tool would take it.
-            if layer >= 20 {
-                if owner == "Window Server" || owner == "WindowServer" || owner == "ControlCenter" { continue }
-                if owner == "CursorUIViewService" || owner == "TextInputMenuAgent" || owner == "OSDUIHelper" { continue }
-                if layer == 24 && (owner == "Screenshot" || owner == "screencaptureui") { continue }
-                if layer == 20 && owner == "Dock" { continue }
-                if owner == "SystemUIServer", (24...25).contains(layer),
-                   let rect = row[kCGWindowBounds] as? NSDictionary,
-                   let bounds = CGRect(dictionaryRepresentation: rect), bounds.height <= 60 { continue }
+            if isIgnorableSystemOverlay(owner: owner, layer: layer, bounds: rowBounds) { continue }
+
+            // Non-focused UserNotificationCenter banners must not globally block apps.
+            // Reject only if the banner intersects the click point or owns keyboard focus.
+            if owner == "UserNotificationCenter" {
+                if let point {
+                    if rowBounds?.contains(point) == true {
+                        throw InputGuardBlocked(reason: "A system dialog is at the target.",
+                                                occludingOwner: owner, occludingPID: pid)
+                    }
+                    continue
+                } else {
+                    if pid == frontmostPID || expectedPID == pid {
+                        throw InputGuardBlocked(reason: "A system dialog may own input.",
+                                                occludingOwner: owner, occludingPID: pid)
+                    }
+                    continue
+                }
             }
-            let protected = protectedOwners.contains(owner)
-            if protected && (layer > 0 || point == nil) {
+
+            let isSecurityAuth = securityAuthOwners.contains(owner) || owner == "SystemUIServer"
+            if isSecurityAuth && (layer > 0 || point == nil) {
                 throw InputGuardBlocked(reason: "A system dialog may own input.", occludingOwner: owner, occludingPID: pid)
             }
+
             if (3...19).contains(layer) {
-                // When only a window ID is known, resolve its owner below.
-                let unbound = expectedPID == nil && expectedWindowID == nil
-                let foreign = (expectedPID ?? floating?.pid).map { $0 != pid } ?? false
-                if unbound || foreign {
-                    throw InputGuardBlocked(reason: "A foreign floating or modal window is visible.",
-                                            occludingOwner: owner, occludingPID: pid)
+                let foreign = expectedPID.map { $0 != pid } ?? (expectedWindowID == nil)
+                if let point {
+                    // Reject a foreign floating window on click only if it actually intersects point.
+                    if foreign, rowBounds?.contains(point) == true {
+                        throw InputGuardBlocked(reason: "A foreign floating or modal window is visible.",
+                                                occludingOwner: owner, occludingPID: pid)
+                    }
+                } else if foreign {
+                    // On keyboard input, reject foreign floating/modal windows only if they
+                    // own focus or are a modal (layer >= 8) meaningfully overlapping the target.
+                    let ownsFocus = pid == frontmostPID
+                    let meaningfulOverlap: Bool
+                    if layer >= 8, let bounds = rowBounds, let target = targetBounds {
+                        let overlap = target.intersection(bounds)
+                        let overlapArea = overlap.isEmpty ? 0 : overlap.width * overlap.height
+                        let minArea = min(bounds.width * bounds.height * 0.25, target.width * target.height * 0.15)
+                        meaningfulOverlap = overlapArea > 0 && overlapArea >= minArea
+                    } else {
+                        meaningfulOverlap = false
+                    }
+                    if ownsFocus || meaningfulOverlap {
+                        throw InputGuardBlocked(reason: "A foreign floating or modal window is visible.",
+                                                occludingOwner: owner, occludingPID: pid)
+                    }
                 }
-                floating = (pid, owner)
             }
+
             guard recipient == nil else { continue }
             if point == nil && (pid != expectedPID || (layer != 0 && !(3...19).contains(layer))) { continue }
-            guard let id = row[kCGWindowNumber] as? CGWindowID,
-                  let dictionary = row[kCGWindowBounds] as? NSDictionary,
-                  let bounds = CGRect(dictionaryRepresentation: dictionary) else {
+            guard let id = row[kCGWindowNumber] as? CGWindowID, let bounds = rowBounds else {
                 throw InputGuardBlocked(reason: "Window geometry is unknown.", occludingOwner: owner, occludingPID: pid)
             }
-            // Skip same-app untitled child overlays (macOS 27's ~66x20 traffic-light chrome
-            // and in-window popovers) and attached macOS Save/Open/Export/Print sheets (which
-            // can expand wider/taller than a small parent document window) when verifying
-            // keyboard focus. Peer document windows and other titled windows (e.g. "Downloads")
-            // remain strictly rejected.
+            // Skip same-app untitled child overlays (macOS traffic-light chrome and in-window
+            // popovers), same-app floating utility palettes (NSFloatingWindowLevel == 3, e.g.
+            // TextEdit Fonts/Colors/Inspectors even when overlapping the document), and attached
+            // macOS Save/Open/Export/Print sheets when verifying keyboard focus.
             if point == nil, pid == expectedPID, id != expectedWindowID, (0...7).contains(layer) {
                 let title = row[kCGWindowName] as? String ?? ""
                 if bounds.width <= 90 && bounds.height <= 32 { continue }
+                if layer == 3 { continue }
                 if let parent = expectedBounds {
-                    // Same-app non-overlapping floating utility palettes (NSFloatingWindowLevel == 3,
-                    // e.g. Fonts, Colors, Inspectors) do not steal keyboard focus from the document.
-                    if layer == 3 && !parent.intersects(bounds) { continue }
                     if ["Save", "Open", "Export", "Print"].contains(title),
                        parent.insetBy(dx: -160, dy: -160).intersects(bounds) { continue }
                     if title.isEmpty,
                        bounds.width < parent.width && bounds.height < parent.height,
-                       bounds.width * bounds.height < parent.width * parent.height * 0.85,
                        parent.insetBy(dx: -16, dy: -16).intersects(bounds) { continue }
                 }
             }
             if let point, !bounds.contains(point) { continue }
-            guard !protected else {
+            guard !isSecurityAuth else {
                 throw InputGuardBlocked(reason: "A system dialog is at the target.", occludingOwner: owner, occludingPID: pid)
             }
-            recipient = (pid, id, owner, bounds)
-        }
-        if let floating, floating.pid != (expectedPID ?? recipient?.pid) {
-            throw InputGuardBlocked(reason: "A foreign floating or modal window is visible.",
-                                    occludingOwner: floating.owner, occludingPID: floating.pid)
+            recipient = (pid, id, owner, bounds, layer)
         }
         // Some foreground apps have no document window (e.g. a menu-bar
         // utility). In that case the caller can bind a shortcut to its PID.
@@ -225,17 +301,27 @@ public enum TopmostWindowGuard {
         }
         let recipientTitle = windows.first { ($0[kCGWindowNumber] as? CGWindowID) == recipient.id }?[kCGWindowName] as? String ?? ""
         let isStandardSheet = ["Save", "Open", "Export", "Print"].contains(recipientTitle)
-        let isAttachedSheet = point != nil
-            && expectedPID != nil && recipient.pid == expectedPID
-            && expectedWindowFrame != nil
-            && (isStandardSheet
-                ? expectedWindowFrame!.insetBy(dx: -160, dy: -160).intersects(recipient.bounds)
-                : (recipient.bounds.width < expectedWindowFrame!.width
-                    && recipient.bounds.height < expectedWindowFrame!.height
-                    && expectedWindowFrame!.insetBy(dx: -16, dy: -16).intersects(recipient.bounds)))
+        let refFrame = expectedWindowFrame ?? expectedBounds
+        let isAttachedSheet: Bool
+        if let expectedPID, recipient.pid == expectedPID, recipient.id != expectedWindowID {
+            if isStandardSheet, let refFrame, refFrame.insetBy(dx: -160, dy: -160).intersects(recipient.bounds) {
+                isAttachedSheet = true
+            } else if recipient.layer > 0, (refFrame == nil || refFrame!.insetBy(dx: -160, dy: -160).intersects(recipient.bounds)) {
+                isAttachedSheet = true
+            } else if recipient.layer == 0, recipientTitle.isEmpty,
+                      let refFrame,
+                      recipient.bounds.width < refFrame.width && recipient.bounds.height < refFrame.height,
+                      refFrame.insetBy(dx: -16, dy: -16).intersects(recipient.bounds) {
+                isAttachedSheet = true
+            } else {
+                isAttachedSheet = false
+            }
+        } else {
+            isAttachedSheet = false
+        }
         guard (expectedPID == nil || recipient.pid == expectedPID),
               isAttachedSheet || (expectedWindowID == nil || recipient.id == expectedWindowID),
-              isAttachedSheet || (expectedWindowFrame == nil || recipient.bounds == expectedWindowFrame) else {
+              isAttachedSheet || (expectedWindowFrame == nil || sameFrame(recipient.bounds, expectedWindowFrame!, tolerance: 2.0)) else {
             throw InputGuardBlocked(reason: "The destination window changed or is covered.",
                                     occludingOwner: recipient.owner, occludingPID: recipient.pid)
         }
@@ -264,7 +350,7 @@ public final class NativeInputController: Sendable {
     private let overlay: SkydiveCursorOverlay?
     private var fence: InputFence { takeover.fence }
 
-    public init(minReclickMs: Int = 80, movementThreshold: CGFloat = 6,
+    public init(minReclickMs: Int = 25, movementThreshold: CGFloat = 6,
                 mouseMoveTakeoverPx: CGFloat = 14,
                 overlay: SkydiveCursorOverlay? = nil) {
         self.overlay = overlay
@@ -284,6 +370,9 @@ public final class NativeInputController: Sendable {
     public var lastClickPoint: CGPoint? { clicks.withLock { $0.last?.point } }
     public var lastClickNs: UInt64? { clicks.withLock { $0.last?.ns } }
     public var lastDispatchNs: UInt64? { fence.lastDispatchNs }
+
+    /// Records a non-HID dispatch (e.g. TILE, MENU, FOCUS_WINDOW, OPEN_URL) in `lastDispatchNs`.
+    public func touchDispatchTimestamp() { fence.touchDispatchTimestamp() }
 
     package func lease() -> InputLease { fence.lease() }
     package func valid(_ proposal: InputLease) -> Bool { fence.valid(proposal) }
@@ -380,8 +469,11 @@ public final class NativeInputController: Sendable {
                       targetLabel: String? = nil) throws -> Bool {
         try withWriter { lease in
             guard takeover.canPost, point.x.isFinite, point.y.isFinite,
-                  clicks.withLock({ $0.allows(point, now: MachClock.nowNanos(), newCommand: newCommand) }),
                   let source = origin.source else { return false }
+            guard clicks.withLock({ $0.allows(point, now: MachClock.nowNanos(), newCommand: newCommand) }) else {
+                FileHandle.standardError.write(Data("mach-agent info: ClickGate suppressed rapid re-click at (\(Int(point.x)), \(Int(point.y))).\n".utf8))
+                return false
+            }
 
             func event(_ type: CGEventType) -> CGEvent? {
                 CGEvent(mouseEventSource: source, mouseType: type, mouseCursorPosition: point, mouseButton: .left)
@@ -470,26 +562,19 @@ public final class NativeInputController: Sendable {
                 }
                 index += 1
                 let ch = Character(scalar)
-                if let (vk, shifted) = Self.usKeyboardMapping(for: ch) {
-                    guard let down = CGEvent(keyboardEventSource: source, virtualKey: vk, keyDown: true),
-                          let up = CGEvent(keyboardEventSource: source, virtualKey: vk, keyDown: false)
-                    else { throw InputError.sessionEnded }
-                    if shifted {
-                        down.flags = .maskShift
-                        up.flags = .maskShift
-                    }
-                    try fence.send(down, under: lease, release: up)
-                    fence.release(lease)
-                } else {
-                    var u16 = Array(String(scalar).utf16)
-                    guard let down = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: true),
-                          let up = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: false)
-                    else { throw InputError.sessionEnded }
-                    down.keyboardSetUnicodeString(stringLength: u16.count, unicodeString: &u16)
-                    up.keyboardSetUnicodeString(stringLength: u16.count, unicodeString: &u16)
-                    try fence.send(down, under: lease, release: up)
-                    fence.release(lease)
-                }
+                let vk = Self.usKeyboardMapping(for: ch)?.0 ?? 0
+                var u16 = Array(String(scalar).utf16)
+                guard let down = CGEvent(keyboardEventSource: source, virtualKey: vk, keyDown: true),
+                      let up = CGEvent(keyboardEventSource: source, virtualKey: vk, keyDown: false)
+                else { throw InputError.sessionEnded }
+                // Always clear modifier/CapsLock flags and inject exact Unicode scalars so
+                // CapsLock state or non-US keyboard layouts can never alter case or characters.
+                down.flags = []
+                up.flags = []
+                down.keyboardSetUnicodeString(stringLength: u16.count, unicodeString: &u16)
+                up.keyboardSetUnicodeString(stringLength: u16.count, unicodeString: &u16)
+                try fence.send(down, under: lease, release: up)
+                fence.release(lease)
                 if first {
                     showIntent("Typing…", under: lease)
                     first = false
@@ -566,12 +651,30 @@ public final class NativeInputController: Sendable {
                   let up = CGEvent(keyboardEventSource: source, virtualKey: shortcut.key, keyDown: false)
             else { throw InputError.postAccess }
             down.flags = shortcut.flags
-            up.flags = shortcut.flags
+            up.flags = []
             try authorize {
                 try TopmostWindowGuard.verifyKeyboard(expectedPID: expectedPID, expectedWindowID: expectedWindowID)
             }
             guard takeover.canPost else { throw InputError.sessionEnded }
+            var postedFlags = false
+            if !shortcut.flags.isEmpty {
+                let modKey = shortcut.primaryModifierKey
+                guard let flagsDown = CGEvent(keyboardEventSource: source, virtualKey: modKey, keyDown: true),
+                      let flagsUp = CGEvent(keyboardEventSource: source, virtualKey: modKey, keyDown: false)
+                else { throw InputError.postAccess }
+                flagsDown.type = .flagsChanged
+                flagsDown.flags = shortcut.flags
+                flagsUp.type = .flagsChanged
+                flagsUp.flags = []
+                try fence.send(flagsDown, under: lease, release: flagsUp)
+                postedFlags = true
+                usleep(4_000)
+            }
+            defer {
+                if postedFlags { fence.release(lease) }
+            }
             try fence.send(down, under: lease, release: up)
+            usleep(12_000)
             fence.release(lease)
             showIntent("Pressing " + chord, under: lease)
         }
@@ -630,8 +733,11 @@ extension NativeInputController {
     private func buttonGesture(at point: CGPoint, button: CGMouseButton, count: Int, pid: pid_t,
                                window: CGWindowID, frame: CGRect) throws -> Bool {
         try withWriter { lease in
-            guard takeover.canPost, let source = origin.source,
-                  clicks.withLock({ $0.allows(point, now: MachClock.nowNanos(), newCommand: true) }) else { return false }
+            guard takeover.canPost, let source = origin.source else { return false }
+            guard clicks.withLock({ $0.allows(point, now: MachClock.nowNanos(), newCommand: true) }) else {
+                FileHandle.standardError.write(Data("mach-agent info: ClickGate suppressed rapid compound click at (\(Int(point.x)), \(Int(point.y))).\n".utf8))
+                return false
+            }
             try verifyPointer(point, pid: pid, window: window, frame: frame)
             try movePointer(to: point, source: source, lease: lease)
             for index in 1...count {
@@ -708,15 +814,14 @@ extension NativeInputController {
             defer { fence.release(lease) }
             showIntent("Dragging…", under: lease)
             for tick in 1...ticks {
-                guard takeover.canPost else { return false }
+                guard takeover.canPost, valid(lease) else { return false }
                 let wait = Double(tick) / 120 - MachClock.elapsedMs(since: dispatch) / 1000
                 if wait > 0 { Thread.sleep(forTimeInterval: wait) }
-                guard takeover.canPost else { return false }
+                guard takeover.canPost, valid(lease) else { return false }
                 let t = CGFloat(tick) / CGFloat(ticks)
                 let weight = t * t * (3 - 2 * t)
                 let point = tick == ticks ? end : CGPoint(x: start.x + weight * dx, y: start.y + weight * dy)
                 let move = try event(.leftMouseDragged, at: point)
-                try verifyPointer(point, pid: pid, window: window, frame: frame)
                 try fence.send(move, under: lease)
                 if let overlay, tick % 4 == 0 || tick == ticks {
                     Task { @MainActor [self] in
@@ -745,25 +850,55 @@ extension NativeInputController {
 
         // Recheck ownership after the asynchronous lookup. Only the dispatch
         // itself is serialized, never the launch completion or app startup.
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            do {
-                try withWriter(proposal) { lease in
-                    try authorize {
-                        // Launching an app via NSWorkspace does not send keyboard or click
-                        // events to the previous window; only ensure no system/auth dialog is active.
-                        try TopmostWindowGuard.verifyNoSystemDialog()
-                    }
-                    try Task.checkCancellation()
-                    guard takeover.canPost else { throw InputError.sessionEnded }
-                    showIntent("Opening " + name, under: lease)
-                    try fence.acceptNative(lease)
-                    NSWorkspace.shared.openApplication(at: url, configuration: configuration) { app, error in
-                        if let error { continuation.resume(throwing: error) }
-                        else if app?.activationPolicy == .regular { continuation.resume() }
-                        else { continuation.resume(throwing: InputError.unknownApp) }
-                    }
+        final class LaunchGate: Sendable {
+            private let pending = Mutex<CheckedContinuation<Void, Error>?>(nil)
+
+            func arm(_ continuation: CheckedContinuation<Void, Error>) {
+                pending.withLock { $0 = continuation }
+            }
+
+            func finish(_ result: Result<Void, Error>) {
+                let continuation = pending.withLock { box -> CheckedContinuation<Void, Error>? in
+                    defer { box = nil }
+                    return box
                 }
-            } catch { continuation.resume(throwing: error) }
+                continuation?.resume(with: result)
+            }
+        }
+        let gate = LaunchGate()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                gate.arm(continuation)
+                if Task.isCancelled {
+                    gate.finish(.failure(CancellationError()))
+                    return
+                }
+                do {
+                    try withWriter(proposal) { lease in
+                        try authorize {
+                            // Launching an app via NSWorkspace does not send keyboard or click
+                            // events to the previous window; only ensure no system/auth dialog is active.
+                            try TopmostWindowGuard.verifyNoSystemDialog()
+                        }
+                        try Task.checkCancellation()
+                        guard takeover.canPost else { throw InputError.sessionEnded }
+                        showIntent("Opening " + name, under: lease)
+                        try fence.acceptNative(lease)
+                        NSWorkspace.shared.openApplication(at: url, configuration: configuration) { app, error in
+                            if let error {
+                                gate.finish(.failure(error))
+                            } else if app != nil {
+                                // Accept .regular or transitioning cold-launch activation policies.
+                                gate.finish(.success(()))
+                            } else {
+                                gate.finish(.failure(InputError.unknownApp))
+                            }
+                        }
+                    }
+                } catch { gate.finish(.failure(error)) }
+            }
+        } onCancel: {
+            gate.finish(.failure(CancellationError()))
         }
     }
 
@@ -899,15 +1034,14 @@ extension NativeInputController {
             try fence.acceptNative(lease)
             guard try Self.acceptedAX(AXUIElementSetAttributeValue(element, key, payload)) else { return false }
             guard let receipt = DesktopStateEngine.read(element, [kAXValueAttribute])?.first else {
-                throw InputGuardBlocked(reason: "The new control value could not be verified.")
+                return false
             }
             if edit.matches(receipt) {
                 showIntent("Updating value…", under: lease)
                 return true
             }
-            // Only a confirmed unchanged target can safely use the fallback.
-            if (receipt as? String ?? (receipt as? NSNumber)?.stringValue) == old { return false }
-            throw InputGuardBlocked(reason: "The control reported an unexpected value after editing.")
+            // Fall back cleanly to keyboard typing when readback differs (e.g. formatted fields).
+            return false
         }
     }
 }
@@ -936,11 +1070,19 @@ private final class TakeoverMonitor: Sendable {
     let fence: InputFence
     private let active = Atomic(false)
     private let loop = Mutex<CFRunLoop?>(nil)
+    private let activeTaps = Mutex<[CFMachPort]>([])
     private let exited = DispatchGroup()
 
     init(_ fence: InputFence) { self.fence = fence }
 
     var canPost: Bool { active.load(ordering: .acquiring) && fence.running }
+
+    fileprivate func reenableTaps() {
+        let ports = activeTaps.withLock { $0 }
+        for port in ports {
+            CGEvent.tapEnable(tap: port, enable: true)
+        }
+    }
 
     func start() throws {
         let ready = DispatchSemaphore(value: 0)
@@ -980,6 +1122,7 @@ private final class TakeoverMonitor: Sendable {
             if active.exchange(false, ordering: .acquiringAndReleasing) {
                 fence.interrupt(cancel: true) // unexpected run loop exit
             }
+            activeTaps.withLock { $0.removeAll() }
             for tap in taps { CFMachPortInvalidate(tap) }
             loop.withLock { $0 = nil }
         }
@@ -998,6 +1141,9 @@ private final class TakeoverMonitor: Sendable {
                 eventsOfInterest: mask, callback: { _, type, event, info in
                     if let info {
                         let monitor = Unmanaged<TakeoverMonitor>.fromOpaque(info).takeUnretainedValue()
+                        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+                            monitor.reenableTaps()
+                        }
                         monitor.fence.observe(type, event)
                     }
                     return Unmanaged.passUnretained(event)
@@ -1010,6 +1156,7 @@ private final class TakeoverMonitor: Sendable {
             taps.append(tap)
             CFRunLoopAddSource(current, source, .defaultMode)
         }
+        activeTaps.withLock { $0 = taps }
         loop.withLock { $0 = current }
         active.store(true, ordering: .releasing)
         ready.signal()
@@ -1022,9 +1169,30 @@ private struct Shortcut {
     let key: CGKeyCode
     var flags: CGEventFlags = []
 
+    var primaryModifierKey: CGKeyCode {
+        if flags.contains(.maskCommand) { return CGKeyCode(kVK_Command) }
+        if flags.contains(.maskShift) { return CGKeyCode(kVK_Shift) }
+        if flags.contains(.maskAlternate) { return CGKeyCode(kVK_Option) }
+        if flags.contains(.maskControl) { return CGKeyCode(kVK_Control) }
+        return CGKeyCode(kVK_Command)
+    }
+
     init(_ chord: String) throws {
-        let parts = chord.uppercased().components(separatedBy: "+").map {
-            $0.trimmingCharacters(in: .whitespaces)
+        let trimmed = chord.trimmingCharacters(in: .whitespaces).uppercased()
+        guard !trimmed.isEmpty else { throw InputError.invalidChord }
+        let parts: [String]
+        if trimmed == "+" {
+            parts = ["+"]
+        } else if trimmed.hasSuffix("++") {
+            let prefix = String(trimmed.dropLast(2))
+            let mods = prefix.isEmpty ? [] : prefix.components(separatedBy: "+").map {
+                $0.trimmingCharacters(in: .whitespaces)
+            }
+            parts = mods + ["+"]
+        } else {
+            parts = trimmed.components(separatedBy: "+").map {
+                $0.trimmingCharacters(in: .whitespaces)
+            }
         }
         guard let name = parts.last, let code = Self.codes[name] else { throw InputError.invalidChord }
         key = CGKeyCode(code)
@@ -1049,12 +1217,21 @@ private struct Shortcut {
         "U": kVK_ANSI_U, "V": kVK_ANSI_V, "W": kVK_ANSI_W, "X": kVK_ANSI_X, "Y": kVK_ANSI_Y,
         "Z": kVK_ANSI_Z, "0": kVK_ANSI_0, "1": kVK_ANSI_1, "2": kVK_ANSI_2, "3": kVK_ANSI_3,
         "4": kVK_ANSI_4, "5": kVK_ANSI_5, "6": kVK_ANSI_6, "7": kVK_ANSI_7, "8": kVK_ANSI_8,
-        "9": kVK_ANSI_9, ".": kVK_ANSI_Period, ",": kVK_ANSI_Comma, "/": kVK_ANSI_Slash,
-        "\\": kVK_ANSI_Backslash, "`": kVK_ANSI_Grave, "'": kVK_ANSI_Quote, ";": kVK_ANSI_Semicolon,
-        "-": kVK_ANSI_Minus, "=": kVK_ANSI_Equal, "[": kVK_ANSI_LeftBracket, "]": kVK_ANSI_RightBracket,
+        "9": kVK_ANSI_9, ".": kVK_ANSI_Period, "PERIOD": kVK_ANSI_Period, "DOT": kVK_ANSI_Period,
+        ",": kVK_ANSI_Comma, "COMMA": kVK_ANSI_Comma, "/": kVK_ANSI_Slash, "SLASH": kVK_ANSI_Slash,
+        "\\": kVK_ANSI_Backslash, "BACKSLASH": kVK_ANSI_Backslash, "`": kVK_ANSI_Grave, "'": kVK_ANSI_Quote,
+        ";": kVK_ANSI_Semicolon, "SEMICOLON": kVK_ANSI_Semicolon,
+        "-": kVK_ANSI_Minus, "MINUS": kVK_ANSI_Minus, "HYPHEN": kVK_ANSI_Minus,
+        "=": kVK_ANSI_Equal, "EQUAL": kVK_ANSI_Equal, "EQUALS": kVK_ANSI_Equal,
+        "+": kVK_ANSI_Equal, "PLUS": kVK_ANSI_Equal,
+        "[": kVK_ANSI_LeftBracket, "]": kVK_ANSI_RightBracket,
         "TAB": kVK_Tab, "ENTER": kVK_Return, "RETURN": kVK_Return, "ESC": kVK_Escape,
         "ESCAPE": kVK_Escape, "SPACE": kVK_Space, "DELETE": kVK_Delete, "BACKSPACE": kVK_Delete,
-        "UP": kVK_UpArrow, "DOWN": kVK_DownArrow, "LEFT": kVK_LeftArrow, "RIGHT": kVK_RightArrow,
+        "FORWARDDELETE": kVK_ForwardDelete, "FWDDELETE": kVK_ForwardDelete, "DEL": kVK_ForwardDelete,
+        "UP": kVK_UpArrow, "ARROWUP": kVK_UpArrow,
+        "DOWN": kVK_DownArrow, "ARROWDOWN": kVK_DownArrow,
+        "LEFT": kVK_LeftArrow, "ARROWLEFT": kVK_LeftArrow,
+        "RIGHT": kVK_RightArrow, "ARROWRIGHT": kVK_RightArrow,
         "HOME": kVK_Home, "END": kVK_End, "PAGEUP": kVK_PageUp, "PAGEDOWN": kVK_PageDown,
         "F1": kVK_F1, "F2": kVK_F2, "F3": kVK_F3, "F4": kVK_F4, "F5": kVK_F5, "F6": kVK_F6,
         "F7": kVK_F7, "F8": kVK_F8, "F9": kVK_F9, "F10": kVK_F10, "F11": kVK_F11, "F12": kVK_F12

@@ -118,10 +118,32 @@ public enum MediaTools {
             do {
                 try file.write(contentsOf: png)
                 try file.close()
+                Self.pruneCaptures(in: directory, keepMostRecent: 20)
                 return directory.appending(path: name)
             } catch {
                 unlinkat(dir, name, 0)
                 throw error
+            }
+        }
+
+        private static func pruneCaptures(in directory: URL, keepMostRecent: Int) {
+            let fm = FileManager.default
+            guard let items = try? fm.contentsOfDirectory(
+                at: directory,
+                includingPropertiesForKeys: [.isRegularFileKey, .contentModificationDateKey, .creationDateKey],
+                options: [.skipsHiddenFiles]
+            ) else { return }
+            let captures = items.compactMap { url -> (url: URL, date: Date)? in
+                let name = url.lastPathComponent
+                guard name.hasPrefix("Skydive-"), name.hasSuffix(".png"),
+                      let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .contentModificationDateKey, .creationDateKey]),
+                      values.isRegularFile == true else { return nil }
+                let date = values.contentModificationDate ?? values.creationDate ?? .distantPast
+                return (url, date)
+            }.sorted { $0.date > $1.date }
+            guard captures.count > keepMostRecent else { return }
+            for old in captures.dropFirst(keepMostRecent) {
+                try? fm.removeItem(at: old.url)
             }
         }
     }

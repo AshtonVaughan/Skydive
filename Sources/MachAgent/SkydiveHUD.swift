@@ -222,18 +222,25 @@ private final class HUDPanel: NSPanel {
     // When a nonactivating panel borrows focus, its app may not own
     // the system menu bar. Keep the same shortcuts in its field editor.
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        if let editor = firstResponder as? NSTextView, editor.isFieldEditor,
-           event.modifierFlags.intersection([.command, .option, .control, .shift]) == .command {
-            switch event.charactersIgnoringModifiers?.lowercased() {
-            case ",": openSettings?()
-            case "a": editor.selectAll(nil)
-            case "x": editor.cut(nil)
-            case "c": editor.copy(nil)
-            case "v": editor.paste(nil)
-            case "z": editor.undoManager?.undo()
-            default: return super.performKeyEquivalent(with: event)
+        if let editor = firstResponder as? NSTextView, editor.isFieldEditor {
+            let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
+            let key = event.charactersIgnoringModifiers?.lowercased()
+            if mods == [.command, .shift], key == "z" {
+                editor.undoManager?.redo()
+                return true
             }
-            return true
+            if mods == .command {
+                switch key {
+                case ",": openSettings?()
+                case "a": editor.selectAll(nil)
+                case "x": editor.cut(nil)
+                case "c": editor.copy(nil)
+                case "v": editor.paste(nil)
+                case "z": editor.undoManager?.undo()
+                default: return super.performKeyEquivalent(with: event)
+                }
+                return true
+            }
         }
         return super.performKeyEquivalent(with: event)
     }
@@ -241,6 +248,10 @@ private final class HUDPanel: NSPanel {
 
 private final class ComposerField: NSTextField {
     override var needsPanelToBecomeKey: Bool { true }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+}
+
+private final class FirstMouseButton: NSButton {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 }
 
@@ -271,9 +282,11 @@ private final class HUDGlass: NSView {
     private let badge: Bool
     private var hovered = false { didSet { if hovered != oldValue { illuminate() } } }
     var focused = false { didSet { if focused != oldValue { illuminate() } } }
+    var onDragBegan: (() -> Void)?
     var onMoved: (() -> Void)?
     var onClicked: (() -> Void)?
 
+    override var needsPanelToBecomeKey: Bool { !badge }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     override func hitTest(_ point: NSPoint) -> NSView? {
@@ -283,21 +296,24 @@ private final class HUDGlass: NSView {
 
     override func mouseDown(with event: NSEvent) {
         guard let window else { return }
+        // Acquire focus on the very first press inside the capsule before tracking drag.
+        if !badge { onClicked?() }
         let start = event.locationInWindow
         var dragged = false
         window.trackEvents(matching: [.leftMouseDragged, .leftMouseUp], timeout: 1.5, mode: .eventTracking) { next, stop in
             guard let next else { stop.pointee = true; return }
             if next.type == .leftMouseUp {
                 stop.pointee = true
-            } else if hypot(next.locationInWindow.x - start.x, next.locationInWindow.y - start.y) >= 4 {
+            } else if hypot(next.locationInWindow.x - start.x, next.locationInWindow.y - start.y) >= 6 {
                 dragged = true
                 stop.pointee = true
             }
         }
         if dragged {
+            onDragBegan?()
             window.performDrag(with: event)
             onMoved?()
-        } else {
+        } else if badge {
             onClicked?()
         }
     }
@@ -534,6 +550,8 @@ private final class VoiceOrb: NSButton {
         edge.contentsScale = scale
     }
 
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
     override func hitTest(_ point: NSPoint) -> NSView? {
         bounds.contains(convert(point, from: superview)) ? self : nil
     }
@@ -659,25 +677,36 @@ private struct HUDSpring {
     }
 
     mutating func advance(_ dt: TimeInterval) {
+        guard dt.isFinite, dt > 0 else { return }
+        let clampedDt = min(0.05, dt)
         let frequency: CGFloat = 36
         let offset = value - target
         let slope = velocity + frequency * offset
-        let decay = exp(-frequency * dt)
-        value = target + (offset + slope * dt) * decay
-        velocity = (velocity - frequency * slope * dt) * decay
-        if abs(value - target) < 0.15 && abs(velocity) < 6 { self = HUDSpring(target) }
+        let decay = exp(-frequency * clampedDt)
+        value = target + (offset + slope * clampedDt) * decay
+        velocity = (velocity - frequency * slope * clampedDt) * decay
+        if !value.isFinite || !velocity.isFinite || (abs(value - target) < 0.15 && abs(velocity) < 6) {
+            self = HUDSpring(target)
+        }
     }
 }
 
 @MainActor
+private final class DisplayLinkProxy: NSObject {
+    weak var owner: SkydiveHUD?
+    init(owner: SkydiveHUD) { self.owner = owner }
+    @objc func tick(_ link: CADisplayLink) { owner?.tick(link) }
+}
+
+@MainActor
 final class SkydiveHUD: NSObject, NSTextFieldDelegate, NSWindowDelegate {
-    private let composer = HUDPanel(title: "Control computer", size: CGSize(width: 276, height: 48), acceptsText: true)
+    private let composer = HUDPanel(title: "Skydive", size: CGSize(width: 276, height: 48), acceptsText: true)
     private let badge = HUDPanel(title: "Task status", size: CGSize(width: 110, height: 31))
     private let orb = HUDPanel(title: "Voice", size: CGSize(width: VoiceOrb.diameter, height: VoiceOrb.diameter))
     private let glass = HUDGlass(badge: false)
     private let strip = HUDGlass(badge: true)
     private let field = ComposerField()
-    private let microphone = NSButton()
+    private let microphone = FirstMouseButton()
     private let stop = StopDisk()
     private let miniStop = StopDisk()
     private let status = NSTextField(labelWithString: "")
@@ -688,7 +717,7 @@ final class SkydiveHUD: NSObject, NSTextFieldDelegate, NSWindowDelegate {
     private var compact = false
     private var voice = false
     private var phase: HUDPhase = .idle
-    private var active: Bool { phase != .idle }
+    private var active: Bool { phase != .idle || voice }
     private var width = HUDSpring(276)
     private var stackOffset = HUDSpring(48)
     private var badgeWidth: CGFloat = 110
@@ -703,6 +732,9 @@ final class SkydiveHUD: NSObject, NSTextFieldDelegate, NSWindowDelegate {
     private var inputLevel: CGFloat = 0
     private var level: CGFloat = 0
     private var resizing = false
+    private var draggingPanel = false
+    private var wasDragged = false
+    private var fadeGenerations: [ObjectIdentifier: UInt64] = [:]
     private let placeholderColor = NSColor(name: nil) { appearance in
         if appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua {
             return NSColor.white.withAlphaComponent(0.85)
@@ -728,9 +760,23 @@ final class SkydiveHUD: NSObject, NSTextFieldDelegate, NSWindowDelegate {
         super.init()
         composer.contentView = glass
         badge.contentView = strip
-        glass.onMoved = { [weak self] in self?.snapAfterDrag() }
+        glass.onDragBegan = { [weak self] in
+            self?.draggingPanel = true
+            self?.wasDragged = true
+        }
+        glass.onMoved = { [weak self] in
+            self?.draggingPanel = false
+            self?.snapAfterDrag()
+        }
         glass.onClicked = { [weak self] in self?.expand() }
-        strip.onMoved = { [weak self] in self?.snapAfterDrag() }
+        strip.onDragBegan = { [weak self] in
+            self?.draggingPanel = true
+            self?.wasDragged = true
+        }
+        strip.onMoved = { [weak self] in
+            self?.draggingPanel = false
+            self?.snapAfterDrag()
+        }
         strip.onClicked = { [weak self] in self?.expand() }
         orb.contentView = pearl
         for panel in panels { panel.delegate = self }
@@ -744,7 +790,7 @@ final class SkydiveHUD: NSObject, NSTextFieldDelegate, NSWindowDelegate {
         field.setAccessibilityLabel("Command")
         microphone.isBordered = false
         microphone.title = ""
-        microphone.toolTip = "Switch voice and text (⌘D)"
+        microphone.toolTip = "Switch voice and text (⌃⌥D)"
         microphone.setAccessibilityLabel("Switch voice and text")
         microphone.target = self
         microphone.action = #selector(toggleVoice)
@@ -794,8 +840,14 @@ final class SkydiveHUD: NSObject, NSTextFieldDelegate, NSWindowDelegate {
         arrange(animated: false)
     }
 
+    isolated deinit {
+        stopFrames()
+        NotificationCenter.default.removeObserver(self)
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
+    }
+
     func show(focus: Bool = false, recenter: Bool = false) {
-        if recenter {
+        if recenter || display == nil {
             position = 0.5
             display = NSScreen.main
         }
@@ -823,21 +875,27 @@ final class SkydiveHUD: NSObject, NSTextFieldDelegate, NSWindowDelegate {
         guard visible else { return }
         compact = false
         arrange(animated: true)
+        composer.becomesKeyOnlyIfNeeded = false
+        composer.orderFrontRegardless()
         composer.makeKeyAndOrderFront(nil)
+        if !composer.isKeyWindow {
+            NSApp.activate(ignoringOtherApps: true)
+            composer.makeKeyAndOrderFront(nil)
+        }
         composer.makeFirstResponder(field)
         updateFrames()
     }
 
     func releaseEditor(clearDraft: Bool = false) {
         composer.makeFirstResponder(nil)
+        composer.becomesKeyOnlyIfNeeded = true
         if clearDraft {
             history.endBrowsing()
             field.stringValue = ""
             arrange(animated: true)
         }
         if composer.isKeyWindow {
-            composer.orderOut(nil)
-            if visible && !compact { composer.orderFrontRegardless() }
+            composer.resignKey()
         }
         updateFrames()
     }
@@ -853,7 +911,14 @@ final class SkydiveHUD: NSObject, NSTextFieldDelegate, NSWindowDelegate {
 
     func setPhase(_ phase: HUDPhase) {
         self.phase = phase
-        voice = phase == .listening
+        if phase == .listening { voice = true }
+        arrange(animated: true)
+    }
+
+    func setVoiceActive(_ active: Bool) {
+        guard voice != active else { return }
+        voice = active
+        if !active && phase == .listening { phase = .idle }
         arrange(animated: true)
     }
 
@@ -972,14 +1037,20 @@ final class SkydiveHUD: NSObject, NSTextFieldDelegate, NSWindowDelegate {
     func windowDidMove(_ notification: Notification) {
         guard !resizing else { return }
         updateFrames()
-        guard NSEvent.pressedMouseButtons != 0, let moved = notification.object as? NSPanel,
+        guard draggingPanel, NSEvent.pressedMouseButtons != 0, let moved = notification.object as? NSPanel,
               let area = moved.screen?.visibleFrame else { return }
+        wasDragged = true
         let x = (moved.frame.midX - area.minX) / max(1, area.width)
         position = x < 0.33 ? 0 : x > 0.67 ? 1 : 0.5
         display = moved.screen
     }
 
-    func snapAfterDrag() { arrange(animated: true) }
+    func snapAfterDrag() {
+        guard wasDragged else { return }
+        wasDragged = false
+        draggingPanel = false
+        arrange(animated: true)
+    }
 
     func uncover(_ point: CGPoint) {
         let local = CGPoint(x: point.x, y: CGDisplayBounds(CGMainDisplayID()).height - point.y)
@@ -1000,7 +1071,8 @@ final class SkydiveHUD: NSObject, NSTextFieldDelegate, NSWindowDelegate {
     private func startFrames() {
         guard displayLink == nil, let screen else { return }
         lastFrame = CACurrentMediaTime()
-        let link = screen.displayLink(target: self, selector: #selector(tick))
+        let proxy = DisplayLinkProxy(owner: self)
+        let link = screen.displayLink(target: proxy, selector: #selector(DisplayLinkProxy.tick(_:)))
         let fps = Float(min(120, max(1, screen.maximumFramesPerSecond)))
         link.preferredFrameRateRange = CAFrameRateRange(minimum: min(60, fps), maximum: fps, preferred: fps)
         link.add(to: .main, forMode: .common)
@@ -1012,9 +1084,10 @@ final class SkydiveHUD: NSObject, NSTextFieldDelegate, NSWindowDelegate {
         displayLink = nil
     }
 
-    @objc private func tick(_ link: CADisplayLink) {
+    fileprivate func tick(_ link: CADisplayLink) {
         let now = link.targetTimestamp
-        let dt = now - lastFrame
+        let rawDt = now - lastFrame
+        let dt = rawDt.isFinite ? max(0.001, min(0.05, rawDt)) : (1.0 / 60.0)
         lastFrame = now
         if width.moving || stackOffset.moving || badgeSpan.moving {
             width.advance(dt)
@@ -1080,6 +1153,9 @@ final class SkydiveHUD: NSObject, NSTextFieldDelegate, NSWindowDelegate {
 
     /// Opacity changes ride the shared settle curve; Reduce Motion lands them instantly.
     private func fade(_ view: NSView, visible shown: Bool, animated: Bool) {
+        let key = ObjectIdentifier(view)
+        let generation = (fadeGenerations[key] ?? 0) &+ 1
+        fadeGenerations[key] = generation
         let target: CGFloat = shown ? 1 : 0
         if !shown && view.isHidden { return }
         if shown && !view.isHidden && view.alphaValue == 1 { return }
@@ -1096,9 +1172,10 @@ final class SkydiveHUD: NSObject, NSTextFieldDelegate, NSWindowDelegate {
             context.duration = HUDMotion.fadeDuration
             context.timingFunction = HUDMotion.settle()
             view.animator().alphaValue = target
-        }, completionHandler: { [weak view] in
+        }, completionHandler: { [weak self, weak view] in
             Task { @MainActor in
-                guard let view, !shown, view.alphaValue == 0 else { return }
+                guard let self, let view, self.fadeGenerations[key] == generation,
+                      !shown, view.alphaValue == 0 else { return }
                 view.isHidden = true
                 view.alphaValue = 1
             }
@@ -1152,6 +1229,8 @@ final class SkydiveHUD: NSObject, NSTextFieldDelegate, NSWindowDelegate {
             .withSymbolConfiguration(.init(pointSize: 17, weight: .medium))
         microphone.contentTintColor = .labelColor
         stop.frame = CGRect(x: composer.frame.width - 43, y: 5, width: 38, height: 38)
+        stop.isEnabled = active
+        miniStop.isEnabled = active
         fade(stop, visible: active, animated: animate && composer.isVisible)
         status.alignment = active ? .left : .center
         fade(miniStop, visible: active, animated: animate && badge.isVisible)

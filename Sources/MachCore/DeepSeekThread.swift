@@ -7,39 +7,33 @@ import Synchronization
 package final class DeepSeekThread: Sendable {
     private struct TurnEntry: Sendable {
         let userSummary: String
-        let stateJSON: String
-        var imageBase64: String?
-        var zoomImageBase64: String?
         let assistantLines: [String]
     }
 
-    package let systemPrompt: String
+    private let systemPromptStorage: Mutex<String>
+    package var systemPrompt: String { systemPromptStorage.withLock { $0 } }
     package let maxLiveImages: Int
     private let history = Mutex<[TurnEntry]>([])
 
     package init(systemPrompt: String, maxLiveImages: Int = 2) {
-        self.systemPrompt = systemPrompt
+        self.systemPromptStorage = Mutex(systemPrompt)
         self.maxLiveImages = max(0, maxLiveImages)
     }
 
-    /// Commit after observing the outcome. A failed or superseded proposal
-    /// must never appear as a completed action in the next request.
+    package func updateSystemPrompt(_ prompt: String) {
+        systemPromptStorage.withLock { $0 = prompt }
+    }
+
+    /// Commit after observing the outcome. Committed turns use an immutable,
+    /// append-only compact representation so prior message prefixes never mutate
+    /// in-place and DeepSeek's KV prefix cache stays warm across turns.
     package func commitTurn(userSummary: String, stateJSON: String, imageJPEG: Data? = nil,
                             zoomJPEG: Data? = nil, assistantLines: [String]) {
-        let keepFrame = maxLiveImages > 1
-        let entry = TurnEntry(userSummary: userSummary, stateJSON: stateJSON,
-                              imageBase64: keepFrame ? imageJPEG?.base64EncodedString() : nil,
-                              zoomImageBase64: keepFrame ? zoomJPEG?.base64EncodedString() : nil,
-                              assistantLines: assistantLines)
+        _ = (stateJSON, imageJPEG, zoomJPEG)
+        let entry = TurnEntry(userSummary: userSummary, assistantLines: assistantLines)
         history.withLock { turns in
             turns.append(entry)
             if turns.count > 16 { turns.removeFirst() }
-            // The next observation always occupies the newest slot.
-            let expired = turns.count - max(1, maxLiveImages)
-            if expired >= 0 {
-                turns[expired].imageBase64 = nil
-                turns[expired].zoomImageBase64 = nil
-            }
         }
     }
 
@@ -54,12 +48,11 @@ package final class DeepSeekThread: Sendable {
     private func buildRequestBody(nextStateJSON: String, nextImageJPEG: Data?, zoomImageJPEG: Data?,
                                   model: PlanningModel, openRouter: Bool) throws -> [String: Any] {
         let turns = history.withLock { $0 }
-        var slots = maxLiveImages
-        // Allocate images newest first. A detail view consumes a slot too.
-        func content(_ text: String, image: String?, zoom: String?) -> Any {
-            let images = [image, zoom].compactMap { $0 }.prefix(slots)
+        let slots = maxLiveImages
+        // Current observation carries up to `maxLiveImages` live images (primary + optional zoom).
+        func currentContent(_ text: String, primary: String?, detail: String?) -> Any {
+            let images = [primary, detail].compactMap { $0 }.prefix(slots)
             guard !images.isEmpty else { return text }
-            slots -= images.count
             var blocks: [[String: Any]] = [["type": "text", "text": text]]
             for jpeg in images {
                 blocks.append(["type": "image_url", "image_url": ["url": "data:image/jpeg;base64," + jpeg]])
@@ -69,19 +62,15 @@ package final class DeepSeekThread: Sendable {
 
         let primary = slots > 0 ? (nextImageJPEG ?? zoomImageJPEG)?.base64EncodedString() : nil
         let detail = slots > 1 && nextImageJPEG != nil ? zoomImageJPEG?.base64EncodedString() : nil
-        let current = content(nextStateJSON, image: primary, zoom: detail)
-        var messages: [[String: Any]] = [["role": "user", "content": current]]
-        for (index, turn) in turns.reversed().enumerated() {
+        let current = currentContent(nextStateJSON, primary: primary, detail: detail)
+
+        // Append-only chronological prefix: system prompt + stable committed turns + current observation.
+        var messages: [[String: Any]] = [["role": "system", "content": systemPrompt]]
+        for turn in turns {
+            messages.append(["role": "user", "content": "[Frame omitted] " + turn.userSummary])
             messages.append(["role": "assistant", "content": turn.assistantLines.joined(separator: "\n")])
-            let user: Any
-            if index + 1 >= maxLiveImages || slots == 0 {
-                user = "[Frame omitted] " + turn.userSummary
-            } else {
-                user = content(turn.stateJSON, image: turn.imageBase64, zoom: turn.zoomImageBase64)
-            }
-            messages.append(["role": "user", "content": user])
         }
-        messages.append(["role": "system", "content": systemPrompt])
+        messages.append(["role": "user", "content": current])
 
         // Keep routing, thinking mode and output limits in the shared planner.
         let template = try DeepSeekCloudBrain.requestBody(prompt: "", context: nil, crop: nil,
@@ -89,7 +78,7 @@ package final class DeepSeekThread: Sendable {
         guard var body = try JSONSerialization.jsonObject(with: template) as? [String: Any] else {
             throw Failure.invalidRequest
         }
-        body["messages"] = Array(messages.reversed())
+        body["messages"] = messages
         return body
     }
 
@@ -215,6 +204,18 @@ package final class DeepSeekThread: Sendable {
                     }
                     if decoder.ended {
                         guard let ttft = decoder.ttftMs, let firstActionMs else { throw Failure.invalidStream }
+                        let timing = DeepSeekCloudBrain.Timing(ttftMs: ttft, firstActionMs: firstActionMs,
+                                                               totalMs: MachClock.elapsedMs(since: start))
+                        return DeepSeekCloudBrain.Reply(actions: actions, timing: timing)
+                    }
+                }
+                if decoder.canFinishAtEOF {
+                    for action in try decoder.finishEOF() {
+                        let resolved = try DeepSeekCloudBrain.resolveModelAction(action, context: context, imageRect: rect)
+                        if firstActionMs == nil { firstActionMs = MachClock.elapsedMs(since: start) }
+                        actions.append(resolved)
+                    }
+                    if decoder.ended, let ttft = decoder.ttftMs, let firstActionMs {
                         let timing = DeepSeekCloudBrain.Timing(ttftMs: ttft, firstActionMs: firstActionMs,
                                                                totalMs: MachClock.elapsedMs(since: start))
                         return DeepSeekCloudBrain.Reply(actions: actions, timing: timing)

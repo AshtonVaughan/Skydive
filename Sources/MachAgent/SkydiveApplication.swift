@@ -25,6 +25,10 @@ final class DestinationHistory: NSObject {
         }
     }
 
+    isolated deinit {
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
+    }
+
     private static func eligible(_ app: NSRunningApplication) -> Bool {
         app.processIdentifier != getpid() && app.activationPolicy == .regular && !app.isTerminated &&
             app.bundleIdentifier != "com.ashtonvaughan.skydive"
@@ -39,9 +43,16 @@ final class DestinationHistory: NSObject {
     /// Bind the candidate before scheduling work. Never redirect a command
     /// to a different application that happens to activate during a handoff.
     func destination() -> NSRunningApplication? {
-        guard let current = NSWorkspace.shared.frontmostApplication else { return nil }
-        if Self.eligible(current) { return current }
-        guard current.processIdentifier == getpid() else { return nil }
+        if let current = NSWorkspace.shared.frontmostApplication, Self.eligible(current) {
+            return current
+        }
+        // Fall back to the previously active regular app when Skydive itself
+        // or an accessory/background utility (e.g. Spotlight, Raycast) is frontmost.
+        if let current = NSWorkspace.shared.frontmostApplication,
+           current.processIdentifier != getpid(),
+           current.activationPolicy == .regular {
+            return nil
+        }
         if let previous, Self.eligible(previous) { return previous }
         if let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
                                                     kCGNullWindowID) as? [[String: Any]] {
@@ -63,9 +74,16 @@ final class DestinationHistory: NSObject {
         }
         try Task.checkCancellation()
         guard input.valid(lease) else { throw InputRevoked() }
-        if current.processIdentifier == getpid() {
-            NSApp.yieldActivation(to: target)
-            guard target.activate(from: .current, options: []) else {
+        if current.processIdentifier == getpid() || current.activationPolicy != .regular {
+            var activated = false
+            if current.processIdentifier == getpid() {
+                NSApp.yieldActivation(to: target)
+                activated = target.activate(from: .current, options: [])
+            }
+            if !activated {
+                activated = target.activate(options: [])
+            }
+            guard activated else {
                 throw AgentError("Could not return to the previous application.")
             }
         }

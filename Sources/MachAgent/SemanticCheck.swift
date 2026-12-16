@@ -40,8 +40,9 @@ func checkSemantics() async throws {
           state.resolve("Continue", in: moved) == nil, state.resolve("Continue", in: window) == nil else {
         throw AgentError("Moved window retained an obsolete object.")
     }
-    let triggers = ["STOP!", "Please wait", "Cancel.", "halt", "Abort", "Hold, on"]
-    let ordinary = ["stopwatch", "waiting", "cancellation", "threshold on", "hold that", "abortive"]
+    let triggers = ["STOP!", "Cancel.", "halt", "Abort", "Stop Skydive", "Cancel that"]
+    let ordinary = ["stopwatch", "waiting", "cancellation", "threshold on", "hold that", "abortive",
+                    "Please wait", "Hold, on", "don't stop", "click the stop button", "bus stop"]
     guard triggers.allSatisfy(SpeechEngine.isInterruption),
           !ordinary.contains(where: SpeechEngine.isInterruption) else { throw AgentError("Barge-in matching failed.") }
     let router = AdaptiveRouter()

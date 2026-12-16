@@ -29,12 +29,12 @@ enum ApplicationLookup {
             else { return nil }
             return url.resolvingSymlinksInPath()
         })
-        if !running.isEmpty { return running.count == 1 ? running.first : nil }
+        if !running.isEmpty { return preferred(Array(running)) }
 
         let manager = FileManager.default
         let roots = manager.urls(for: .applicationDirectory, in: [.userDomainMask, .localDomainMask, .systemDomainMask])
         let keys: Set<URLResourceKey> = [.isApplicationKey, .isAliasFileKey, .isSymbolicLinkKey, .localizedNameKey]
-        var result: URL?
+        var candidates = Set<URL>()
         for root in roots {
             guard let files = manager.enumerator(at: root, includingPropertiesForKeys: Array(keys),
                                                  options: [.skipsHiddenFiles, .skipsPackageDescendants]) else { continue }
@@ -45,12 +45,26 @@ enum ApplicationLookup {
                       let bundle = Bundle(url: url), let info = bundle.infoDictionary,
                       info["CFBundlePackageType"] as? String == "APPL", bundle.executableURL != nil,
                       !flag(info["LSUIElement"]), !flag(info["LSBackgroundOnly"]) else { continue }
-                let canonical = url.resolvingSymlinksInPath()
-                guard result == nil || result == canonical else { return nil }
-                result = canonical
+                candidates.insert(url.resolvingSymlinksInPath())
             }
         }
-        return result
+        return preferred(Array(candidates))
+    }
+
+    private static func preferred(_ urls: [URL]) -> URL? {
+        guard !urls.isEmpty else { return nil }
+        if urls.count == 1 { return urls[0] }
+        let userApps = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications").path + "/"
+        func rank(_ url: URL) -> (Int, Int, String) {
+            let path = url.path
+            let tier: Int
+            if path.hasPrefix("/Applications/") { tier = 0 }
+            else if path.hasPrefix("/System/Applications/") { tier = 1 }
+            else if path.hasPrefix(userApps) { tier = 2 }
+            else { tier = 3 }
+            return (tier, path.count, path)
+        }
+        return urls.min { rank($0) < rank($1) }
     }
 
     private static func flag(_ value: Any?) -> Bool {

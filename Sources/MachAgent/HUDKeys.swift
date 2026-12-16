@@ -47,7 +47,12 @@ final class HUDKeys {
         // A monitor covers unregistered shortcuts (e.g. an input-source
         // conflict) and allows Stop even in modes without an input tap.
         if let local = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp, .leftMouseUp], handler: { [weak self] e in
-            if e.type == .leftMouseUp { dragEnd(); return e }
+            if e.type == .leftMouseUp {
+                if let panel = e.window as? NSPanel, panel.styleMask.contains(.nonactivatingPanel) {
+                    dragEnd()
+                }
+                return e
+            }
             if self?.handle(e, stop: stop) == true { return nil }
             return e
         }) { monitors.append(local) }
@@ -63,7 +68,8 @@ final class HUDKeys {
             return true
         }
         guard visible else { return false }
-        if event.type == .keyDown, !event.isARepeat, event.keyCode == kVK_ANSI_D, flags == .command, voiceRef == nil {
+        if event.type == .keyDown, !event.isARepeat, event.keyCode == kVK_ANSI_D,
+           flags == [.control, .option], voiceRef == nil {
             voice?()
             return true
         }
@@ -84,7 +90,7 @@ final class HUDKeys {
         guard visible != value else { return }
         visible = value
         if value, handler != nil {
-            RegisterEventHotKey(UInt32(kVK_ANSI_D), UInt32(cmdKey), EventHotKeyID(signature: signature, id: 2),
+            RegisterEventHotKey(UInt32(kVK_ANSI_D), UInt32(controlKey | optionKey), EventHotKeyID(signature: signature, id: 2),
                                 GetApplicationEventTarget(), 0, &voiceRef)
         } else if let voiceRef {
             UnregisterEventHotKey(voiceRef)

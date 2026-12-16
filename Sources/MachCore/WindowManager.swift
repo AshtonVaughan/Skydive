@@ -102,8 +102,28 @@ public enum WindowManager {
         AXUIElementSetAttributeValue(window.element, kAXMainAttribute as CFString, kCFBooleanTrue)
         let result = AXUIElementPerformAction(window.element, kAXRaiseAction as CFString)
         guard result == .success else { throw Failure.accessibility("raise", result) }
+        yieldActivation(to: app)
         guard app.activate(options: []) else { throw Failure.activation }
         return "Raised \(info.appName) (\(info.quadrant), display \(info.displayIndex))."
+    }
+
+    /// Cooperative macOS 14+ activation yield so the target app reliably takes focus.
+    private static func yieldActivation(to app: NSRunningApplication) {
+        if Thread.isMainThread {
+            MainActor.assumeIsolated { NSApp?.yieldActivation(to: app) }
+        } else {
+            let pid = app.processIdentifier
+            let done = DispatchSemaphore(value: 0)
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    if let target = NSRunningApplication(processIdentifier: pid) {
+                        NSApp?.yieldActivation(to: target)
+                    }
+                }
+                done.signal()
+            }
+            _ = done.wait(timeout: .now() + .milliseconds(150))
+        }
     }
 
     private struct Display {

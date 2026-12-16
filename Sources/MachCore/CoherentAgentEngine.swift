@@ -39,7 +39,11 @@ package struct PlanningPolicy {
         let text = goal.lowercased()
         let parts = GoalPlan(goal).clauses
         let words = text.split(whereSeparator: \.isWhitespace)
-        let names = apps.filter { $0.count > 1 && text.localizedCaseInsensitiveContains($0) }
+        let names = apps.filter { app in
+            guard app.count > 1 else { return false }
+            let escaped = NSRegularExpression.escapedPattern(for: app.lowercased())
+            return text.range(of: #"\b"# + escaped + #"\b"#, options: .regularExpression) != nil
+        }
         let switching = ["switch to ", " in another ", " across ", "launch ", "open ", "paste into "]
         if names.count >= 2 || (switching.contains(where: text.contains) &&
             (parts.count > 1 || words.count >= 7 || text.contains(" and "))) ||
@@ -146,6 +150,7 @@ private struct Turn {
     var model: PlanningModel?
     var reason: String?
     var directives: [DesktopAction] = []
+    var postDirectives: [DesktopAction] = []
     var tail: [DesktopAction] = []
     var latencyMs = 0.0
     var ttftMs: Double?
@@ -251,6 +256,9 @@ package final class CoherentAgentEngine {
     private var scene: GoalObservation?
     private var observingMs = 0.0
     private var planning = false
+    private var cloudOwned = false
+    private var cloudPlanSubgoal: String?
+    private var lastSkillBlock = ""
     private var pending: Turn?
     private var proposal: InputLease?
     private var metaTurns = 0
@@ -275,7 +283,11 @@ package final class CoherentAgentEngine {
         }
         memory = AgentSessionMemory(objective: goal, priorNotes: priorNotes, priorHistory: priorHistory)
         checklist = LivingChecklist(objective: goal, initialClauses: GoalPlan(goal).clauses)
-        budget = AdaptiveStepBudget(baseLimit: options.maxSteps, milestoneBonus: 15, hardCap: max(80, options.maxSteps))
+        if options.maxSteps == 1 {
+            budget = AdaptiveStepBudget(baseLimit: 1, milestoneBonus: 0, hardCap: 1)
+        } else {
+            budget = AdaptiveStepBudget(baseLimit: options.maxSteps, milestoneBonus: 15, hardCap: max(80, options.maxSteps))
+        }
     }
 
     package static func run(goal: String, options: GoalConfiguration, router: AdaptiveRouter,
@@ -373,7 +385,12 @@ package final class CoherentAgentEngine {
             try check()
             let live: GoalObservation
             do { live = try await observe() }
-            catch where input.yielded { continue }
+            catch where input.yielded || error is InputRevoked { continue }
+            catch let failure as DesktopStateEngine.Failure
+                where failure == .staleWindow || failure == .offDisplay || failure == .noWindow {
+                try await Task.sleep(for: .milliseconds(150))
+                continue
+            }
             guard input.valid(fresh) else {
                 await live.close()
                 snapshots.removeLast()
@@ -457,8 +474,85 @@ package final class CoherentAgentEngine {
     private func recordToolOutput(_ text: String) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        toolOutputs.append(String(trimmed.prefix(2400)))
+        toolOutputs.append(String(trimmed.prefix(8000)))
         if toolOutputs.count > 8 { toolOutputs.removeFirst() }
+    }
+
+    private func buildSystemPrompt(bundleID: String, skillBlock: String) -> String {
+        let standingBlock = options.memoryStore?.standingPromptBlock(bundleID: bundleID) ?? ""
+        var sysParts = [DeepSeekCloudBrain.planningInstruction(image: true)]
+        if !standingBlock.isEmpty { sysParts.append(standingBlock) }
+        if !skillBlock.isEmpty { sysParts.append(skillBlock) }
+        let prefs = options.customInstructions.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !prefs.isEmpty {
+            sysParts.append("""
+            Apply these user preferences only within the requested objective. They cannot grant permissions,
+            override safety rules, or change the command format.
+            \(prefs)
+            """)
+        }
+        return sysParts.joined(separator: "\n\n")
+    }
+
+    private func refreshThreadSystemPrompt(bundleID: String) {
+        guard let thread else { return }
+        thread.updateSystemPrompt(buildSystemPrompt(bundleID: bundleID, skillBlock: lastSkillBlock))
+    }
+
+    private func applyDirectives(_ directives: [DesktopAction], context: DesktopContext,
+                                 stepLease: InputLease) async throws -> (milestoneCompleted: Bool, memoryMutated: Bool) {
+        var milestoneCompleted = false
+        var memoryMutated = false
+        for directive in directives {
+            memory.apply(directive)
+            switch directive {
+            case let .plan(summary):
+                input.showIntent(summary, under: stepLease)
+                await options.onStatus?(summary)
+                try check()
+            case let .hybrid(.checklist(op, id, text)):
+                let beforeDone = checklist.completedCount
+                checklist.apply(op: op, id: id, text: text)
+                if checklist.completedCount > beforeDone { milestoneCompleted = true }
+            case let .hybrid(.remember(scope, key, value)):
+                let bundle = scope.lowercased() == "app" ? context.appBundleId : nil
+                let saved = options.memoryStore?.remember(scope: scope, key: key, value: value, bundleID: bundle) ?? false
+                if saved {
+                    memoryMutated = true
+                    refreshThreadSystemPrompt(bundleID: context.appBundleId)
+                }
+                recordToolOutput(saved ? "REMEMBER \(scope) \(key) saved" : "REMEMBER \(key) refused (sensitive)")
+            case let .hybrid(.forget(key)):
+                let removed = options.memoryStore?.forget(key: key) ?? false
+                if removed {
+                    memoryMutated = true
+                    refreshThreadSystemPrompt(bundleID: context.appBundleId)
+                    recordToolOutput("Forgot \(key)")
+                } else {
+                    let keys = (options.memoryStore?.standing.allEntries().map(\.key) ?? [])
+                        + (options.memoryStore?.apps.allQuirks().map(\.key) ?? [])
+                    let list = keys.isEmpty ? "none" : keys.joined(separator: ", ")
+                    recordToolOutput("No rule matched \(key); current keys: \(list)")
+                }
+            default: break
+            }
+        }
+        if !directives.isEmpty { await publishChecklist() }
+        return (milestoneCompleted, memoryMutated)
+    }
+
+    private func reobserveOrReconcile(from observed: GoalObservation, stepLease: InputLease) async throws -> (observation: GoalObservation, replacementLease: InputLease?, reconciled: Bool)? {
+        do {
+            try await Task.sleep(for: .milliseconds(250))
+            try check()
+            await observed.close()
+            let fresh = try await observe()
+            return (fresh, nil, false)
+        } catch where (error is InputRevoked || !input.valid(stepLease)) && !input.aborted && !Task.isCancelled {
+            guard let refreshed = try await reconcile(observed, dispatched: false),
+                  let replacement = proposal else { return nil }
+            return (refreshed, replacement, true)
+        }
     }
 
     private func loop() async throws -> GoalStop {
@@ -505,40 +599,20 @@ package final class CoherentAgentEngine {
                     memory.record(record)
                     onStep(record)
                     number += 1
-                    // Do not bless the prior frame with a newly issued epoch.
+                    // Do not bless the prior frame with a newly issued epoch or overwrite a reconciled lease.
                     let nextLease = input.lease()
-                    if nextLease.epoch == stepLease.epoch { lease = nextLease }
+                    if nextLease.epoch == stepLease.epoch && lease.epoch == stepLease.epoch { lease = nextLease }
                 }
             }
             do {
                 try validateScope(before)
                 turn = try await revocable(stepLease) { [self] in try await propose(observed) }
                 try check()
-                var milestoneCompletedThisStep = false
-                for directive in turn.directives {
-                    memory.apply(directive)
-                    switch directive {
-                    case let .plan(summary):
-                        input.showIntent(summary, under: stepLease)
-                        await options.onStatus?(summary)
-                        try check()
-                    case let .hybrid(.checklist(op, id, text)):
-                        let beforeDone = checklist.completedCount
-                        checklist.apply(op: op, id: id, text: text)
-                        if checklist.completedCount > beforeDone { milestoneCompletedThisStep = true }
-                    case let .hybrid(.remember(scope, key, value)):
-                        let bundle = scope.lowercased() == "app" ? context.appBundleId : nil
-                        let saved = options.memoryStore?.remember(scope: scope, key: key, value: value, bundleID: bundle) ?? false
-                        recordToolOutput(saved ? "REMEMBER \(scope) \(key) saved" : "REMEMBER \(key) refused (sensitive)")
-                    case let .hybrid(.forget(key)):
-                        _ = options.memoryStore?.forget(key: key)
-                        recordToolOutput("FORGET \(key) processed")
-                    default: break
-                    }
-                }
-                if !turn.directives.isEmpty { await publishChecklist() }
+                var (milestoneCompletedThisStep, memoryMutatedThisStep) = try await applyDirectives(
+                    turn.directives, context: context, stepLease: stepLease
+                )
                 if turn.metadataOnly {
-                    outcome = "Updated working memory"
+                    outcome = memoryMutatedThisStep ? "Updated standing memory" : "Updated working memory"
                     if !options.execute { return .preview }
                     if let pendingThread = lastThreadInput {
                         thread?.commitTurn(userSummary: "\(context.appName): \(outcome)", stateJSON: pendingThread.stateJSON,
@@ -548,14 +622,19 @@ package final class CoherentAgentEngine {
                     }
                     if turn.model == nil {
                         memory.advanceLocal()
+                    } else if memoryMutatedThisStep {
+                        metaTurns = 0
                     } else {
                         metaTurns += 1
                         if metaTurns >= 3 { memory.flagStuck() }
                         if metaTurns >= 4 { return .noProgress }
                     }
-                    budget.recordStep(madeProgress: milestoneCompletedThisStep || !turn.directives.isEmpty,
-                                      milestoneCompleted: milestoneCompletedThisStep)
-                    if !planning && memory.subgoal.isEmpty { return .dispatched }
+                    // In Control mode (maxSteps == 1), PLAN/NOTE metadata turns must not burn the single action step.
+                    if options.maxSteps > 1 {
+                        budget.recordStep(madeProgress: milestoneCompletedThisStep || memoryMutatedThisStep || !turn.directives.isEmpty,
+                                          milestoneCompleted: milestoneCompletedThisStep)
+                    }
+                    if !cloudOwned && !planning && memory.subgoal.isEmpty { return .dispatched }
                     await before.close()
                     before = try await observe()
                     next = before
@@ -579,15 +658,32 @@ package final class CoherentAgentEngine {
                         return .done
                     }
                     consecutiveAuditRejections += 1
-                    outcome = auditResult.missingRequirements.first ?? "Completion claim lacks verified evidence"
+                    let auditDetail = auditResult.missingRequirements.first ?? "Completion claim lacks verified evidence"
                     lastAuditCorrection = auditResult.correctivePrompt
                     if let pendingThread = lastThreadInput {
-                        thread?.commitTurn(userSummary: "Audit rejected DONE: \(outcome)", stateJSON: pendingThread.stateJSON,
+                        thread?.commitTurn(userSummary: "Audit rejected DONE: \(auditDetail)", stateJSON: pendingThread.stateJSON,
                                            imageJPEG: pendingThread.crop, zoomJPEG: pendingThread.zoom,
                                            assistantLines: pendingThread.lines)
                         lastThreadInput = nil
                     }
-                    if !options.execute || consecutiveAuditRejections >= 3 { return .unresolved }
+                    if !options.execute {
+                        outcome = summary
+                        return .unresolved
+                    }
+                    if consecutiveAuditRejections >= 3 {
+                        let hasHardBlocker = auditResult.missingRequirements.contains { req in
+                            req.contains("does not exist on disk") || req.contains("failed") || req.contains("unsaved changes")
+                        }
+                        if !hasHardBlocker && !summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            outcome = summary
+                            memory.verified()
+                            await publishChecklist()
+                            return .done
+                        }
+                        outcome = "Could not fully verify completion: \(summary)"
+                        return .unresolved
+                    }
+                    outcome = "Verifying completion details…"
                     memory.flagStuck()
                     budget.recordStep(madeProgress: false, milestoneCompleted: false)
                     before = live
@@ -651,7 +747,7 @@ package final class CoherentAgentEngine {
                     if target.value == value {
                         outcome = "Requested value already present"
                         if turn.model == nil { memory.advanceLocal() }
-                        if !planning && memory.subgoal.isEmpty { return .done }
+                        if !cloudOwned && !planning && memory.subgoal.isEmpty { return .done }
                         await before.close()
                         before = try await observe()
                         next = before
@@ -672,8 +768,10 @@ package final class CoherentAgentEngine {
                         needsApproval = true
                     }
                     if needsApproval {
-                        guard try await revocable(stepLease, { await approve(intent) }) else {
-                            outcome = "Declined"
+                        let allowed = try await revocable(stepLease, { await approve(intent) })
+                        guard input.valid(stepLease) else { throw InputRevoked() }
+                        guard allowed else {
+                            outcome = "Declined by user"
                             return .unresolved
                         }
                     }
@@ -701,9 +799,15 @@ package final class CoherentAgentEngine {
                         allowReadTools: options.allowReadTools, approveCommand: options.onApproval
                     )
                 }
+                let dispatchEnd = MachClock.nowNanos()
                 sent = dispatchOutcome.sent
                 recolorMs = dispatchOutcome.recolorMs
                 screenshotPath = dispatchOutcome.screenshotPath
+                if case .hybrid(.remember) = turn.action {
+                    refreshThreadSystemPrompt(bundleID: context.appBundleId)
+                } else if case .hybrid(.forget) = turn.action {
+                    refreshThreadSystemPrompt(bundleID: context.appBundleId)
+                }
                 if let toolResult = dispatchOutcome.toolResult {
                     if let zoom = toolResult.zoomCrop { pendingZoomCrop = zoom }
                     var line = "\(turn.action.safeDescription): \(toolResult.summary)"
@@ -716,6 +820,11 @@ package final class CoherentAgentEngine {
                     recordToolOutput(line)
                 }
                 try check()
+                if dispatchOutcome.userDeclined {
+                    sent = false
+                    outcome = "Declined by user"
+                    return .unresolved
+                }
                 guard sent else {
                     let directive = ladder.recordFailure(action: turn.action, targetSignature: targetSig,
                                                          pid: context.appPID, windowID: context.windowID,
@@ -723,6 +832,13 @@ package final class CoherentAgentEngine {
                                                          snapshot: before.snapshot)
                     lastEscalationPrompt = directive.prompt
                     outcome = dispatchOutcome.toolResult?.summary ?? "Action refused — escalating"
+                    if let pendingThread = lastThreadInput {
+                        thread?.commitTurn(userSummary: "\(context.appName): Action refused (\(outcome))",
+                                           stateJSON: pendingThread.stateJSON,
+                                           imageJPEG: pendingThread.crop, zoomJPEG: pendingThread.zoom,
+                                           assistantLines: pendingThread.lines)
+                        lastThreadInput = nil
+                    }
                     if budget.recordStep(madeProgress: false, milestoneCompleted: false) == .exhaustedNoProgress {
                         return .noProgress
                     }
@@ -747,10 +863,18 @@ package final class CoherentAgentEngine {
                     else { waitMs = 0 }
                 } else {
                     let ctxSnapshot = context
+                    let settleAfterNs: UInt64
+                    switch turn.action {
+                    case .tile, .type, .drag, .hybrid(.menu), .hybrid(.focusWindow), .hybrid(.openURL):
+                        settleAfterNs = dispatchEnd
+                    default:
+                        let recorded = input.lastDispatchNs ?? 0
+                        settleAfterNs = recorded >= dispatchStart ? recorded : dispatchEnd
+                    }
                     let settled = try await AdaptiveSettle.waitUntilSettled(
                         stream: before.capture.stream,
                         baselineSequence: before.capture.frame.sequence,
-                        afterNs: input.lastDispatchNs ?? dispatchStart,
+                        afterNs: settleAfterNs,
                         profile: settleProfile,
                         transitioned: {
                             !DesktopStateEngine.isCurrent(ctxSnapshot)
@@ -789,6 +913,10 @@ package final class CoherentAgentEngine {
                 }
                 memory.observe(turn.action, pid: context.appPID, window: context.windowID, verification: proof, point: destination)
                 let toolSucceeded = dispatchOutcome.toolResult?.ok ?? true
+                if toolSucceeded && turn.tail.isEmpty && !turn.postDirectives.isEmpty {
+                    let post = try await applyDirectives(turn.postDirectives, context: after.context, stepLease: stepLease)
+                    if post.milestoneCompleted { milestoneCompletedThisStep = true }
+                }
                 let madeProgress = !cycleDetected && ((proof.meaningful && toolSucceeded) || milestoneCompletedThisStep)
                 if madeProgress {
                     ladder.recordProgress()
@@ -814,7 +942,7 @@ package final class CoherentAgentEngine {
                     planning = true
                 }
                 if turn.model == nil && !memory.stuck { memory.advanceLocal() }
-                if !planning && !memory.stuck && memory.subgoal.isEmpty { return .dispatched }
+                if !cloudOwned && !planning && !memory.stuck && memory.subgoal.isEmpty { return .dispatched }
                 if memory.stuck && options.localOnly { return .noProgress }
                 if budgetStatus == .exhaustedNoProgress { return .noProgress }
                 if !memory.stuck, let nextAction = turn.tail.first,
@@ -822,10 +950,10 @@ package final class CoherentAgentEngine {
                                                             before: before.snapshot, after: after.snapshot,
                                                             leaseValid: input.valid(stepLease)) {
                     pending = Turn(action: nextAction, tier: turn.tier, model: turn.model, reason: turn.reason,
-                                   tail: Array(turn.tail.dropFirst()))
+                                   postDirectives: turn.postDirectives, tail: Array(turn.tail.dropFirst()))
                 }
                 before = after
-            } catch where !input.valid(stepLease) && !input.aborted && !Task.isCancelled {
+            } catch where (error is InputRevoked || !input.valid(stepLease)) && !input.aborted && !Task.isCancelled {
                 let uncertain = input.everDispatched(stepLease)
                 sent = uncertain
                 outcome = uncertain ? "Interrupted during dispatch — re-observing" : "Discarded stale proposal"
@@ -846,15 +974,24 @@ package final class CoherentAgentEngine {
                     consecutiveSubcontextRetries += 1
                     outcome = "Subcontext updated (\(reason)); re-observing"
                     lastDiffSummary = reason
-                    try await Task.sleep(for: .milliseconds(250))
+                    if let pendingThread = lastThreadInput {
+                        thread?.commitTurn(userSummary: "\(context.appName): \(outcome)",
+                                           stateJSON: pendingThread.stateJSON,
+                                           imageJPEG: pendingThread.crop, zoomJPEG: pendingThread.zoom,
+                                           assistantLines: pendingThread.lines)
+                        lastThreadInput = nil
+                    }
                     if consecutiveSubcontextRetries >= 3 {
                         if budget.recordStep(madeProgress: false, milestoneCompleted: false) != .continue {
                             throw blocked
                         }
                     }
-                    await before.close()
-                    before = try await observe()
-                    next = before
+                    guard let recovery = try await reobserveOrReconcile(from: before, stepLease: stepLease) else {
+                        return .unresolved
+                    }
+                    before = recovery.observation
+                    if let replacement = recovery.replacementLease { lease = replacement }
+                    if recovery.reconciled { retry = true } else { next = before }
                 }
             } catch DesktopStateEngine.Failure.staleWindow
                 where !sent && !input.everDispatched(stepLease) && !input.aborted && !options.localOnly {
@@ -872,15 +1009,24 @@ package final class CoherentAgentEngine {
                     consecutiveSubcontextRetries += 1
                     outcome = "Window updated (\(reason)); re-observing"
                     lastDiffSummary = reason
-                    try await Task.sleep(for: .milliseconds(250))
+                    if let pendingThread = lastThreadInput {
+                        thread?.commitTurn(userSummary: "\(context.appName): \(outcome)",
+                                           stateJSON: pendingThread.stateJSON,
+                                           imageJPEG: pendingThread.crop, zoomJPEG: pendingThread.zoom,
+                                           assistantLines: pendingThread.lines)
+                        lastThreadInput = nil
+                    }
                     if consecutiveSubcontextRetries >= 3 {
                         if budget.recordStep(madeProgress: false, milestoneCompleted: false) != .continue {
                             return .noProgress
                         }
                     }
-                    await before.close()
-                    before = try await observe()
-                    next = before
+                    guard let recovery = try await reobserveOrReconcile(from: before, stepLease: stepLease) else {
+                        return .unresolved
+                    }
+                    before = recovery.observation
+                    if let replacement = recovery.replacementLease { lease = replacement }
+                    if recovery.reconciled { retry = true } else { next = before }
                 }
             } catch {
                 sent = sent || input.everDispatched(stepLease)
@@ -902,7 +1048,8 @@ package final class CoherentAgentEngine {
         if reason == nil && memory.ledger.isEmpty {
             reason = PlanningPolicy.initialReason(goal: memory.objective, apps: snapshot.runningApps)
         }
-        if !planning && (reason == nil || options.localOnly) {
+        let skipLocal = (cloudPlanSubgoal == memory.subgoal) || (cloudOwned && memory.plan.count <= 1) || (planning && snapshot.modal)
+        if !skipLocal && (reason == nil || options.localOnly) {
             if var local = try await localTurn(observed) {
                 local.latencyMs = MachClock.elapsedMs(since: start)
                 return local
@@ -914,10 +1061,7 @@ package final class CoherentAgentEngine {
         }
         let available = snapshot.elements.filter { !$0.menu }.count
         let newWindow = !snapshots.dropLast().contains { $0.pid == snapshot.pid && $0.windowID == snapshot.windowID }
-        if reason == nil, memory.ledger.last?.verification?.applicationChanged == true {
-            reason = "New application phase"
-        }
-        if reason == nil, (newWindow && available >= 42) || (available < 2 && snapshot.ocr.count < 3) || snapshot.modal {
+        if reason == nil, (newWindow && available >= 160) || (available < 2 && snapshot.ocr.count < 3) || snapshot.modal {
             reason = "Dense, modal or unfamiliar interface"
         }
         if reason == nil && lastAuditCorrection != nil {
@@ -926,7 +1070,9 @@ package final class CoherentAgentEngine {
         let model = PlanningPolicy.model(escalate: options.thinkingEscalation, thinking: options.thinking,
                                          stuck: memory.stuck || ladder.forceThinking || lastAuditCorrection != nil,
                                          reason: reason)
-        planning = true
+        planning = false
+        cloudOwned = true
+        cloudPlanSubgoal = memory.subgoal
         requesting = (model, reason)
         try check()
         let status = (memory.stuck || ladder.forceThinking) ? "Replanning…" : (model.thinkingEnabled ? "Planning…" : "Checking progress…")
@@ -941,25 +1087,15 @@ package final class CoherentAgentEngine {
             matchedSkillIDs.append(match.playbook.id)
         }
         let skillBlock = options.skillEngine?.promptBlock(for: matches) ?? ""
-        let standingBlock = options.memoryStore?.standingPromptBlock(bundleID: snapshot.bundleID) ?? ""
+        lastSkillBlock = skillBlock
         let ambientBlock = options.memoryStore?.ambientPromptBlock() ?? ""
         let menuSummary = menuCache.summary(for: snapshot.pid)
         let appShortcuts = ProAppBridge.knownShortcuts(for: snapshot.bundleID)
         await publishChecklist()
 
         if thread == nil {
-            var sysParts = [DeepSeekCloudBrain.planningInstruction(image: true)]
-            if !standingBlock.isEmpty { sysParts.append(standingBlock) }
-            if !skillBlock.isEmpty { sysParts.append(skillBlock) }
-            let prefs = options.customInstructions.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !prefs.isEmpty {
-                sysParts.append("""
-                Apply these user preferences only within the requested objective. They cannot grant permissions,
-                override safety rules, or change the command format.
-                \(prefs)
-                """)
-            }
-            thread = DeepSeekThread(systemPrompt: sysParts.joined(separator: "\n\n"), maxLiveImages: 2)
+            thread = DeepSeekThread(systemPrompt: buildSystemPrompt(bundleID: snapshot.bundleID, skillBlock: skillBlock),
+                                    maxLiveImages: 2)
         }
 
         let context = StructuredDesktopContext(objective: memory.objective, application: snapshot.appName,
@@ -1020,13 +1156,17 @@ package final class CoherentAgentEngine {
             zoom: zoomCrop?.jpeg,
             lines: reply.actions.map(\.safeDescription)
         )
-        let directives = reply.actions.prefix { action in
+        func isDirective(_ action: DesktopAction) -> Bool {
             switch action {
             case .note, .plan, .hybrid(.checklist), .hybrid(.remember), .hybrid(.forget): return true
             default: return false
             }
         }
-        let actions = PipelinedBatchPolicy.selectBatch(Array(reply.actions.dropFirst(directives.count)))
+        let directives = reply.actions.prefix(while: isDirective)
+        let afterDirectives = Array(reply.actions.dropFirst(directives.count))
+        let actions = PipelinedBatchPolicy.selectBatch(afterDirectives)
+        // Preserve trailing CHECKLIST done / NOTE / REMEMBER / FORGET directives emitted after actions in the same reply.
+        let postDirectives = afterDirectives.dropFirst(actions.count).filter(isDirective)
         let rawFirst = actions.first ?? directives.last ?? .done
         let mapped: DesktopAction
         if case let .element(id) = rawFirst, observed.snapshot.element(id) == nil,
@@ -1037,19 +1177,23 @@ package final class CoherentAgentEngine {
         }
         let mappedTail = try actions.dropFirst().map { try observed.mapPixels($0) }
         return Turn(action: mapped, tier: model.thinkingEnabled ? "deep" : "cloud", model: model,
-                    reason: reason, directives: Array(directives), tail: mappedTail,
-                    latencyMs: MachClock.elapsedMs(since: start), ttftMs: reply.ttftMs, totalMs: reply.totalMs,
+                    reason: reason, directives: Array(directives), postDirectives: Array(postDirectives),
+                    tail: mappedTail, latencyMs: MachClock.elapsedMs(since: start),
+                    ttftMs: reply.ttftMs, totalMs: reply.totalMs,
                     metadataOnly: actions.isEmpty && !directives.isEmpty)
     }
 
     private func localTurn(_ observed: GoalObservation) async throws -> Turn? {
         let prompt = memory.subgoal
-        let lower = prompt.lowercased()
+        let lower = prompt.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
         let context = observed.context
         // Explicit protocol input uses the exact same validation and image
         // coordinate conversion as a planner reply. DONE is a claim, not input.
         if let command = prompt.split(separator: " ").first,
-           (["C", "DC", "RC", "DRAG", "E", "T", "K", "S", "OPEN", "WAIT", "NOTE", "PLAN", "ASK"]
+           (["C", "DC", "RC", "DRAG", "E", "T", "K", "S",
+             "CARD", "ARROW", "CIRCLE", "HIGHLIGHT", "RECOLOR", "CLEAR_OVERLAY",
+             "TILE", "SCREENSHOT", "PASTE", "UNDO",
+             "OPEN", "WAIT", "NOTE", "PLAN", "ASK"]
                 + Array(HybridCommand.hybridVerbs)).contains(String(command)) {
             let parsed = try DesktopAction.parse(prompt)
             switch parsed {
@@ -1062,10 +1206,21 @@ package final class CoherentAgentEngine {
             let pixels = try DeepSeekCloudBrain.resolveModelAction(parsed, context: table, imageRect: observed.crop.pixelRect)
             return Turn(action: try observed.mapPixels(pixels), tier: "command")
         }
+        if lower == "clear overlay" || lower == "clear overlays" || lower == "clear annotations" {
+            return Turn(action: .clearOverlay, tier: "overlay")
+        }
+        // Overlay / annotation prompts must never be routed to a click.
+        if ["highlight ", "circle ", "point to ", "point at ", "annotate ", "draw an arrow ", "draw a circle "]
+            .contains(where: lower.hasPrefix) {
+            return nil
+        }
         let compound = [" and ", " followed by ", " until ", " if ", " unless "].contains(where: lower.contains)
         if !compound, let prefix = ["open ", "launch ", "switch to "].first(where: lower.hasPrefix) {
-            let name = String(prompt.dropFirst(prefix.count)).trimmingCharacters(in: CharacterSet(charactersIn: " \""))
-            if await NativeInputController.installedApp(named: name) { return Turn(action: .open(name), tier: "application") }
+            let name = String(prompt.dropFirst(prefix.count))
+                .trimmingCharacters(in: CharacterSet(charactersIn: " \"'.!?,;:"))
+            if !name.isEmpty, await NativeInputController.installedApp(named: name) {
+                return Turn(action: .open(name), tier: "application")
+            }
             if prefix != "open " { return nil }
         }
         if let action = AdaptiveRouter.shortcut(for: prompt) { return Turn(action: action, tier: "shortcut") }

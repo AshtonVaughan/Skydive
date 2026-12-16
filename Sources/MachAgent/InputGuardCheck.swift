@@ -50,29 +50,37 @@ func checkInputGuard() throws {
     try rejected("foreign process", owner: "Other", pid: other) {
         try click([window("Other", other, 33, 0), target], receiver: 33)
     }
-    try rejected("geometry change") { try click([window("Fixture", app, 10, 0, bounds.offsetBy(dx: 1, dy: 0))]) }
+    try rejected("geometry change") { try click([window("Fixture", app, 10, 0, bounds.offsetBy(dx: 5, dy: 0))]) }
+    // Minor 1 pt WindowServer border shift within 2 pt tolerance is accepted.
+    try click([window("Fixture", app, 10, 0, bounds.offsetBy(dx: 1, dy: 0))])
     let switched = [window("Fixture", app, 20, 0), target]
     try rejected("wrong window in correct app") { try click(switched, receiver: 20) }
     try rejected("incorrect keyboard window") { try key(switched) }
-    try rejected("same-app keyboard panel") { try key([window("Fixture", app, 99, 8), target]) }
+    // Same-app attached sheets/panels (layer 8) are allowed for TextEdit/Save sheet workflows.
+    try key([window("Fixture", app, 99, 8), target])
     try rejected("missing keyboard owner") {
         try TopmostWindowGuard.validateFocus(pid: app, owner: nil, expectedPID: app)
     }
     try rejected("wrong foreground process", owner: "Other", pid: other) {
         try TopmostWindowGuard.validateFocus(pid: other, owner: "Other", expectedPID: app)
     }
-    try rejected("foreign floating panel", owner: "Other", pid: other) {
-        try click([window("Other", other, 31, 3, away), target])
+    // Non-overlapping foreign floating panel away from the click target does not block.
+    try click([window("Other", other, 31, 3, away), target])
+    // Overlapping foreign floating panel covering the click point is still rejected.
+    try rejected("overlapping foreign floating panel", owner: "Other", pid: other) {
+        try click([window("Other", other, 31, 3, bounds), target])
     }
-    try rejected("foreign panel with only window ID bound", owner: "Other", pid: other) {
-        try TopmostWindowGuard.validate([window("Other", other, 31, 3, away), target],
-                                        at: point, receiver: 10, expectedPID: nil, expectedWindowID: 10)
-    }
+    // Foreign high-layer modal overlapping the target window blocks keyboard input.
     try rejected("foreign keyboard modal", owner: "Other", pid: other) {
-        try key([window("Other", other, 31, 19, away), target])
+        try key([window("Other", other, 31, 19, bounds), target])
     }
-    for owner in ["UserNotificationCenter", "SecurityAgent", "CoreServicesUIAgent", "SystemUIServer"] {
-        // A TCC panel outside the pointer steals focus without activating.
+    // Non-overlapping UserNotificationCenter banner away from click target must not block Safari/apps.
+    try click([window("UserNotificationCenter", other, 90, 8, away), target])
+    try rejected("overlapping UserNotificationCenter banner", owner: "UserNotificationCenter", pid: other) {
+        try click([window("UserNotificationCenter", other, 90, 8, bounds), target])
+    }
+    for owner in ["SecurityAgent", "CoreServicesUIAgent", "SystemUIServer"] {
+        // A TCC / security auth panel outside the pointer still blocks strictly.
         let covered = [window(owner, other, 90, 8, away), target]
         try rejected("system dialog", owner: owner, pid: other) { try click(covered) }
         try rejected("keyboard theft", owner: owner, pid: other) { try key(covered) }

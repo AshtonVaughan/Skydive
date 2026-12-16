@@ -39,6 +39,12 @@ package enum PipelinedBatchPolicy {
         "CMD+N", "CMD+T", "CMD+SHIFT+N", "CMD+SHIFT+T", "CMD+ALT+N"
     ]
 
+    /// Shortcuts that open an asynchronous modal sheet (such as Finder's Go to Folder)
+    /// and must settle and be freshly observed before any text or Return is sent.
+    package static let sheetOpeningChords: Set<String> = [
+        "CMD+SHIFT+G"
+    ]
+
     // MARK: Chords
 
     /// Canonical chord form: uppercase, aliases folded, modifiers ordered
@@ -79,6 +85,7 @@ package enum PipelinedBatchPolicy {
             let canonical = normalizedChord(chord)
             if destructiveChords.contains(canonical) { return "Destructive shortcut " + canonical }
             if commitChords.contains(canonical) { return "Committing shortcut " + canonical }
+            if sheetOpeningChords.contains(canonical) { return "Sheet-opening shortcut " + canonical }
             return nil
         case .open: return "Application launch needs a fresh observation"
         case .tile: return "Window tiling changes geometry"
@@ -116,6 +123,15 @@ package enum PipelinedBatchPolicy {
     package static func selectBatch(_ actions: [DesktopAction]) -> [DesktopAction] {
         guard let first = actions.first else { return [] }
         var batch = [first]
+        // Allow consecutive TILE commands in a single batch (e.g. TILE Safari left + TILE Notes right)
+        // without allowing clicks or typing to follow geometry changes.
+        if case .tile = first {
+            for action in actions.dropFirst() {
+                guard batch.count < maxBatch, case .tile = action else { break }
+                batch.append(action)
+            }
+            return batch
+        }
         guard opensBatch(first) else { return batch }
         for action in actions.dropFirst() {
             guard batch.count < maxBatch, fenceReason(for: action) == nil else { break }
@@ -152,6 +168,9 @@ package enum PipelinedBatchPolicy {
                                             before: UniversalAppObserver.Snapshot,
                                             after: UniversalAppObserver.Snapshot,
                                             leaseValid: Bool) -> Bool {
+        if case .tile = prior, case .tile = next {
+            return leaseValid && !after.modal && !after.secureFocus && after.openMenuItems.isEmpty
+        }
         guard leaseValid, fenceReason(for: next) == nil, opensBatch(prior),
               before.pid == after.pid, !after.modal, !after.secureFocus, after.openMenuItems.isEmpty
         else { return false }
@@ -162,6 +181,8 @@ package enum PipelinedBatchPolicy {
         if !windowMayChange, before.windowID != after.windowID { return false }
 
         let field = after.focused.flatMap { $0.focused && editableRoles.contains($0.role) ? $0 : nil }
+        let isCalculator = after.bundleID.caseInsensitiveCompare("com.apple.calculator") == .orderedSame ||
+            after.appName.caseInsensitiveCompare("Calculator") == .orderedSame
 
         switch next {
         case .wait, .card, .arrow, .circle, .highlight, .recolor, .clearOverlay:
@@ -174,6 +195,13 @@ package enum PipelinedBatchPolicy {
             // input surface (Calculator, terminals) that already accepted it.
             if let field {
                 return targets(prior, field: field, before: before)
+            }
+            if isCalculator {
+                switch prior {
+                case .shortcut, .wait, .click, .element: return true
+                case .type: return landed(prior, before: before, after: after)
+                default: return false
+                }
             }
             if case .type = prior { return landed(prior, before: before, after: after) }
             return false

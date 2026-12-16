@@ -271,18 +271,43 @@ private struct DesktopSample: Sendable {
     var path: String?
     var canObserveClipboard = false
 
+    private static let benignBankPhrases = [
+        "food bank", "blood bank", "data bank", "memory bank", "word bank",
+        "power bank", "river bank", "sand bank", "piggy bank", "seed bank", "sound bank"
+    ]
+
     static func isSensitive(_ text: String) -> Bool {
         let value = text.lowercased()
-        return ["keychain", "password", "1password", "agilebits", "bitwarden", "keepass", "lastpass",
-                "bank", "chase", "wellsfargo", "citi.com", "capitalone", "revolut", "paypal"]
-            .contains(where: value.contains)
+        if ["keychain", "1password", "agilebits", "bitwarden", "keepass", "lastpass",
+            "chase", "wellsfargo", "citi.com", "capitalone", "revolut", "paypal"]
+            .contains(where: value.contains) {
+            return true
+        }
+        if value.range(of: #"\bpasswords?\b"#, options: .regularExpression) != nil {
+            return true
+        }
+        if value.range(of: #"\bbank(?:ing|s)?\b"#, options: .regularExpression) != nil {
+            let stripped = benignBankPhrases.reduce(value) { $0.replacingOccurrences(of: $1, with: " ") }
+            if stripped.range(of: #"\bbank(?:ing|s)?\b"#, options: .regularExpression) != nil {
+                return true
+            }
+        }
+        return false
     }
 
     // A private Safari title can be localized independently of this process.
+    // Use word boundaries for Latin indicators so "Privacy & Security" is not dropped.
     static func isPrivate(_ text: String) -> Bool {
         let value = text.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil)
-        return ["privat", "prive", "privad", "prywat", "anonym", "incognito", "peribadi", "pribadi",
-                "rieng tu", "yksityinen", "zasebno", "ozel dolasma", "ιδιωτικ", "приват", "частный",
+        if value.range(of: #"\b(?:private|inprivate|incognito|prive|privee|privada|privado|prywatne|prywatna|peribadi|pribadi|yksityinen|zasebno)\b"#,
+                       options: .regularExpression) != nil {
+            return true
+        }
+        if value.range(of: #"\b(?:rieng tu|ozel dolasma|anonymous browsing)\b"#,
+                       options: .regularExpression) != nil {
+            return true
+        }
+        return ["ιδιωτικ", "приват", "частный",
                 "גלישה פרטית", "تصفح خاص", "गोपनीय", "ส่วนตัว", "プライベート", "无痕", "私密", "개인정보"]
             .contains(where: value.contains)
     }

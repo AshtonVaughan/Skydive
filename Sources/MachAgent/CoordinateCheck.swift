@@ -30,8 +30,12 @@ func checkVisionCoordinates() throws {
             throw AgentError("Expected \(expected) for \(command) in \(image), got \(result).")
         }
     }
-    for invalid in ["C -1 0", "C 0 -1", "C 1001 500", "C 500 1001", "C 0.5 1", "E 22", "E 123"] {
+    for invalid in ["C -1 0", "C 0 -1", "C 1001 500", "C 500 1001", "C 0.5 1"] {
         guard (try? resolve(invalid, full)) == nil else { throw AgentError("Accepted invalid action \(invalid).") }
+    }
+    // Stale or disabled element IDs resolve cleanly so GoalExecutor can report a recoverable ToolResult.
+    guard try resolve("E 22", full) == .element(22), try resolve("E 123", full) == .element(123) else {
+        throw AgentError("Expected recoverable element resolution for stale/disabled IDs.")
     }
     guard try resolve("E 1064", nil) == .element(1064),
           (try? resolve("C 500 500", nil)) == nil, (try? resolve("C 0 0", .zero)) == nil else {

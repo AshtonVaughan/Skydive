@@ -190,8 +190,17 @@ public actor AdaptiveRouter {
     }
 
     /// Prompts that ask to show a target rather than act on it.
-    private static let visualVerbs = ["highlight ", "point to ", "point at ", "where is ", "where's ",
+    /// Overlay commands (`highlight`, `circle`, `annotate`) are handled separately and never click.
+    private static let visualVerbs = ["point to ", "point at ", "where is ", "where's ",
                                       "find the ", "find button ", "show me ", "locate "]
+
+    private static let overlayVerbs = ["highlight ", "circle ", "annotate ", "draw a circle ", "draw an arrow "]
+
+    nonisolated static func isOverlayRequest(_ prompt: String) -> Bool {
+        let text = prompt.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        return overlayVerbs.contains(where: text.hasPrefix) ||
+            text == "clear overlay" || text == "clear overlays" || text == "clear annotations"
+    }
 
     nonisolated static func visualTarget(_ prompt: String) -> Bool {
         let text = prompt.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
@@ -337,6 +346,9 @@ public actor AdaptiveRouter {
             selected = .unresolved("Empty instruction")
         } else if Self.isQuit(input) {
             selected = .unresolved("Quitting requires confirmation")
+        } else if Self.isOverlayRequest(input) {
+            // Overlay annotations ("highlight ...", "circle ...") must never route to a click.
+            selected = .unresolved("Overlay annotation requires the planner")
         } else if turn != nil, Self.visualTarget(input) {
             // A goal turn executes its decision. Showing a target is not a click.
             selected = .unresolved("Visual target query has no action")
@@ -773,7 +785,9 @@ public actor AdaptiveRouter {
                                     expectedWindowID: context.windowID) { break }
             try input.typeText(text, expectedPID: context.appPID, expectedWindowID: context.windowID)
         case .scroll(let dy):
-            try input.scroll(by: dy, expectedPID: context.appPID, expectedWindowID: context.windowID)
+            try input.scroll(by: dy, at: CGPoint(x: context.frame.midX, y: context.frame.midY),
+                             expectedPID: context.appPID, expectedWindowID: context.windowID,
+                             expectedWindowFrame: context.frame)
         case .click(let x, let y):
             let point = CGPoint(x: x, y: y)
             let role = decision.targetRole.flatMap { $0.hasPrefix("AX") ? $0 : nil }

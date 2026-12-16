@@ -75,7 +75,7 @@ final class CursorCanvas {
         fps = Double(native)
         panel = CursorPanel(contentRect: screen.frame, styleMask: [.borderless, .nonactivatingPanel],
                             backing: .buffered, defer: false)
-        panel.title = "Mach Cursor"
+        panel.title = "Skydive Cursor"
         panel.level = .screenSaver
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
         panel.ignoresMouseEvents = true
@@ -103,7 +103,7 @@ final class CursorCanvas {
         // The tip is the layer's anchor. A rounded inner fork keeps the narrow
         // white stem distinct even on a 1x display. Tilt and press rotate and
         // scale about the tip, so the hotspot never drifts.
-        pointer.name = "Mach pointer"
+        pointer.name = "Skydive pointer"
         pointer.bounds = CGRect(x: 0, y: 0, width: 28, height: 34)
         pointer.anchorPoint = CGPoint(x: 2.0/28, y: 32.0/34)
         pointer.opacity = 0
@@ -179,6 +179,8 @@ final class CursorCanvas {
         }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
+        root.layer?.removeAllAnimations()
+        root.layer?.opacity = 1
         pointer.removeAllAnimations()
         ink.sublayers?.forEach { $0.removeFromSuperlayer() }
         root.subviews.forEach { $0.removeFromSuperview() }

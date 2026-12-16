@@ -83,11 +83,11 @@ package final class SkillEngine: Sendable {
             var signals = [String]()
             if let bundle, !bundle.isEmpty, entry.bundles.contains(bundle) {
                 signals.append("bundleID=\(bundle)")
-                score += 50
+                score += 30
             }
             if let app, !app.isEmpty, entry.apps.contains(app) {
                 signals.append("app=\(app)")
-                score += 35
+                score += 15
             }
             if let title, let pattern = entry.titles.first(where: { title.contains($0) }) {
                 signals.append("title=\(pattern)")
@@ -97,7 +97,7 @@ package final class SkillEngine: Sendable {
             for keyword in entry.keywords where tokens.contains(keyword.firstWord) {
                 if let pattern = keyword.phrase, !phrase.contains(pattern) { continue }
                 signals.append("intent=\(keyword.text)")
-                score += 10
+                score += 25
                 hits += 1
                 if hits == 4 { break }
             }

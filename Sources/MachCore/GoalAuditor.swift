@@ -25,7 +25,7 @@ package struct AuditEvidence: Sendable {
         self.ledger = ledger
         self.extraWords = extraWords
         self.toolOutputs = toolOutputs
-        self.expectedFilePaths = expectedFilePaths ?? GoalAuditor.filePaths(in: objective)
+        self.expectedFilePaths = expectedFilePaths ?? GoalAuditor.expectedOutputFilePaths(in: objective)
         self.critique = CritiqueEvidence(snapshot: snapshot, ledger: ledger,
                                          extraWords: snapshot.readouts + snapshot.visibleWindows + extraWords,
                                          toolOutputs: toolOutputs)
@@ -41,7 +41,7 @@ package struct AuditEvidence: Sendable {
         self.ledger = []
         self.extraWords = critique.extraWords
         self.toolOutputs = toolOutputs
-        self.expectedFilePaths = expectedFilePaths ?? GoalAuditor.filePaths(in: objective)
+        self.expectedFilePaths = expectedFilePaths ?? GoalAuditor.expectedOutputFilePaths(in: objective)
         var critique = critique
         critique.toolOutputs += toolOutputs
         self.critique = critique
@@ -96,18 +96,20 @@ package enum GoalAuditor {
             }
         }
 
-        // 2. Claimed or requested files must exist on disk and be non-empty.
+        // 2. Claimed or requested output files must exist on disk.
         let claimsFile = fileEffects.contains { containsWord($0, in: lowerClaim) }
-        var paths = claimsFile || evidence.critique.mutations > 0 ? filePaths(in: claim) : []
+        var paths = claimsFile || evidence.critique.mutations > 0 ? expectedOutputFilePaths(in: claim, defaultInclude: true) : []
         if !conversational, saveRequests.contains(where: { containsWord($0, in: lowerObjective) }) {
             paths += evidence.expectedFilePaths
         }
+        let allowEmpty = containsWord("create", in: lowerObjective) || containsWord("touch", in: lowerObjective) ||
+            containsWord("empty", in: lowerObjective) || containsWord("created", in: lowerClaim)
         var verified: [String] = []
         var seen = Set<String>()
         for raw in paths {
             let path = expand(raw)
             guard seen.insert(path).inserted else { continue }
-            if fileHasContent(path) {
+            if fileHasContent(path, allowEmpty: allowEmpty) {
                 verified.append(path)
             } else {
                 missing.append("Claimed file \(raw) does not exist on disk — save it before finishing")
@@ -188,11 +190,46 @@ package enum GoalAuditor {
         (path as NSString).expandingTildeInPath
     }
 
-    /// A regular file with at least one byte, or an existing directory.
-    private static func fileHasContent(_ path: String) -> Bool {
+    /// Extract only paths that the text asks to create, write, save, or export to
+    /// (excluding read-only input paths or paths requested to be deleted/removed).
+    package static func expectedOutputFilePaths(in text: String, defaultInclude: Bool = false) -> [String] {
+        let all = filePaths(in: text)
+        guard !all.isEmpty else { return [] }
+        let lower = text.lowercased()
+        let writeCues = ["save to ", "save as ", "save at ", "write to ", "write ", "create ", "export to ",
+                         "export as ", "output to ", "output ", "store at ", "store in ", "download to ",
+                         "into ", " to ", " at ", " as "]
+        let readOrDeleteCues = ["delete ", "remove ", "trash ", "unlink ", "rm ", "erase ", "clean ",
+                                "read ", "open ", "inspect ", "from ", "source ", "input ", "probe ",
+                                "analyze ", "check ", "parse ", "load "]
+        var explicitOutputs: [String] = []
+        var nonExcluded: [String] = []
+        for path in all {
+            guard let range = lower.range(of: path.lowercased()) else {
+                if defaultInclude { nonExcluded.append(path) }
+                continue
+            }
+            let prefixStart = lower.index(range.lowerBound, offsetBy: -48, limitedBy: lower.startIndex) ?? lower.startIndex
+            let prefix = String(lower[prefixStart..<range.lowerBound])
+            let lastWrite = writeCues.compactMap { prefix.range(of: $0, options: .backwards)?.upperBound }.max()
+            let lastReadOrDelete = readOrDeleteCues.compactMap { prefix.range(of: $0, options: .backwards)?.upperBound }.max()
+            if let rd = lastReadOrDelete, lastWrite == nil || rd >= lastWrite! {
+                continue
+            }
+            if lastWrite != nil {
+                explicitOutputs.append(path)
+            }
+            nonExcluded.append(path)
+        }
+        if !explicitOutputs.isEmpty { return explicitOutputs }
+        return defaultInclude || saveRequests.contains(where: { containsWord($0, in: lower) }) ? nonExcluded : []
+    }
+
+    /// A regular file (with at least one byte unless `allowEmpty` is set), or an existing directory.
+    private static func fileHasContent(_ path: String, allowEmpty: Bool = false) -> Bool {
         var isDirectory: ObjCBool = false
         guard FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory) else { return false }
-        if isDirectory.boolValue { return true }
+        if isDirectory.boolValue || allowEmpty { return true }
         let size = (try? FileManager.default.attributesOfItem(atPath: path)[.size] as? NSNumber)?.intValue ?? 0
         return size > 0
     }

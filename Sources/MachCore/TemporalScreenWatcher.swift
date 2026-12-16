@@ -116,16 +116,18 @@ package enum TemporalScreenWatcher {
     }
 
     package static func watchScreen(durationSeconds: Double = 3.0, frameCount: Int = 4,
-                                    context: DesktopContext?) async throws -> TemporalStoryboard {
+                                    context: DesktopContext?,
+                                    existingStream: ScreenCapturePipeline? = nil) async throws -> TemporalStoryboard {
         try Task.checkCancellation()
         let count = min(6, max(2, frameCount))
         let duration = durationSeconds.isNaN ? 3 : min(8, max(0.5, durationSeconds))
         guard CGPreflightScreenCaptureAccess(), let device = MTLCreateSystemDefaultDevice()
         else { throw Failure.unavailable }
 
-        // Use the pipeline's live overlay exclusions, including panels created mid-clip.
-        // A requested window must never silently become a whole-display recording.
-        let stream = try ScreenCapturePipeline(device: device, retainLatest: true)
+        // Reuse the caller's live stream (from FastCapturePool) when available to avoid
+        // opening a conflicting duplicate SCStream on the same window.
+        let ownsStream = existingStream == nil
+        let stream: ScreenCapturePipeline
         var masks: [CGRect] = []
         if let context, context.windowID != kCGNullWindowID {
             let windows = CGWindowListCopyWindowInfo(.optionIncludingWindow, context.windowID) as? [NSDictionary]
@@ -134,11 +136,21 @@ package enum TemporalScreenWatcher {
             let discovery = try await UniversalAppObserver.discover(context)
             guard !discovery.secureFocus else { throw Failure.protectedField }
             masks = discovery.masked
-            try await stream.start(windowID: context.windowID, fps: 60)
+            if let existingStream {
+                stream = existingStream
+            } else {
+                stream = try ScreenCapturePipeline(device: device, retainLatest: true)
+                try await stream.start(windowID: context.windowID, fps: 60)
+            }
         } else {
             guard context == nil || context?.frame == CGDisplayBounds(CGMainDisplayID())
             else { throw MediaTools.Failure.windowUnavailable }
-            try await stream.start(windowTitle: nil, fps: 60)
+            if let existingStream {
+                stream = existingStream
+            } else {
+                stream = try ScreenCapturePipeline(device: device, retainLatest: true)
+                try await stream.start(windowTitle: nil, fps: 60)
+            }
         }
 
         var images: [(image: CGImage, timestampSec: Double)] = []
@@ -168,10 +180,10 @@ package enum TemporalScreenWatcher {
                 previous = frame
             }
         } catch {
-            await stream.stop()
+            if ownsStream { await stream.stop() }
             throw error
         }
-        await stream.stop()
+        if ownsStream { await stream.stop() }
         try Task.checkCancellation()
         let elapsed = images[count - 1].timestampSec
         let jpeg = try composeContactSheet(images: images)

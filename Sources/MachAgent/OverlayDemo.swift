@@ -39,12 +39,16 @@ func playOverlayDemo(duration: Double = 5) async throws {
     let end = CGPoint(x: point.x - min(90, area.width * 0.12), y: point.y + 98)
     let question = CGPoint(x: point.x + 12, y: point.y + 130)
     defer {
+        overlay.clearAnnotations()
         overlay.close()
+        hud.hide()
         hud.close()
     }
     let start = ContinuousClock.now
     func until(_ fraction: Double) async throws {
+        try Task.checkCancellation()
         try await ContinuousClock().sleep(until: start.advanced(by: .seconds(duration * fraction)))
+        try Task.checkCancellation()
     }
     hud.show()
     try await until(0.08)

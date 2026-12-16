@@ -65,6 +65,7 @@ package final class InputFence: Sendable {
     private struct State {
         var mode = Mode.running
         var lastActivity: UInt64 = 0
+        var lastKeyEventNs: UInt64 = 0
         var continueRequested = false
         var escape = EscapeSequence()
         var held: [HeldInput] = []
@@ -82,7 +83,7 @@ package final class InputFence: Sendable {
         var yieldAnchor: CGPoint?
     }
 
-    private static let modifiers: CGEventFlags = [.maskShift, .maskControl, .maskAlternate, .maskCommand, .maskSecondaryFn]
+    private static let modifiers: CGEventFlags = [.maskShift, .maskControl, .maskAlternate, .maskCommand]
     let tag = Int64.random(in: 1...Int64.max)
     private let epoch = Atomic<UInt64>(1)
     private let sequence = Atomic<UInt64>(0)
@@ -127,6 +128,10 @@ package final class InputFence: Sendable {
         if !lease.accepted.exchange(true, ordering: .acquiringAndReleasing) {
             state.lastDispatchNs = MachClock.nowNanos()
         }
+    }
+
+    package func touchDispatchTimestamp() {
+        state.withLock { $0.lastDispatchNs = MachClock.nowNanos() }
     }
 
     /// AX and Launch Services calls cannot be recalled once issued. Record
@@ -194,7 +199,6 @@ package final class InputFence: Sendable {
         case kVK_Control, kVK_RightControl: return .maskControl
         case kVK_Command, kVK_RightCommand: return .maskCommand
         case kVK_Option, kVK_RightOption: return .maskAlternate
-        case kVK_Function: return .maskSecondaryFn
         default: return nil
         }
     }
@@ -225,9 +229,10 @@ package final class InputFence: Sendable {
 
     /// Retain down state only until release to avoid resuming during a
     /// stationary drag or a modifier held longer than the quiet window.
-    package func observe(_ type: CGEventType, _ event: CGEvent, now: UInt64 = MachClock.nowNanos()) {
+    package func observe(_ type: CGEventType, _ event: CGEvent, now: UInt64 = MachClock.nowNanos(),
+                         tap: CFMachPort? = nil) {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-            interrupt(cancel: true)
+            if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
             return
         }
         guard event.getIntegerValueField(.eventSourceUserData) != tag else { return }
@@ -237,6 +242,7 @@ package final class InputFence: Sendable {
             var cancel = false
             switch type {
             case .keyDown, .keyUp, .flagsChanged:
+                state.lastKeyEventNs = now
                 let code = event.getIntegerValueField(.keyboardEventKeycode)
                 let wasExternal = state.physicalKeys.contains(code)
                 if type == .keyUp { state.physicalKeys.remove(code) }
@@ -315,6 +321,24 @@ package final class InputFence: Sendable {
     package func resumeIfIdle(quietMs: Int, now: UInt64 = MachClock.nowNanos()) -> Bool {
         state.withLock { state in
             if state.mode != .yielded { return state.mode == .running }
+            // Clear stuck physical keys/modifiers when macOS swallows key-up events
+            // (e.g. during Cmd+Tab or Mission Control) after >3 s with no key events.
+            let staleThresholdNs: UInt64 = 3_000_000_000
+            let keyIdle = state.lastKeyEventNs == 0
+                || (now >= state.lastKeyEventNs && (now - state.lastKeyEventNs) > staleThresholdNs)
+            let activityIdle = now >= state.lastActivity && (now - state.lastActivity) > staleThresholdNs
+            if keyIdle && activityIdle {
+                if !state.physicalKeys.isEmpty {
+                    state.physicalKeys = state.physicalKeys.filter { code in
+                        guard let keyCode = CGKeyCode(exactly: code) else { return false }
+                        return CGEventSource.keyState(.hidSystemState, key: keyCode)
+                    }
+                }
+                if !state.physicalFlags.isEmpty {
+                    let liveFlags = CGEventSource.flagsState(.hidSystemState).intersection(Self.modifiers)
+                    state.physicalFlags.formIntersection(liveFlags)
+                }
+            }
             guard !state.keyboardFocused, state.physicalButtons.isEmpty, state.physicalKeys.isEmpty,
                   state.physicalFlags.isEmpty, now >= state.lastActivity,
                   state.continueRequested || (now - state.lastActivity) / 1_000_000 >= UInt64(max(0, quietMs))

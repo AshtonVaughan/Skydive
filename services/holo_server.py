@@ -3,11 +3,14 @@
 Project Mach — Warm Local Neural Grounding Server (Holo-3.1-0.8B MLX 8-bit).
 Listens on http://127.0.0.1:4790 for ultra-low-latency GUI coordinate grounding on Apple M6.
 """
+import argparse
 import base64
 import io
 import json
 import os
 import re
+import stat
+import sys
 import time
 import threading
 import urllib.request
@@ -298,7 +301,52 @@ class Handler(BaseHTTPRequestHandler):
             self._send(500, {"ok": False, "error": str(e)})
 
 
+def _start_parent_watchdog(parent_pid):
+    """Exit immediately if the parent process dies, crashes, or closes stdin."""
+    is_pipe = False
+    try:
+        if not sys.stdin.isatty():
+            mode = os.fstat(sys.stdin.fileno()).st_mode
+            is_pipe = stat.S_ISFIFO(mode)
+    except Exception:
+        is_pipe = False
+
+    if is_pipe:
+        def _watch_stdin():
+            try:
+                while True:
+                    chunk = sys.stdin.buffer.read(1)
+                    if not chunk:
+                        break
+            except Exception:
+                pass
+            os._exit(0)
+
+        threading.Thread(target=_watch_stdin, name="parent-stdin-watchdog", daemon=True).start()
+
+    if parent_pid is not None or is_pipe:
+        def _watch_ppid():
+            while True:
+                time.sleep(1.0)
+                if os.getppid() == 1:
+                    os._exit(0)
+                if parent_pid is not None:
+                    if os.getppid() != parent_pid:
+                        try:
+                            os.kill(parent_pid, 0)
+                        except ProcessLookupError:
+                            os._exit(0)
+                        except PermissionError:
+                            pass
+
+        threading.Thread(target=_watch_ppid, name="parent-ppid-watchdog", daemon=True).start()
+
+
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--parent-pid", type=int, default=None)
+    args, _ = parser.parse_known_args()
+    _start_parent_watchdog(args.parent_pid)
     warmup_and_load()
     srv = ThreadingHTTPServer((HOST, PORT), Handler)
     print(f"[holo-server] Listening at http://{HOST}:{PORT}", flush=True)

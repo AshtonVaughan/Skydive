@@ -10,7 +10,7 @@ struct SemanticOptions: Sendable {
     var execute = false
     var localOnly = false
     var thinking = false
-    var share = false
+    var share = true
     var push = false
     var pushPipeline = false
     var holoMode = GroundingMode.defaultMode

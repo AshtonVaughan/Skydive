@@ -37,15 +37,15 @@ package enum ThreadAndMenuCheck {
                   let messages = body["messages"] as? [Object], messages.count == 2 * i + 2,
                   messages.first?["role"] as? String == "system",
                   let prefix = messages.first?["content"] as? String, prefix.utf8.elementsEqual(prompt.utf8),
-                  messages.flatMap(imageURLs) == (max(0, i - 1)...i).map(url) else {
+                  messages.flatMap(imageURLs) == [url(i)] else {
                 throw AgentError("Unstable request prefix, route or image window on turn \(i).")
             }
             for j in 0...i {
                 let user = messages[1 + 2 * j]
                 guard user["role"] as? String == "user" else { throw AgentError("Out-of-order user message.") }
-                if j < i - 1 {
+                if j < i {
                     guard user["content"] as? String == "[Frame omitted] Step \(j)" else {
-                        throw AgentError("Expired frame lost its summary.")
+                        throw AgentError("Committed turn did not preserve append-only KV prefix summary.")
                     }
                 } else {
                     guard let parts = user["content"] as? [Object], parts.count == 2,
@@ -77,7 +77,7 @@ package enum ThreadAndMenuCheck {
         guard let payload = try JSONSerialization.jsonObject(with: rolled) as? Object,
               let tail = payload["messages"] as? [Object], tail.count == 34,
               tail[1]["content"] as? String == "[Frame omitted] Step 4",
-              tail.last?["content"] as? String == state(20), tail.flatMap(imageURLs) == [url(19)] else {
+              tail.last?["content"] as? String == state(20), tail.flatMap(imageURLs).isEmpty else {
             throw AgentError("Rolling history split a turn or retained expired observations.")
         }
         for limit in 0...3 {
@@ -86,7 +86,7 @@ package enum ThreadAndMenuCheck {
                               zoomJPEG: frame(1), assistantLines: ["K RETURN"])
             let data = try scoped.requestBody(nextStateJSON: state(1), nextImageJPEG: frame(2),
                                               zoomImageJPEG: frame(3))
-            let expected = limit == 3 ? [url(0), url(2), url(3)] : Array([url(2), url(3)].prefix(limit))
+            let expected = Array([url(2), url(3)].prefix(limit))
             guard let payload = try JSONSerialization.jsonObject(with: data) as? Object,
                   let turns = payload["messages"] as? [Object], turns.count == 4,
                   turns.flatMap(imageURLs) == expected,

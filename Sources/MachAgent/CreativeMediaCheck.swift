@@ -15,7 +15,7 @@ package enum CreativeMediaCheck {
         try checkStoryboard()
         try checkDigest()
 
-        let draft = await CreativeMediaTools.draftEmail(to: "review@example.org", subject: "Review",
+        let draft = CreativeMediaTools.draftEmail(to: "review@example.org", subject: "Review",
                                                        body: #"First line\npassword=fixture"#, attachmentPath: nil)
         guard !draft.ok, draft.data == nil, !draft.summary.contains("fixture") else {
             throw Failure("Sensitive draft content was accepted or echoed.")

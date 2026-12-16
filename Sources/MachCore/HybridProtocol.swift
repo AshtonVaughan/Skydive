@@ -71,9 +71,15 @@ public enum HybridCommand: Sendable, Equatable, Codable, CustomStringConvertible
         case .forget(let key): return "FORGET \(key)"
         case let .checklist(op, id, text):
             return "CHECKLIST \(op) \(id)" + (text.map { " \($0)" } ?? "")
-        case let .writeFile(path, content): return "WRITE_FILE \(path) \(content)"
-        case let .patchFile(path, target, replacement): return "PATCH_FILE \(path) <<< \(target) >>> \(replacement)"
-        case let .organizeFiles(dir, strategy, dryRun): return "ORGANIZE_FILES \(dir) \(strategy) \(dryRun ? "dry-run" : "apply")"
+        case let .writeFile(path, content):
+            let p = path.contains(where: \.isWhitespace) ? "\"\(path)\"" : path
+            return "WRITE_FILE \(p) \(content)"
+        case let .patchFile(path, target, replacement):
+            let p = path.contains(where: \.isWhitespace) ? "\"\(path)\"" : path
+            return "PATCH_FILE \(p) <<< \(target) >>> \(replacement)"
+        case let .organizeFiles(dir, strategy, dryRun):
+            let d = dir.contains(where: \.isWhitespace) ? "\"\(dir)\"" : dir
+            return "ORGANIZE_FILES \(d) \(strategy) \(dryRun ? "dry-run" : "apply")"
         case .undoOrganize: return "UNDO_ORGANIZE"
         case let .webRead(url): return "WEB_READ \(url)"
         case let .webSearch(query): return "WEB_SEARCH \(query)"
@@ -82,8 +88,9 @@ public enum HybridCommand: Sendable, Equatable, Codable, CustomStringConvertible
         case let .mailDraft(to, subject, body): return "MAIL_DRAFT \(to) | \(subject) | \(body)"
         case let .deckBuild(path, theme, title, spec): return "DECK_BUILD \(path) | \(theme) | \(title) | \(spec)"
         case let .videoOp(op, input, output, start, dur):
-            var parts = ["VIDEO_OP", op, input]
-            if let output { parts.append(output) }
+            let inPath = input.contains(where: \.isWhitespace) ? "\"\(input)\"" : input
+            var parts = ["VIDEO_OP", op, inPath]
+            if let output { parts.append(output.contains(where: \.isWhitespace) ? "\"\(output)\"" : output) }
             if let start { parts.append(String(start)) }
             if let dur { parts.append(String(dur)) }
             return parts.joined(separator: " ")
@@ -96,13 +103,77 @@ public enum HybridCommand: Sendable, Equatable, Codable, CustomStringConvertible
         var errorDescription: String? { "Invalid arguments for \(verb)." }
     }
 
+    private static let disallowedCharacters = CharacterSet.controlCharacters
+        .union(.newlines)
+        .subtracting(CharacterSet(charactersIn: "\t"))
+
+    /// Parse a leading path token (optionally quoted with `"` or `'`) and the remaining payload.
+    private static func splitLeadingPath(_ raw: String) -> (path: String, rest: String)? {
+        let trimmed = raw.trimmingCharacters(in: .whitespaces)
+        guard let firstChar = trimmed.first else { return nil }
+        if firstChar == "\"" || firstChar == "'" {
+            let afterOpen = trimmed.index(after: trimmed.startIndex)
+            guard let close = trimmed[afterOpen...].firstIndex(of: firstChar) else { return nil }
+            let path = String(trimmed[afterOpen..<close])
+            guard !path.isEmpty else { return nil }
+            let afterClose = trimmed.index(after: close)
+            if afterClose < trimmed.endIndex {
+                guard trimmed[afterClose].isWhitespace else { return nil }
+            }
+            let rest = String(trimmed[afterClose...]).trimmingCharacters(in: .whitespaces)
+            return (path, rest)
+        }
+        guard let split = trimmed.firstIndex(where: \.isWhitespace) else {
+            return (trimmed, "")
+        }
+        let path = String(trimmed[..<split])
+        let rest = String(trimmed[split...]).trimmingCharacters(in: .whitespaces)
+        return path.isEmpty ? nil : (path, rest)
+    }
+
+    /// Lightweight quote-aware tokenizer for commands whose path arguments may contain spaces.
+    private static func tokenizeQuoted(_ raw: String) -> [String]? {
+        var tokens: [String] = []
+        var current = ""
+        var quote: Character?
+        var inToken = false
+        for ch in raw {
+            if let q = quote {
+                if ch == q {
+                    quote = nil
+                } else {
+                    current.append(ch)
+                }
+            } else if ch == "\"" || ch == "'" {
+                if !inToken {
+                    quote = ch
+                    inToken = true
+                } else {
+                    current.append(ch)
+                }
+            } else if ch.isWhitespace {
+                if inToken {
+                    tokens.append(current)
+                    current = ""
+                    inToken = false
+                }
+            } else {
+                current.append(ch)
+                inToken = true
+            }
+        }
+        guard quote == nil else { return nil }
+        if inToken { tokens.append(current) }
+        return tokens
+    }
+
     /// Unknown verbs belong to the surrounding protocol. Once a verb matches,
     /// reject malformed input without echoing its potentially sensitive payload.
     public static func parse(_ line: String) throws -> HybridCommand? {
         let fields = line.split(maxSplits: 5, whereSeparator: \.isWhitespace)
         guard let first = fields.first, hybridVerbs.contains(String(first)) else { return nil }
         let invalid = InvalidArguments(verb: String(first))
-        guard line.rangeOfCharacter(from: .controlCharacters.union(.newlines)) == nil else { throw invalid }
+        guard line.rangeOfCharacter(from: disallowedCharacters) == nil else { throw invalid }
 
         func tail(_ index: Int) -> String {
             guard fields.indices.contains(index) else { return "" }
@@ -151,32 +222,44 @@ public enum HybridCommand: Sendable, Equatable, Codable, CustomStringConvertible
         case "RUN_CMD" where fields.count >= 2: return .runCmd(tail(1))
         case "REMEMBER" where fields.count >= 4:
             return .remember(scope: String(fields[1]), key: String(fields[2]), value: tail(3))
-        case "FORGET" where fields.count == 2: return .forget(key: String(fields[1]))
+        case "FORGET" where fields.count >= 2:
+            let scopes: Set<String> = ["rule", "fact", "preference", "project", "app"]
+            let rawKey: String
+            if fields.count >= 3, scopes.contains(fields[1].lowercased()) {
+                rawKey = tail(2)
+            } else {
+                rawKey = tail(1)
+            }
+            let key = rawKey.trimmingCharacters(in: CharacterSet(charactersIn: " \"'"))
+            guard !key.isEmpty else { throw invalid }
+            return .forget(key: key)
         case "CHECKLIST" where fields.count >= 3:
             let op = String(fields[1]).lowercased()
             let id = String(fields[2])
-            if op == "done", fields.count == 3 { return .checklist(op: op, id: id, text: nil) }
-            if op == "active" {
+            if op == "done" || op == "active" {
                 let note = fields.count >= 4 ? tail(3) : nil
                 return .checklist(op: op, id: id, text: (note?.isEmpty ?? true) ? nil : note)
             }
             guard (op == "add" || op == "fail" || op == "revise"), fields.count >= 4 else { throw invalid }
             return .checklist(op: op, id: id, text: tail(3))
         case "WRITE_FILE" where fields.count >= 3:
-            return .writeFile(path: String(fields[1]), content: tail(2))
+            guard let (path, content) = splitLeadingPath(tail(1)), !content.isEmpty else { throw invalid }
+            return .writeFile(path: path, content: content)
         case "PATCH_FILE" where fields.count >= 3:
-            let rest = tail(2)
+            guard let (path, rest) = splitLeadingPath(tail(1)), !rest.isEmpty else { throw invalid }
             guard let oldStart = rest.range(of: "<<<"), let sep = rest.range(of: ">>>", range: oldStart.upperBound..<rest.endIndex) else {
                 throw invalid
             }
             let target = String(rest[oldStart.upperBound..<sep.lowerBound]).trimmingCharacters(in: .whitespaces)
             let replacement = String(rest[sep.upperBound...]).trimmingCharacters(in: .whitespaces)
             guard !target.isEmpty else { throw invalid }
-            return .patchFile(path: String(fields[1]), target: target, replacement: replacement)
+            return .patchFile(path: path, target: target, replacement: replacement)
         case "ORGANIZE_FILES" where fields.count >= 3:
-            let mode = fields.count >= 4 ? String(fields[3]).lowercased() : "apply"
+            guard let tokens = tokenizeQuoted(tail(1)), (2...3).contains(tokens.count),
+                  !tokens[0].isEmpty, !tokens[1].isEmpty else { throw invalid }
+            let mode = tokens.count >= 3 ? tokens[2].lowercased() : "apply"
             guard ["dry-run", "dryrun", "preview", "apply"].contains(mode) else { throw invalid }
-            return .organizeFiles(directory: String(fields[1]), strategy: String(fields[2]), dryRun: mode != "apply")
+            return .organizeFiles(directory: tokens[0], strategy: tokens[1], dryRun: mode != "apply")
         case "UNDO_ORGANIZE" where fields.count == 1:
             return .undoOrganize
         case "WEB_READ" where fields.count == 2:
@@ -200,11 +283,12 @@ public enum HybridCommand: Sendable, Equatable, Codable, CustomStringConvertible
             guard parts.count >= 4, !parts[0].isEmpty, !parts[2].isEmpty else { throw invalid }
             return .deckBuild(outputPath: parts[0], theme: parts[1], title: parts[2], slidesSpec: parts.dropFirst(3).joined(separator: " | "))
         case "VIDEO_OP" where fields.count >= 3:
-            let op = String(fields[1]).lowercased()
-            let input = String(fields[2])
-            let output = fields.count >= 4 ? String(fields[3]) : nil
-            let start = fields.count >= 5 ? Double(fields[4]) : nil
-            let dur = fields.count >= 6 ? Double(fields[5]) : nil
+            guard let tokens = tokenizeQuoted(tail(1)), tokens.count >= 2, !tokens[1].isEmpty else { throw invalid }
+            let op = tokens[0].lowercased()
+            let input = tokens[1]
+            let output = tokens.count >= 3 ? tokens[2] : nil
+            let start = tokens.count >= 4 ? Double(tokens[3]) : nil
+            let dur = tokens.count >= 5 ? Double(tokens[4]) : nil
             return .videoOp(op: op, input: input, output: output, startSec: start, durationSec: dur)
         case "BLENDER_PY" where fields.count >= 2:
             return .blenderPy(script: tail(1))

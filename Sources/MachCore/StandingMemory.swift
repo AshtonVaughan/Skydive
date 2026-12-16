@@ -38,12 +38,29 @@ package final class StandingMemory: Sendable {
         }
     }
 
+    private static func normalizeKey(_ raw: String) -> String {
+        raw.lowercased().filter { $0.isLetter || $0.isNumber }
+    }
+
     @discardableResult
     package func forget(key: String) -> Bool {
-        let key = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let normalized = Self.normalizeKey(trimmed)
         return storage.update(\.standing) { entries in
             let count = entries.count
-            entries.removeAll { $0.key == key }
+            entries.removeAll { $0.key.caseInsensitiveCompare(trimmed) == .orderedSame }
+            if entries.count != count { return true }
+            if !normalized.isEmpty {
+                entries.removeAll { Self.normalizeKey($0.key) == normalized }
+                if entries.count != count { return true }
+            }
+            if trimmed.count >= 3 {
+                entries.removeAll {
+                    $0.key.localizedCaseInsensitiveContains(trimmed) ||
+                        $0.value.localizedCaseInsensitiveContains(trimmed)
+                }
+            }
             return entries.count != count
         }
     }

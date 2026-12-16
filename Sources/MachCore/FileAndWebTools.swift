@@ -63,9 +63,34 @@ package enum FileAndWebTools {
         path.utf8.split(separator: UInt8(ascii: "/")).map { String(decoding: $0, as: UTF8.self) }
     }
 
+    /// Single-pass escape decoder: `\n` -> newline, `\r` -> CR, `\t` -> tab, `\\` -> `\`.
+    /// Preserves double-escaped sequences like `\\n` in JS/Python source as literal `\n`.
+    package static func unescapeLiteral(_ text: String) -> String {
+        guard text.utf8.contains(UInt8(ascii: "\\")) else { return text }
+        var result = ""
+        result.reserveCapacity(text.count)
+        var iterator = text.makeIterator()
+        while let ch = iterator.next() {
+            if ch == "\\", let next = iterator.next() {
+                switch next {
+                case "n": result.append("\n")
+                case "t": result.append("\t")
+                case "r": result.append("\r")
+                case "\\": result.append("\\")
+                default:
+                    result.append("\\")
+                    result.append(next)
+                }
+            } else {
+                result.append(ch)
+            }
+        }
+        return result
+    }
+
     /// Expand only the current user's home and the two system aliases used by
     /// macOS temporary directories. Never resolve a caller-supplied symlink.
-    private static func checkedPath(_ input: String) throws -> String {
+    package static func checkedPath(_ input: String) throws -> String {
         guard !input.isEmpty else { throw FileError.unsafe }
         var path = input
         if input == "~" || input.hasPrefix("~/") {
@@ -121,10 +146,33 @@ package enum FileAndWebTools {
 
         private static let flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC
 
-        private init(descriptor: Int32) throws {
+        /// Allow root-owned macOS system temporary directories (`/private/tmp`, `/tmp`,
+        /// `/private/var/folders`, `/var/folders`, and 2-char bucket dirs under `/private/var/folders/`)
+        /// while still requiring `st_uid == geteuid()` on user-owned subdirectories and files.
+        private static func isAllowedSystemTempRoot(_ path: String, info: stat) -> Bool {
+            guard info.st_uid == 0 else { return false }
+            let clean = path.hasSuffix("/") && path.count > 1 ? String(path.dropLast()) : path
+            if (clean == "/private/tmp" || clean == "/tmp") && (info.st_mode & S_ISVTX) != 0 {
+                return true
+            }
+            if clean == "/private/var/folders" || clean == "/var/folders" {
+                return true
+            }
+            if clean.hasPrefix("/private/var/folders/") {
+                let rel = clean.dropFirst("/private/var/folders/".count)
+                // Only allow the first system-owned hash bucket (e.g. /private/var/folders/xx).
+                return !rel.isEmpty && !rel.contains("/")
+            }
+            return false
+        }
+
+        private init(descriptor: Int32, path: String? = nil) throws {
             guard descriptor >= 0 else { throw FileError.unsafe }
             var info = stat()
-            guard fstat(descriptor, &info) == 0, info.st_uid == geteuid() else {
+            let owned = fstat(descriptor, &info) == 0 && (
+                info.st_uid == geteuid() || (path.map { Self.isAllowedSystemTempRoot($0, info: info) } ?? false)
+            )
+            guard owned else {
                 close(descriptor)
                 throw FileError.unsafe
             }
@@ -139,7 +187,7 @@ package enum FileAndWebTools {
                 let parent = try Directory(url.deletingLastPathComponent().path, create: true)
                 try self.init(parent: parent, name: url.lastPathComponent, create: true)
             } else {
-                try self.init(descriptor: descriptor)
+                try self.init(descriptor: descriptor, path: path)
             }
         }
 
@@ -192,7 +240,7 @@ package enum FileAndWebTools {
         static func snapshot(_ file: FilePath) throws -> Version? {
             let descriptor = open(file.parent, flags)
             if descriptor < 0, errno == ENOENT { return nil }
-            return try Directory(descriptor: descriptor).version(file.name)
+            return try Directory(descriptor: descriptor, path: file.parent).version(file.name)
         }
 
         func read(_ name: String) throws -> (text: String, version: Version) {
@@ -250,7 +298,7 @@ package enum FileAndWebTools {
             var text = content
             if content.utf8.contains(UInt8(ascii: "\\")), !content.contains(where: \.isNewline) {
                 try checkContent(content)
-                text = content.replacingOccurrences(of: "\\n", with: "\n").replacingOccurrences(of: "\\t", with: "\t")
+                text = unescapeLiteral(content)
             }
             let payload = try Payload(text)
             let bytes = payload.data.count
@@ -277,15 +325,31 @@ package enum FileAndWebTools {
             try checkContent(target)
             try checkContent(replacement)
             let original = try Directory(file.parent).read(file.name)
+            let decodedTarget = (!target.contains(where: \.isNewline) && target.utf8.contains(UInt8(ascii: "\\")))
+                ? unescapeLiteral(target) : target
+            let decodedReplacement = (!replacement.contains(where: \.isNewline) && replacement.utf8.contains(UInt8(ascii: "\\")))
+                ? unescapeLiteral(replacement) : replacement
+            try checkContent(decodedTarget)
+            try checkContent(decodedReplacement)
             let source = original.text as NSString
-            let first = source.range(of: target, options: .literal)
-            guard first.location != NSNotFound else { return failure("Target not found. Check spelling and whitespace.") }
+            let effectiveTarget: String
+            let first: NSRange
+            let decodedHit = source.range(of: decodedTarget, options: .literal)
+            if decodedHit.location != NSNotFound {
+                effectiveTarget = decodedTarget
+                first = decodedHit
+            } else {
+                let rawHit = source.range(of: target, options: .literal)
+                guard rawHit.location != NSNotFound else { return failure("Target not found. Check spelling and whitespace.") }
+                effectiveTarget = target
+                first = rawHit
+            }
             // Start one code unit later to catch overlapping matches as well.
             let remaining = NSRange(location: first.location + 1, length: source.length - first.location - 1)
-            if !replaceAll, source.range(of: target, options: .literal, range: remaining).location != NSNotFound {
+            if !replaceAll, source.range(of: effectiveTarget, options: .literal, range: remaining).location != NSNotFound {
                 return failure("Ambiguous target. Include more context or request replaceAll.")
             }
-            let text = original.text.replacingOccurrences(of: target, with: replacement, options: .literal)
+            let text = original.text.replacingOccurrences(of: effectiveTarget, with: decodedReplacement, options: .literal)
             let payload = try Payload(text)
             let action = replaceAll ? "Replace all matches in" : "Patch file"
             guard await authorized("\(action) \(path) (\(text.utf8.count) bytes)", by: approval) else {
@@ -645,25 +709,40 @@ extension FileAndWebTools {
         return URLSession(configuration: config, delegate: Redirects(), delegateQueue: nil)
     }()
 
+    private static func utf8SafePrefix(_ data: Data, maxBytes: Int) -> Data {
+        guard data.count > maxBytes else { return data }
+        var end = maxBytes
+        if end > 0, (data[data.startIndex + end] & 0xC0) == 0x80 {
+            while end > 0, (data[data.startIndex + end - 1] & 0xC0) == 0x80 {
+                end -= 1
+            }
+            if end > 0 { end -= 1 }
+        }
+        return Data(data.prefix(end))
+    }
+
     private static func fetch(_ url: URL) async throws -> (body: String, base: URL, html: Bool) {
         guard await canFetch(url, allowLocal: true) else { throw URLError(.badURL) }
         var request = URLRequest(url: url)
-        request.setValue("text/html, application/xhtml+xml, text/plain", forHTTPHeaderField: "Accept")
-        let (bytes, response) = try await session.bytes(for: request)
-        defer { bytes.task.cancel() }
+        request.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15",
+                         forHTTPHeaderField: "User-Agent")
+        request.setValue("text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.8", forHTTPHeaderField: "Accept")
+        request.setValue("en-US,en;q=0.9", forHTTPHeaderField: "Accept-Language")
+        let (rawData, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
-              let base = http.url else { throw URLError(.badServerResponse) }
+              http.statusCode != 202, let base = http.url else { throw URLError(.badServerResponse) }
         let mime = http.mimeType ?? "text/html"
         guard mime.hasPrefix("text/") || mime == "application/xhtml+xml" || mime == "application/json" else {
             throw URLError(.cannotDecodeContentData)
         }
-        guard http.expectedContentLength <= bodyLimit else { throw URLError(.dataLengthExceedsMaximum) }
-        var data = Data()
-        for try await byte in bytes {
-            guard data.count < bodyLimit else { throw URLError(.dataLengthExceedsMaximum) }
-            data.append(byte)
-        }
-        guard !data.contains(0), let text = String(validating: data, as: UTF8.self) else {
+        let bounded = utf8SafePrefix(rawData, maxBytes: bodyLimit)
+        guard !bounded.contains(0) else { throw URLError(.cannotDecodeContentData) }
+        let text: String
+        if let utf8 = String(validating: bounded, as: UTF8.self) {
+            text = utf8
+        } else if let latin1 = String(data: bounded, encoding: .isoLatin1) {
+            text = latin1
+        } else {
             throw URLError(.cannotDecodeContentData)
         }
         return (text, base, mime == "text/html" || mime == "application/xhtml+xml")
@@ -715,7 +794,7 @@ extension FileAndWebTools {
             self.base = base
             self.search = search
             let flags = HTML_PARSE_NONET.rawValue | HTML_PARSE_NOERROR.rawValue | HTML_PARSE_NOWARNING.rawValue
-            guard html.utf8.count <= bodyLimit,
+            guard html.utf8.count <= bodyLimit * 2,
                   let doc = htmlReadMemory(html, Int32(html.utf8.count), nil, "UTF-8", Int32(flags)) else { return nil }
             defer { xmlFreeDoc(doc) }
             walk(xmlDocGetRootElement(doc))

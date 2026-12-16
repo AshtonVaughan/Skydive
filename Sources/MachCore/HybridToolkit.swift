@@ -58,7 +58,8 @@ package enum HybridToolkit {
 
     /// Normalized and surface coordinates both start at the top left. Only Core Image flips Y.
     package static func zoomCrop(pixelBuffer: CVPixelBuffer, normalizedRect: CGRect, screenFrame: CGRect,
-                                 query: String?, holoMode mode: GroundingMode) async throws -> ToolResult {
+                                 query: String?, holoMode mode: GroundingMode,
+                                 contentPixels: CGRect? = nil) async throws -> ToolResult {
         try Task.checkCancellation()
         for rect in [normalizedRect, screenFrame] {
             guard rect.minX.isFinite, rect.minY.isFinite, rect.maxX.isFinite, rect.maxY.isFinite,
@@ -66,11 +67,20 @@ package enum HybridToolkit {
         }
         let source = CIImage(cvPixelBuffer: pixelBuffer)
         let extent = source.extent
+        let area: CGRect = {
+            if let content = contentPixels {
+                let clipped = content.intersection(extent)
+                if !clipped.isEmpty { return clipped }
+            }
+            return extent
+        }()
         let region = normalizedRect.intersection(CGRect(x: 0, y: 0, width: 1000, height: 1000))
-        guard !region.isEmpty, !extent.isEmpty else { throw CropError.invalidRegion }
-        let pixels = CGRect(x: region.minX * extent.width / 1000, y: region.minY * extent.height / 1000,
-                            width: region.width * extent.width / 1000, height: region.height * extent.height / 1000)
-            .integral.intersection(extent)
+        guard !region.isEmpty, !area.isEmpty else { throw CropError.invalidRegion }
+        let pixels = CGRect(x: area.minX + region.minX * area.width / 1000,
+                            y: area.minY + region.minY * area.height / 1000,
+                            width: region.width * area.width / 1000,
+                            height: region.height * area.height / 1000)
+            .integral.intersection(area)
         guard !pixels.isEmpty else { throw CropError.invalidRegion }
         let crop = CGRect(x: pixels.minX, y: extent.maxY - pixels.maxY, width: pixels.width, height: pixels.height)
         var image = source.cropped(to: crop).transformed(by: .init(translationX: -crop.minX, y: -crop.minY))
@@ -89,8 +99,8 @@ package enum HybridToolkit {
         var point: CGPoint?
         if let query = query?.trimmingCharacters(in: .whitespacesAndNewlines), !query.isEmpty,
            let hit = await locate(query, in: image, mode: mode) {
-            point = CGPoint(x: screenFrame.minX + (pixels.minX + hit.x / scale) * screenFrame.width / extent.width,
-                            y: screenFrame.minY + (pixels.minY + hit.y / scale) * screenFrame.height / extent.height)
+            point = CGPoint(x: screenFrame.minX + (pixels.minX - area.minX + hit.x / scale) * screenFrame.width / area.width,
+                            y: screenFrame.minY + (pixels.minY - area.minY + hit.y / scale) * screenFrame.height / area.height)
         }
         return ToolResult(ok: true, summary: point == nil ? "Region captured." : "Target located.", data: nil,
                           zoomCrop: .init(jpeg: jpeg, pixelRect: pixels), groundedPoint: point)
@@ -125,7 +135,7 @@ package enum HybridToolkit {
         var exact = [AXUIElement](), partial = [AXUIElement]()
         for window in windows {
             guard let attributes = DesktopStateEngine.read(window, [kAXTitleAttribute, kAXMinimizedAttribute]),
-                  attributes[1] as? Bool == false, let text = attributes[0] as? String else { continue }
+                  attributes[1] as? Bool != true, let text = attributes[0] as? String else { continue }
             if text.localizedCaseInsensitiveCompare(target) == .orderedSame { exact.append(window) }
             else if text.localizedCaseInsensitiveContains(target) { partial.append(window) }
         }
@@ -136,8 +146,10 @@ package enum HybridToolkit {
             try TopmostWindowGuard.validateFocus(pid: owner.pid, owner: owner.appName, expectedPID: nil)
         } catch { return .failure("Window focus is blocked.") }
         AXUIElementSetAttributeValue(window, kAXMainAttribute as CFString, kCFBooleanTrue)
-        guard AXUIElementPerformAction(window, kAXRaiseAction as CFString) == .success,
-              running.activate(options: []) else { return .failure("Could not raise the window.") }
+        let raised = AXUIElementPerformAction(window, kAXRaiseAction as CFString) == .success
+        NSApp?.yieldActivation(to: running)
+        let activated = running.isActive || running.activate()
+        guard raised || activated else { return .failure("Could not raise the window.") }
         return .success("Window raised.")
     }
 
@@ -147,29 +159,37 @@ package enum HybridToolkit {
         return NSWorkspace.shared.open(url) ? .success("Opened web address.") : .failure("Could not open web address.")
     }
 
-    @MainActor
+    /// Runs off `@MainActor` via `/usr/bin/osascript` with a hard 3-second timeout.
     package static func listBrowserTabs() -> ToolResult {
         var tabs = Array(ProAppBridge.safariTabs().prefix(30))
-        if tabs.count < 30, !NSRunningApplication.runningApplications(withBundleIdentifier: "com.google.Chrome").isEmpty,
-           let script = NSAppleScript(source: """
-            if application id "com.google.Chrome" is not running then return {}
-            with timeout of 3 seconds
+        if tabs.count < 30,
+           !NSRunningApplication.runningApplications(withBundleIdentifier: "com.google.Chrome").isEmpty {
+            let chromeScript = """
                 tell application id "com.google.Chrome"
                     set addresses to {}
                     repeat with browserWindow in windows
-                        set addresses to addresses & (URL of every tab of browserWindow)
+                        try
+                            repeat with t in tabs of browserWindow
+                                try
+                                    set u to URL of t
+                                    if u is not missing value and u is not "" then
+                                        set end of addresses to u
+                                    end if
+                                end try
+                                if (count of addresses) >= 30 then exit repeat
+                            end repeat
+                        end try
                         if (count of addresses) >= 30 then exit repeat
                     end repeat
-                    return addresses
+                    set AppleScript's text item delimiters to linefeed
+                    return addresses as text
                 end tell
-            end timeout
-            """) {
-            var error: NSDictionary?
-            let result = script.executeAndReturnError(&error)
-            if error == nil {
-                for index in 0..<min(result.numberOfItems, 30 - tabs.count) {
-                    if let url = result.atIndex(index + 1)?.stringValue { tabs.append(url) }
-                }
+                """
+            if let output = ProAppBridge.runOsascript(chromeScript, timeoutSeconds: 3.0) {
+                let chromeTabs = output.split(whereSeparator: \.isNewline)
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }
+                tabs.append(contentsOf: chromeTabs.prefix(max(0, 30 - tabs.count)))
             }
         }
         let safe = tabs.map { containsSecret($0) ? "[redacted]" : $0 }
@@ -181,8 +201,11 @@ package enum HybridToolkit {
     package static func containsSecret(_ text: String) -> Bool {
         func sensitive(_ value: String) -> Bool {
             let lower = value.lowercased()
-            if ["sk-", "ghp_", "aiza", "-----begin", "-----end", "password", "passwd"]
+            if ["ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "xoxb-", "xoxp-", "-----begin", "-----end"]
                 .contains(where: lower.contains) { return true }
+            if value.range(of: #"\bAIza[0-9A-Za-z_-]{20,}"#, options: .regularExpression) != nil { return true }
+            if lower.range(of: #"\bsk-[a-z0-9_-]{20,}|\b(?:password|passwd)\s*[:=]\s*\S{6,}"#,
+                           options: .regularExpression) != nil { return true }
             if lower.range(of: #"bearer\s|://[^/\s@]+:[^/\s@]*@|(?:api[_-]?key|token|secret|pwd)["']?\s*[:=]"#,
                            options: .regularExpression) != nil { return true }
             guard ["key", "token", "secret", "pwd"].contains(where: lower.contains) else { return false }
@@ -211,9 +234,7 @@ package enum HybridToolkit {
 
     @MainActor
     package static func setClipboardSafe(_ text: String) -> ToolResult {
-        let expanded = text.contains("\n") ? text : text
-            .replacingOccurrences(of: "\\n", with: "\n")
-            .replacingOccurrences(of: "\\t", with: "\t")
+        let expanded = text.contains("\n") ? text : FileAndWebTools.unescapeLiteral(text)
         guard !containsSecret(expanded) else { return .failure("Sensitive clipboard text refused.") }
         let board = NSPasteboard.general
         board.clearContents()
@@ -221,6 +242,27 @@ package enum HybridToolkit {
             return .failure("Could not write clipboard text.")
         }
         return .success(expanded.count > 4000 ? "Copied the first 4000 characters." : "Copied text.")
+    }
+
+    private static func isProtectedReadPath(_ rawPath: String) -> Bool {
+        let candidates = [rawPath, URL(fileURLWithPath: rawPath).resolvingSymlinksInPath().path]
+        let blockedComponents: Set<String> = [
+            ".ssh", ".aws", ".gnupg", ".devinhacker",
+            ".zsh_history", ".bash_history", ".sh_history", ".python_history",
+            "keychains", "keychain"
+        ]
+        for candidate in candidates {
+            let parts = candidate.split(separator: "/").map {
+                String($0).folding(options: [.caseInsensitive, .widthInsensitive], locale: nil)
+            }
+            for part in parts {
+                if blockedComponents.contains(part) ||
+                    part.hasSuffix(".keychain-db") || part.hasSuffix(".keychain") {
+                    return true
+                }
+            }
+        }
+        return false
     }
 
     private static let outputLimit = 8 * 1024
@@ -242,6 +284,7 @@ package enum HybridToolkit {
             arguments = ["-1A", "--", path]
         case "read_file":
             guard !argument.isEmpty else { return invalid }
+            guard !isProtectedReadPath(path) else { return .failure("Protected path refused.") }
             // Validate the open descriptor, then pass that same descriptor to the
             // child. A later path replacement cannot redirect it to a device or pipe.
             let fd = open(path, O_RDONLY | O_NONBLOCK | O_NOCTTY | O_NOFOLLOW | O_CLOEXEC)
@@ -321,6 +364,19 @@ package enum HybridToolkit {
             ]
         } else {
             process.standardError = pipe
+            var env = ProcessInfo.processInfo.environment
+            let scrubbedKeys: Set<String> = [
+                "DEEPSEEK_API_KEY", "OPENROUTER_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY",
+                "AWS_SECRET_ACCESS_KEY", "AWS_ACCESS_KEY_ID", "AWS_SESSION_TOKEN",
+                "GITHUB_TOKEN", "GH_TOKEN", "GOOGLE_API_KEY", "GEMINI_API_KEY", "STRIPE_SECRET_KEY"
+            ]
+            for key in Array(env.keys) {
+                let upper = key.uppercased()
+                if scrubbedKeys.contains(upper) || upper.hasSuffix("_API_KEY") || upper.hasSuffix("_SECRET_KEY") {
+                    env.removeValue(forKey: key)
+                }
+            }
+            process.environment = env
         }
         let reader = pipe.fileHandleForReading
         defer { try? reader.close() }
@@ -331,11 +387,21 @@ package enum HybridToolkit {
         let deadline = DispatchTime.now() + timeout
         do { try process.run() } catch { return .failure("Could not start command.") }
         let pid = process.processIdentifier
-        let ownsGroup = getpgid(pid) == pid
         func stop() {
             // Descendants can keep stdout open even after their parent exits.
-            if ownsGroup { kill(-pid, SIGKILL) }
-            else if process.isRunning { kill(pid, SIGKILL) }
+            if getpgid(pid) == pid {
+                kill(-pid, SIGKILL)
+            } else {
+                let reaper = Process()
+                reaper.executableURL = URL(fileURLWithPath: "/usr/bin/pkill")
+                reaper.arguments = ["-KILL", "-P", String(pid)]
+                reaper.standardInput = FileHandle.nullDevice
+                reaper.standardOutput = FileHandle.nullDevice
+                reaper.standardError = FileHandle.nullDevice
+                try? reaper.run()
+                reaper.waitUntilExit()
+                if process.isRunning { kill(pid, SIGKILL) }
+            }
         }
         var output = Data()
         var records = 0
@@ -375,12 +441,25 @@ package enum HybridToolkit {
         guard !containsSecret(String(decoding: output, as: UTF8.self)) else {
             return .failure("Sensitive output withheld.")
         }
-        var text = String(decoding: output.prefix(outputLimit), as: UTF8.self)
+        let safeSlice = utf8SafePrefix(output, maxBytes: outputLimit)
+        var text = String(decoding: safeSlice, as: UTF8.self)
         if readTool == "mdfind" {
             text = text.split(separator: "\0", omittingEmptySubsequences: false).dropLast().prefix(25).joined(separator: "\n")
         }
         while text.utf8.count > outputLimit { text.removeLast() }
         let summary = readTool == nil ? "Command exited with status \(status)." : "Inspection completed."
         return ToolResult(ok: status == 0, summary: summary, data: text, groundedPoint: nil)
+    }
+
+    private static func utf8SafePrefix(_ data: Data, maxBytes: Int) -> Data {
+        guard data.count > maxBytes else { return data }
+        var end = maxBytes
+        if end > 0, (data[data.startIndex + end] & 0xC0) == 0x80 {
+            while end > 0, (data[data.startIndex + end - 1] & 0xC0) == 0x80 {
+                end -= 1
+            }
+            if end > 0 { end -= 1 }
+        }
+        return Data(data.prefix(end))
     }
 }

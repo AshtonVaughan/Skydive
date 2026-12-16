@@ -208,9 +208,17 @@ package final class UniversalAppObserver: Sendable {
 
         var isMenu: Bool { item.role == kAXMenuBarItemRole || item.role == kAXMenuItemRole }
 
+        private static let tickingRoles: Set<String> = [
+            kAXProgressIndicatorRole, kAXValueIndicatorRole, kAXBusyIndicatorRole,
+            "AXWebArea", "AXGroup", "AXStaticText"
+        ]
+
         func agrees(with other: Node) -> Bool {
-            CFEqual(handle, other.handle) && item.frame == other.item.frame && item.role == other.item.role &&
-            item.text == other.item.text && value == other.value && !secure && !other.secure && other.enabled
+            let allowValueDrift = Self.tickingRoles.contains(item.role) ||
+                (item.role == kAXSliderRole && ((value?.contains(":") == true) || (other.value?.contains(":") == true)))
+            return CFEqual(handle, other.handle) && item.frame == other.item.frame && item.role == other.item.role &&
+                item.text == other.item.text && (allowValueDrift || value == other.value) &&
+                !secure && !other.secure && other.enabled
         }
     }
 
@@ -251,9 +259,7 @@ package final class UniversalAppObserver: Sendable {
         let ranked = Array((Array(controls.prefix(capacity)) + menus + Array(controls.dropFirst(capacity))).prefix(60))
         let elements = assign(ranked, in: context)
         let byID = Dictionary(uniqueKeysWithValues: zip(elements.map(\.id), ranked))
-        let focused = elements.first(where: \.focused) ?? focus.flatMap {
-            $0.secure ? nil : Self.element($0.item, context: context, id: 0, value: $0.value, focused: true)
-        }
+        let focused = elements.first(where: \.focused)
         let apps = NSWorkspace.shared.runningApplications.compactMap {
             $0.activationPolicy == .regular ? $0.localizedName : nil
         }
@@ -423,11 +429,11 @@ package final class UniversalAppObserver: Sendable {
         "com.brave.browser", "com.microsoft.edgemac", "company.thebrowser.browser", "org.mozilla.firefox",
         "com.apple.preview", "com.apple.iwork.numbers", "com.microsoft.excel", "com.apple.iwork.keynote",
         "com.apple.iwork.pages", "com.microsoft.vscode", "com.tinyspeck.slackmacgap", "com.hnc.discord",
-        "notion.id", "com.spotify.client", "com.electron."
+        "notion.id", "com.spotify.client", "com.apple.freeform", "com.apple.notes", "com.electron."
     ]
     private static let visualNames = [
         "blender", "photoshop", "illustrator", "figma", "premiere", "davinci resolve", "final cut",
-        "calculator", "safari", "chrome", "preview", "numbers", "excel", "keynote", "electron"
+        "calculator", "safari", "chrome", "preview", "numbers", "excel", "keynote", "freeform", "notes", "electron"
     ]
     private static let electronCache = Mutex<[String: Bool]>([:])
 
@@ -499,8 +505,16 @@ package final class UniversalAppObserver: Sendable {
                 if fields[8] as? Bool == true { result.secureFocus = true }
                 continue
             }
-            if queue.count < 2048, let children = (fields[13] as? [AXUIElement]) ?? (fields[14] as? [AXUIElement]) {
-                queue.append(contentsOf: children.prefix(2048 - queue.count))
+            if queue.count < 2048 {
+                let children: [AXUIElement]
+                if let vis = fields[13] as? [AXUIElement], !vis.isEmpty {
+                    children = vis
+                } else {
+                    children = (fields[14] as? [AXUIElement]) ?? []
+                }
+                if !children.isEmpty {
+                    queue.append(contentsOf: children.prefix(2048 - queue.count))
+                }
             }
             if role == kAXStaticTextRole, result.readouts.count < Self.readoutLimit * 2,
                let frame = DesktopStateEngine.frame(fields), context.frame.contains(CGPoint(x: frame.midX, y: frame.midY)),
@@ -564,8 +578,15 @@ package final class UniversalAppObserver: Sendable {
         }
         var seen = Set<AXUIElement>()
         for menu in menus.prefix(8) where seen.insert(menu).inserted {
-            guard let fields = attributes(menu, [kAXVisibleChildrenAttribute, kAXChildrenAttribute]),
-                  let items = (fields[0] as? [AXUIElement]) ?? (fields[1] as? [AXUIElement]) else { continue }
+            guard let fields = attributes(menu, [kAXVisibleChildrenAttribute, kAXChildrenAttribute]) else { continue }
+            let items: [AXUIElement]
+            if let vis = fields[0] as? [AXUIElement], !vis.isEmpty {
+                items = vis
+            } else if let all = fields[1] as? [AXUIElement] {
+                items = all
+            } else {
+                continue
+            }
             for ref in items.prefix(80) where seen.insert(ref).inserted {
                 try Task.checkCancellation()
                 guard let values = attributes(ref, nodeKeys),

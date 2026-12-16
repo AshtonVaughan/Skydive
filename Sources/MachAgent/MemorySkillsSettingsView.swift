@@ -57,17 +57,20 @@ package struct MemorySkillsSettingsCallbacks: Sendable {
     package var onDeleteInstruction: @MainActor @Sendable (String) -> Void
     package var onDeleteSkill: @MainActor @Sendable (String) -> Void
     package var onResetAll: @MainActor @Sendable () -> Void
+    package var onResetAllAsync: (@MainActor @Sendable () async throws -> Void)?
     package var onToggleChanged: @MainActor @Sendable (MemorySkillsToggle, Bool) -> Void
 
     package init(onAddInstruction: @escaping @MainActor @Sendable (SettingsMemoryItem) -> Void = { _ in },
                  onDeleteInstruction: @escaping @MainActor @Sendable (String) -> Void = { _ in },
                  onDeleteSkill: @escaping @MainActor @Sendable (String) -> Void = { _ in },
                  onResetAll: @escaping @MainActor @Sendable () -> Void = {},
+                 onResetAllAsync: (@MainActor @Sendable () async throws -> Void)? = nil,
                  onToggleChanged: @escaping @MainActor @Sendable (MemorySkillsToggle, Bool) -> Void = { _, _ in }) {
         self.onAddInstruction = onAddInstruction
         self.onDeleteInstruction = onDeleteInstruction
         self.onDeleteSkill = onDeleteSkill
         self.onResetAll = onResetAll
+        self.onResetAllAsync = onResetAllAsync
         self.onToggleChanged = onToggleChanged
     }
 }
@@ -84,6 +87,7 @@ package final class MemorySkillsViewModel: ObservableObject {
     @Published package var draftKey = ""
     @Published package var draftValue = ""
     @Published package private(set) var statusMessage: String?
+    @Published package private(set) var resetting = false
     package var callbacks: MemorySkillsSettingsCallbacks
 
     package init(instructions: [SettingsMemoryItem] = [], learnedSkills: [SettingsSkillItem] = [],
@@ -125,7 +129,7 @@ package final class MemorySkillsViewModel: ObservableObject {
             statusMessage = "Enter both a name and a value."
             return nil
         }
-        let item = SettingsMemoryItem(scope: scope, key: key, value: value)
+        let item = SettingsMemoryItem(id: key, scope: scope, key: key, value: value)
         if let index = instructions.firstIndex(where: { $0.scope == scope && $0.key.caseInsensitiveCompare(key) == .orderedSame }) {
             let replaced = instructions[index]
             instructions.remove(at: index)
@@ -150,6 +154,26 @@ package final class MemorySkillsViewModel: ObservableObject {
     }
 
     package func resetAll() {
+        guard !resetting else { return }
+        if let asyncReset = callbacks.onResetAllAsync {
+            resetting = true
+            statusMessage = nil
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                defer { self.resetting = false }
+                do {
+                    try await asyncReset()
+                    self.instructions.removeAll()
+                    self.learnedSkills.removeAll()
+                    self.draftKey = ""
+                    self.draftValue = ""
+                    self.statusMessage = "Memory and learned skills cleared ✓"
+                } catch {
+                    self.statusMessage = error.localizedDescription
+                }
+            }
+            return
+        }
         instructions.removeAll()
         learnedSkills.removeAll()
         draftKey = ""
@@ -173,7 +197,8 @@ package final class MemorySkillsViewModel: ObservableObject {
     }
 
     func binding(_ toggle: MemorySkillsToggle) -> Binding<Bool> {
-        Binding(get: { [unowned self] in value(of: toggle) }, set: { [unowned self] in setToggle(toggle, $0) })
+        Binding(get: { [weak self] in self?.value(of: toggle) ?? false },
+                set: { [weak self] in self?.setToggle(toggle, $0) })
     }
 
     private func store(_ toggle: MemorySkillsToggle, _ enabled: Bool) {
@@ -316,6 +341,7 @@ package struct MemorySkillsSettingsView: View {
                 Spacer()
                 Button("Reset All Memory & Learned Skills", role: .destructive) { confirmingReset = true }
                     .tint(.red)
+                    .disabled(viewModel.resetting)
             }
         }
     }

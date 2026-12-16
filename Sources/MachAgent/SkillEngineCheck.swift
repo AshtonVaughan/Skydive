@@ -127,17 +127,17 @@ package enum SkillEngineCheck {
         }
         let initial = matches(loaded)
         guard loaded.learnedPlaybooks().map(\.id) == [skill.id], initial.map({ $0.playbook.id }) == [base.id, skill.id],
-              initial.last?.score == 50,
-              loaded.match(goal: "", bundleID: nil, appName: "VS Code", windowTitle: nil).first?.score == 35,
+              initial.last?.score == 30,
+              loaded.match(goal: "", bundleID: nil, appName: "VS Code", windowTitle: nil).first?.score == 15,
               loaded.match(goal: "", bundleID: nil, appName: nil, windowTitle: "main.swift — Visual Studio Code").first?.score == 15,
-              loaded.match(goal: "command palette", bundleID: nil, appName: nil, windowTitle: nil).first?.score == 10
+              loaded.match(goal: "command palette", bundleID: nil, appName: nil, windowTitle: nil).first?.score == 25
         else { throw Failure("Reloaded triggers or base match weights failed.") }
         loaded.recordOutcome(skillID: skill.id, succeeded: true)
-        guard let winner = matches(loaded).first, winner.playbook.id == skill.id, winner.score == 51 else {
+        guard let winner = matches(loaded).first, winner.playbook.id == skill.id, winner.score == 31 else {
             throw Failure("A successful recipe did not outrank an equally relevant built-in.")
         }
         for _ in 0..<2 { loaded.recordOutcome(skillID: skill.id, succeeded: false) }
-        guard matches(loaded).first(where: { $0.playbook.id == skill.id })?.score == 47 else {
+        guard matches(loaded).first(where: { $0.playbook.id == skill.id })?.score == 27 else {
             throw Failure("Two failures should each subtract two points.")
         }
         loaded.recordOutcome(skillID: skill.id, succeeded: false)
@@ -146,7 +146,7 @@ package enum SkillEngineCheck {
         let demoted = matches(restored)
         guard let record = restored.learnedPlaybooks().first, record.successCount == 1, record.failureCount == 3,
               record.lastUsed != nil, demoted.first?.playbook.id == base.id,
-              (demoted.first(where: { $0.playbook.id == skill.id })?.score ?? 0) < 45 else {
+              (demoted.first(where: { $0.playbook.id == skill.id })?.score ?? 0) < 25 else {
             throw Failure("Repeated failures did not demote the recipe or persist its outcomes.")
         }
         let manager = FileManager.default

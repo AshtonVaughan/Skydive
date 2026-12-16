@@ -28,8 +28,8 @@ final class SkydiveSettingsWindow: NSWindowController, NSWindowDelegate, NSToolb
 
         var height: CGFloat {
             switch self {
-            case .permissions: 422
-            case .controls: 506
+            case .permissions: 458
+            case .controls: 542
             case .memory: 358
             case .skills: 540
             case .models: 312
@@ -45,6 +45,7 @@ final class SkydiveSettingsWindow: NSWindowController, NSWindowDelegate, NSToolb
     private let skillEngine: SkillEngine?
     private let resetMemory: @MainActor () async throws -> Void
     private var selected: Pane = .permissions
+    private var skillsViewModel: MemorySkillsViewModel?
 
     init(store: AppSettingsStore, helper: HoloHelper, memoryStore: MemoryStore? = nil,
          skillEngine: SkillEngine? = nil, forceLocalOnly: Bool = false,
@@ -56,9 +57,10 @@ final class SkydiveSettingsWindow: NSWindowController, NSWindowDelegate, NSToolb
         self.skillEngine = skillEngine
         self.resetMemory = resetMemory
         let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 568, height: Pane.permissions.height),
-                              styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: true)
+                              styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: true)
         super.init(window: window)
         window.title = "Skydive Settings"
+        window.minSize = CGSize(width: 520, height: 300)
         window.isReleasedWhenClosed = false
         window.isRestorable = false
         window.tabbingMode = .disallowed
@@ -87,6 +89,7 @@ final class SkydiveSettingsWindow: NSWindowController, NSWindowDelegate, NSToolb
 
     func windowWillClose(_ notification: Notification) {
         window?.contentView = nil
+        skillsViewModel = nil
         ScreenCapturePipeline.overlayWindowsDidChange()
         onClose?()
     }
@@ -122,10 +125,16 @@ final class SkydiveSettingsWindow: NSWindowController, NSWindowDelegate, NSToolb
 
     private func loadPane() {
         guard let window else { return }
+        if selected == .skills {
+            skillsViewModel = makeSkillsViewModel()
+        } else {
+            skillsViewModel = nil
+        }
         let host = NSHostingView(rootView: contents)
         host.sizingOptions = []
         var frame = window.frame
-        let height = window.frameRect(forContentRect: CGRect(x: 0, y: 0, width: 568, height: selected.height)).height
+        let contentWidth = max(568, frame.width)
+        let height = window.frameRect(forContentRect: CGRect(x: 0, y: 0, width: contentWidth, height: selected.height)).height
         frame.origin.y = frame.maxY - height
         frame.size.height = height
         window.contentView = host
@@ -138,7 +147,7 @@ final class SkydiveSettingsWindow: NSWindowController, NSWindowDelegate, NSToolb
         case .permissions: PermissionSettings()
         case .controls: ControlSettings(store: store, forceLocalOnly: forceLocalOnly)
         case .memory: MemorySettings(store: store, reset: resetMemory)
-        case .skills: MemorySkillsSettingsView(viewModel: makeSkillsViewModel())
+        case .skills: MemorySkillsSettingsView(viewModel: skillsViewModel ?? makeSkillsViewModel())
         case .models: ModelSettings(store: store, helper: helper)
         }
     }
@@ -162,8 +171,9 @@ final class SkydiveSettingsWindow: NSWindowController, NSWindowDelegate, NSToolb
             onDeleteSkill: { [weak self] id in
                 try? self?.skillEngine?.deleteLearned(id: id)
             },
-            onResetAll: { [weak self] in
-                Task { @MainActor in try? await self?.resetMemory() }
+            onResetAllAsync: { [weak self] in
+                guard let self else { return }
+                try await self.resetMemory()
             },
             onToggleChanged: { [weak self] toggle, enabled in
                 guard let self else { return }
@@ -257,11 +267,16 @@ private struct PermissionSettings: View {
     }
 
     @State private var states = Self.currentPermissions()
+    @State private var dictationAvailable = Self.checkDictationAvailable()
     @State private var requesting = false
     @State private var issue: String?
 
     private static func currentPermissions() -> [Permission: AccessState] {
         Dictionary(uniqueKeysWithValues: Permission.allCases.map { ($0, $0.accessState) })
+    }
+
+    private static func checkDictationAvailable() -> Bool {
+        SFSpeechRecognizer()?.isAvailable == true
     }
 
     var body: some View {
@@ -279,6 +294,25 @@ private struct PermissionSettings: View {
             Section {
                 permission(.microphone)
                 permission(.speech)
+                if states[.speech] == .allowed && !dictationAvailable {
+                    HStack(spacing: 12) {
+                        Image(systemName: "keyboard").frame(width: 20).foregroundStyle(.orange)
+                            .accessibilityHidden(true)
+                        SettingStatus(text: "Enable Dictation in Keyboard Settings", granted: false)
+                        Spacer()
+                        Button("Open Keyboard Settings") {
+                            issue = nil
+                            let urls = [
+                                "x-apple.systempreferences:com.apple.Keyboard-Settings.extension",
+                                "x-apple.systempreferences:com.apple.preference.keyboard"
+                            ].compactMap(URL.init(string:))
+                            if !urls.contains(where: { NSWorkspace.shared.open($0) }) {
+                                issue = "Open Keyboard in System Settings and turn on Dictation."
+                            }
+                        }
+                    }
+                    .frame(minHeight: 30)
+                }
             } header: {
                 Text("Voice input")
             } footer: {
@@ -299,6 +333,8 @@ private struct PermissionSettings: View {
     private func refresh() {
         let latest = Self.currentPermissions()
         if latest != states { states = latest }
+        let available = Self.checkDictationAvailable()
+        if available != dictationAvailable { dictationAvailable = available }
     }
 
     private func permission(_ item: Permission) -> some View {
@@ -398,11 +434,13 @@ private struct ControlSettings: View {
                 .pickerStyle(.segmented)
                 .disabled(offline)
                 .help("Fast answers directly. Deep gives DeepSeek Flash more time to think.")
-                Picker("Action speed", selection: $store.settings.cursorSpeed) {
+                Picker("Cursor speed", selection: $store.settings.cursorSpeed) {
                     ForEach(CursorSpeed.allCases, id: \.self) { speed in
                         Text("\(speed.rawValue.capitalized) · \(Int((speed.glideDuration * 1000).rounded())) ms").tag(speed)
                     }
                 }
+                Toggle("Spoken replies", isOn: $store.settings.voiceRepliesEnabled)
+                    .help("Speak short replies aloud using a local macOS voice when the microphone is off.")
                 Toggle("Keep Focus in Skydive", isOn: $store.settings.keepFocus)
                     .help("Return the insertion point to the capsule after each task.")
                 Toggle("Local-Only Mode", isOn: localRequired ? .constant(true) : $store.settings.localOnly)
@@ -415,7 +453,7 @@ private struct ControlSettings: View {
             .toggleStyle(.switch)
             Section("Keyboard shortcuts") {
                 shortcut("Toggle capsule", "⌃Space")
-                shortcut("Toggle voice", "⌘D")
+                shortcut("Toggle voice", "⌃⌥D")
                 shortcut("Hard stop", "Esc ×2")
             }
             if let error = store.saveError { Text(error).foregroundStyle(.red) }
@@ -435,6 +473,7 @@ private struct ControlSettings: View {
 private struct MemorySettings: View {
     @ObservedObject var store: AppSettingsStore
     let reset: @MainActor () async throws -> Void
+    @State private var confirmingReset = false
     @State private var resetting = false
     @State private var result: String?
 
@@ -462,23 +501,13 @@ private struct MemorySettings: View {
             Section("Memory") {
                 HStack {
                     VStack(alignment: .leading, spacing: 4) {
-                        Text(result ?? "Learned actions")
-                        Text("Clear past actions and the active session. Settings stay the same.")
+                        Text(result ?? "Session, memory & learned skills")
+                        Text("Clears conversation history, standing instructions, experience cache, and learned playbooks. Settings stay the same.")
                             .font(.callout).foregroundStyle(.secondary)
                     }
                     Spacer()
                     Button("Reset Memory", role: .destructive) {
-                        resetting = true
-                        result = nil
-                        Task {
-                            defer { resetting = false }
-                            do {
-                                try await reset()
-                                result = "Memory cleared ✓"
-                            } catch {
-                                result = error.localizedDescription
-                            }
-                        }
+                        confirmingReset = true
                     }
                     .disabled(resetting)
                 }
@@ -486,6 +515,24 @@ private struct MemorySettings: View {
             if let error = store.saveError { Text(error).foregroundStyle(.red) }
         }
         .formStyle(.grouped)
+        .confirmationDialog("Reset all memory and learned skills?", isPresented: $confirmingReset) {
+            Button("Reset Memory", role: .destructive) {
+                resetting = true
+                result = nil
+                Task {
+                    defer { resetting = false }
+                    do {
+                        try await reset()
+                        result = "Memory cleared ✓"
+                    } catch {
+                        result = error.localizedDescription
+                    }
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Conversation history, standing instructions, experience cache, and learned playbooks will be removed. Settings stay the same.")
+        }
     }
 }
 
@@ -512,7 +559,8 @@ private struct ModelSettings: View {
                     }
                 }
                 HStack(spacing: 12) {
-                    KeyEntry(text: $key, placeholder: configured == true ? "Enter a replacement key" : "Enter your API key")
+                    KeyEntry(text: $key, placeholder: configured == true ? "Enter a replacement key" : "Enter your API key",
+                             onSubmit: save)
                         .disabled(saving)
                     Button("Save to Keychain", action: save)
                         .disabled(saving || key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
@@ -583,17 +631,30 @@ private struct ModelSettings: View {
 private struct KeyEntry: NSViewRepresentable {
     @Binding var text: String
     let placeholder: String
+    var onSubmit: () -> Void = {}
 
     final class Coordinator: NSObject, NSTextFieldDelegate {
         var value: Binding<String>
-        init(_ value: Binding<String>) { self.value = value }
+        var onSubmit: () -> Void
+        init(_ value: Binding<String>, onSubmit: @escaping () -> Void) {
+            self.value = value
+            self.onSubmit = onSubmit
+        }
 
         func controlTextDidChange(_ notification: Notification) {
             if let field = notification.object as? NSSecureTextField { value.wrappedValue = field.stringValue }
         }
+
+        func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+            if commandSelector == #selector(NSResponder.insertNewline(_:)) {
+                onSubmit()
+                return true
+            }
+            return false
+        }
     }
 
-    func makeCoordinator() -> Coordinator { Coordinator($text) }
+    func makeCoordinator() -> Coordinator { Coordinator($text, onSubmit: onSubmit) }
 
     func makeNSView(context: Context) -> NSSecureTextField {
         let field = NSSecureTextField()
@@ -605,6 +666,7 @@ private struct KeyEntry: NSViewRepresentable {
     }
 
     func updateNSView(_ field: NSSecureTextField, context: Context) {
+        context.coordinator.onSubmit = onSubmit
         field.placeholderString = placeholder
         field.isEnabled = context.environment.isEnabled
         if field.stringValue != text { field.stringValue = text }

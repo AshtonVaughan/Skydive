@@ -6,7 +6,7 @@ import Speech
 import Synchronization
 
 /// One local recognizer at a time. Live input is full duplex: it endpoints each
-/// utterance on ~480 ms of trailing silence, then immediately starts a fresh
+/// utterance on ~1150 ms of trailing silence, then immediately starts a fresh
 /// recognition task (also before the recognizer's ~1 minute request limit), so
 /// voice mode stays alive across long sessions. File input needs no
 /// microphone permission.
@@ -33,16 +33,16 @@ public final class SpeechEngine: Sendable {
 
     deinit { stop() }
 
-    fileprivate static let phrases = ["stop", "wait", "cancel", "halt", "abort", "hold on"]
+    fileprivate static let phrases = ["stop", "cancel", "abort", "halt", "stop skydive", "cancel that"]
+    private static let exactInterruptions: Set<String> = [
+        "stop", "cancel", "abort", "halt", "stop skydive", "cancel that"
+    ]
 
     public static func isInterruption(_ text: String) -> Bool {
-        var hold = false
-        for word in text.lowercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber }) {
-            if hold && word == "on" { return true }
-            if phrases.dropLast().contains(where: { $0 == word }) { return true }
-            hold = word == "hold"
-        }
-        return false
+        let normalized = text.lowercased()
+            .split(whereSeparator: { !$0.isLetter && !$0.isNumber })
+            .joined(separator: " ")
+        return exactInterruptions.contains(normalized)
     }
 
     /// Returns once the audio graph is running. Partial and final text callbacks
@@ -59,8 +59,11 @@ public final class SpeechEngine: Sendable {
                       onFinal: @escaping @Sendable (String) -> Void,
                       onError: @escaping @Sendable (Error) -> Void,
                       onAudioLevel: (@Sendable (Float) -> Void)?) async throws {
-        let session = SpeechSession(onAbort: onAbort, onInterrupt: onInterrupt, onLevel: onAudioLevel,
-                                    onPartial: onPartial, onFinal: onFinal, onError: onError)
+        let session = SpeechSession(
+            onAbort: onAbort, onInterrupt: onInterrupt, onLevel: onAudioLevel,
+            onPartial: onPartial, onFinal: onFinal, onError: onError,
+            onTerminate: { [weak self] ended in self?.clearIfCurrent(ended) }
+        )
         try await begin(session, file: nil, chunkMs: 20)
     }
 
@@ -77,7 +80,8 @@ public final class SpeechEngine: Sendable {
         let session = SpeechSession(
             onAbort: onAbort, onInterrupt: onInterrupt, onLevel: nil, onPartial: onPartial,
             onFinal: { text in onFinal(text); completion.finish() },
-            onError: { completion.finish(throwing: $0) }
+            onError: { completion.finish(throwing: $0) },
+            onTerminate: { [weak self] ended in self?.clearIfCurrent(ended) }
         )
         try await begin(session, file: file, chunkMs: chunkMs)
         defer { release(session) }
@@ -93,8 +97,12 @@ public final class SpeechEngine: Sendable {
         session?.stop()
     }
 
-    private func release(_ session: SpeechSession) {
+    private func clearIfCurrent(_ session: SpeechSession) {
         current.withLock { if $0 === session { $0 = nil } }
+    }
+
+    private func release(_ session: SpeechSession) {
+        clearIfCurrent(session)
         session.stop()
     }
 
@@ -158,15 +166,16 @@ private final class SpeechSession: @unchecked Sendable {
     private let onPartial: @Sendable (String) -> Void
     private let onFinal: @Sendable (String) -> Void
     private let onError: @Sendable (Error) -> Void
+    private let onTerminate: (@Sendable (SpeechSession) -> Void)?
     /// Levels go to their own queue so a slow HUD never delays transcripts.
     private let levels = DispatchQueue(label: "Mach.speech.levels", qos: .userInteractive)
 
     // Endpointing. Speech must be followed by this much trailing silence, and
     // the transcript must have settled, before an utterance is finalized.
-    private static let endSilenceMs = 480
-    private static let settleMs = 160.0
+    private static let endSilenceMs = 1150
+    private static let settleMs = 350.0
     /// Fallback when the room never gets quiet enough: transcript unchanged this long.
-    private static let stableFallbackMs = 1600.0
+    private static let stableFallbackMs = 2600.0
     /// Recognition requests are rolled over well before the ~1 minute limit.
     private static let segmentLimitMs = 50_000.0
     /// Consecutive recognizer failures tolerated before live listening gives up.
@@ -177,6 +186,7 @@ private final class SpeechSession: @unchecked Sendable {
     private var task: SFSpeechRecognitionTask?
     private var request: SFSpeechAudioBufferRecognitionRequest?
     private var audio: AVAudioEngine?
+    private var configObserver: NSObjectProtocol?
     private var timer: DispatchSourceTimer?
     private var streamingFile = false
     private var segment = 0
@@ -195,13 +205,15 @@ private final class SpeechSession: @unchecked Sendable {
     init(onAbort: @escaping @Sendable () -> Void, onInterrupt: @escaping @Sendable (Double) -> Void,
          onLevel: (@Sendable (Float) -> Void)?,
          onPartial: @escaping @Sendable (String) -> Void, onFinal: @escaping @Sendable (String) -> Void,
-         onError: @escaping @Sendable (Error) -> Void) {
+         onError: @escaping @Sendable (Error) -> Void,
+         onTerminate: (@Sendable (SpeechSession) -> Void)? = nil) {
         self.onAbort = onAbort
         self.onInterrupt = onInterrupt
         self.onLevel = onLevel
         self.onPartial = onPartial
         self.onFinal = onFinal
         self.onError = onError
+        self.onTerminate = onTerminate
         work.setSpecific(key: workKey, value: ())
     }
 
@@ -225,31 +237,90 @@ private final class SpeechSession: @unchecked Sendable {
                 pump.schedule(deadline: .now(), repeating: .milliseconds(chunkMs))
                 pump.setEventHandler { [weak self] in self?.readFile(file, frames: frames) }
             } else {
-                let engine = AVAudioEngine()
-                let input = engine.inputNode
-                let format = input.outputFormat(forBus: 0)
-                guard format.channelCount > 0, format.commonFormat == .pcmFormatFloat32,
-                      !format.isInterleaved else { throw SpeechFailure.noInput }
-                let frames = try Self.frameCount(format.sampleRate, chunkMs)
-                let ring = try AudioRing(rate: format.sampleRate, frames: Int(frames))
-                // AVAudioNode.installTap clamps its interval to 100–400 ms.
-                // A render sink taps the input directly, preserving 20 ms chunks.
-                let sink = AVAudioSinkNode { _, count, buffers in
-                    ring.write(buffers.pointee.mBuffers, count: Int(count))
-                    return noErr
-                }
-                engine.attach(sink)
-                engine.connect(input, to: sink, format: format)
-                engine.prepare()
-                try engine.start()
-                audio = engine
-                pump = DispatchSource.makeTimerSource(queue: work)
-                pump.schedule(deadline: .now(), repeating: .milliseconds(5), leeway: .milliseconds(1))
-                pump.setEventHandler { [weak self] in self?.readMicrophone(ring) }
+                pump = try setupMicrophoneGraph()
             }
             beginSegment()
             timer = pump
             pump.resume()
+        }
+    }
+
+    private static func hasValidFormat(_ format: AVAudioFormat) -> Bool {
+        format.sampleRate.isFinite && format.sampleRate > 0
+            && format.channelCount > 0 && format.channelCount <= 64
+    }
+
+    private func teardownMicrophoneGraph() {
+        if let observer = configObserver {
+            NotificationCenter.default.removeObserver(observer)
+            configObserver = nil
+        }
+        audio?.stop()
+        audio = nil
+    }
+
+    private func setupMicrophoneGraph() throws -> DispatchSourceTimer {
+        teardownMicrophoneGraph()
+        let engine = AVAudioEngine()
+        let input = engine.inputNode
+        let inputFormat = input.inputFormat(forBus: 0)
+        let outputFormat = input.outputFormat(forBus: 0)
+        guard Self.hasValidFormat(inputFormat) else { throw SpeechFailure.noInput }
+
+        let connectFormat: AVAudioFormat?
+        let sampleRate: Double
+        if Self.hasValidFormat(outputFormat),
+           outputFormat.commonFormat == .pcmFormatFloat32,
+           !outputFormat.isInterleaved {
+            connectFormat = outputFormat
+            sampleRate = outputFormat.sampleRate
+        } else if Self.hasValidFormat(outputFormat),
+                  inputFormat.commonFormat == .pcmFormatFloat32,
+                  !inputFormat.isInterleaved {
+            connectFormat = nil
+            sampleRate = inputFormat.sampleRate
+        } else {
+            throw SpeechFailure.noInput
+        }
+
+        let frames = try Self.frameCount(sampleRate, chunkMs)
+        let ring = try AudioRing(rate: sampleRate, frames: Int(frames))
+        // AVAudioNode.installTap clamps its interval to 100–400 ms.
+        // A render sink taps the input directly, preserving 20 ms chunks.
+        let sink = AVAudioSinkNode { _, count, buffers in
+            ring.write(buffers, count: Int(count))
+            return noErr
+        }
+        engine.attach(sink)
+        engine.connect(input, to: sink, format: connectFormat)
+        engine.prepare()
+        try engine.start()
+        audio = engine
+        configObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: engine,
+            queue: nil
+        ) { [weak self] _ in
+            self?.work.async { [weak self] in
+                self?.handleAudioConfigurationChange()
+            }
+        }
+        let pump = DispatchSource.makeTimerSource(queue: work)
+        pump.schedule(deadline: .now(), repeating: .milliseconds(5), leeway: .milliseconds(1))
+        pump.setEventHandler { [weak self] in self?.readMicrophone(ring) }
+        return pump
+    }
+
+    private func handleAudioConfigurationChange() {
+        guard !stopped, !streamingFile else { return }
+        timer?.cancel()
+        timer = nil
+        do {
+            let pump = try setupMicrophoneGraph()
+            timer = pump
+            pump.resume()
+        } catch {
+            terminate(error)
         }
     }
 
@@ -293,15 +364,18 @@ private final class SpeechSession: @unchecked Sendable {
             guard !stopped else { return }
         }
         if let error, !final {
+            if Self.isDictationDisabledError(error) || recognizer?.isAvailable == false {
+                terminate(SpeechFailure.dictationDisabled)
+                return
+            }
             guard !streamingFile else { terminate(error); return }
-            // Live listening survives recognizer hiccups: keep what was heard,
-            // then start a fresh request. Silence timeouts are routine.
+            // Live listening survives routine silence timeouts and transient
+            // recognizer hiccups, without falsely delivering partials as final.
             let ns = error as NSError
             let silent = ns.domain == "kAFAssistantErrorDomain" && ns.code == 1110
                 && MachClock.elapsedMs(since: startedNs) > 1000
             if !silent { restarts += 1 }
             guard restarts <= Self.maxRestarts else { terminate(error); return }
-            deliverFinal(transcript)
             beginSegment()
         } else if final {
             if streamingFile {
@@ -323,6 +397,20 @@ private final class SpeechSession: @unchecked Sendable {
                 if !cancelled.load(ordering: .acquiring) { onPartial(text) }
             }
         }
+    }
+
+    private static func isDictationDisabledError(_ error: Error) -> Bool {
+        let ns = error as NSError
+        if ns.domain == "kAFAssistantErrorDomain", [1101, 1107, 203, 1700].contains(ns.code) {
+            return true
+        }
+        if ns.localizedDescription.localizedCaseInsensitiveContains("dictation") {
+            return true
+        }
+        if let reason = ns.localizedFailureReason, reason.localizedCaseInsensitiveContains("dictation") {
+            return true
+        }
+        return false
     }
 
     private func deliverFinal(_ text: String) {
@@ -347,14 +435,14 @@ private final class SpeechSession: @unchecked Sendable {
                 let voiced = rms > max(0.006, noiseFloor * 3)
                 if voiced {
                     voicedRun += 1
-                    if voicedRun >= 2 { silenceMs = 0 }
+                    silenceMs = 0
                     noiseFloor += (rms - noiseFloor) * 0.0005
                 } else {
                     voicedRun = 0
                     silenceMs += chunkMs
                     noiseFloor += (rms - noiseFloor) * (rms < noiseFloor ? 0.2 : 0.02)
                 }
-                noiseFloor = min(max(noiseFloor, 0.0005), 0.05)
+                noiseFloor = min(max(noiseFloor, 0.0005), 0.018)
                 let stableMs = MachClock.elapsedMs(since: changedNs)
                 let endpoint = !transcript.isEmpty
                     && ((silenceMs >= Self.endSilenceMs && stableMs >= Self.settleMs)
@@ -437,7 +525,7 @@ private final class SpeechSession: @unchecked Sendable {
         if DispatchQueue.getSpecific(key: workKey) != nil {
             terminate(CancellationError())
         } else {
-            work.sync { terminate(CancellationError()) }
+            work.async { [self] in terminate(CancellationError()) }
         }
     }
 
@@ -447,13 +535,13 @@ private final class SpeechSession: @unchecked Sendable {
         if error != nil { cancelled.store(true, ordering: .releasing) }
         timer?.cancel()
         timer = nil
-        audio?.stop()
-        audio = nil
+        teardownMicrophoneGraph()
         if finishingNs == nil { request?.endAudio() }
         if error != nil { task?.cancel() }
         task = nil
         request = nil
         recognizer = nil
+        onTerminate?(self)
         if let onLevel, level > 0 {
             level = 0
             levels.async { onLevel(0) }
@@ -488,10 +576,13 @@ private final class AudioRing: @unchecked Sendable {
 
     deinit { samples.deallocate() }
 
-    func write(_ input: AudioBuffer, count: Int) {
+    func write(_ bufferList: UnsafePointer<AudioBufferList>, count: Int) {
+        guard count > 0, count <= capacity, bufferList.pointee.mNumberBuffers >= 1 else { return }
+        let input = bufferList.pointee.mBuffers
         let cursor = produced.load(ordering: .relaxed)
-        guard let raw = input.mData, count * MemoryLayout<Float>.stride <= input.mDataByteSize,
-              cursor - consumed.load(ordering: .acquiring) + count <= capacity else {
+        guard let raw = input.mData, count * MemoryLayout<Float>.stride <= input.mDataByteSize else { return }
+        if cursor - consumed.load(ordering: .acquiring) + count > capacity {
+            // Signal consumer to drop oldest backlog rather than killing the live session.
             overrun.store(true, ordering: .releasing)
             return
         }
@@ -504,8 +595,15 @@ private final class AudioRing: @unchecked Sendable {
     }
 
     func read() throws -> AVAudioPCMBuffer? {
-        guard !overrun.load(ordering: .acquiring) else { throw SpeechFailure.overrun }
-        let cursor = consumed.load(ordering: .relaxed)
+        var cursor = consumed.load(ordering: .relaxed)
+        if overrun.exchange(false, ordering: .acquiringAndReleasing) {
+            // Drop oldest unread chunks cleanly on the consumer side and keep listening.
+            let latest = produced.load(ordering: .acquiring)
+            let aligned = max(cursor, (latest / frames) * frames)
+            let keepOne = aligned >= frames && aligned - frames >= cursor ? aligned - frames : aligned
+            consumed.store(keepOne, ordering: .releasing)
+            cursor = keepOne
+        }
         guard produced.load(ordering: .acquiring) - cursor >= frames else { return nil }
         guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frames)),
               let channel = buffer.floatChannelData?[0] else { throw SpeechFailure.noInput }
@@ -519,13 +617,14 @@ private final class AudioRing: @unchecked Sendable {
 
 private enum SpeechFailure: LocalizedError {
     case metadata(String), permission(String), unavailable(String)
-    case busy, invalidFile, noInput, noSpeech, timeout, overrun
+    case dictationDisabled, busy, invalidFile, noInput, noSpeech, timeout, overrun
 
     var errorDescription: String? {
         switch self {
         case .metadata(let key): return "The executable needs a nonempty \(key) in its Info.plist."
         case .permission(let service): return "Enable \(service) in System Settings → Privacy & Security."
         case .unavailable(let locale): return "On-device recognition unavailable for \(locale). Check Dictation language assets."
+        case .dictationDisabled: return "Dictation is disabled in macOS System Settings → Keyboard → Dictation."
         case .busy: return "Stop the current speech session before starting another."
         case .invalidFile: return "Expected a nonempty local audio file and a chunk size between 1 and 1000 ms."
         case .noInput: return "No usable microphone input. Check the selected input device."

@@ -85,8 +85,8 @@ route, assist and voice keep experience in memory by default. --persist-experien
 writes verified click records, prompts and titles to ~/.cache/project-mach/experience.json.
 The capsule starts in Collaborate and remembers your mode. Teach only guides.
 Observe watches locally. Control, Collaborate and Execute may act. Cmd+, opens Settings.
-Control+Space toggles the HUD. Cmd+D toggles voice. Stop or hiding the HUD cancels the task.
-Choose a mode, model speed and action speed in the menu bar. Live goals yield for 1500 ms
+Control+Space toggles the HUD. Control+Option+D toggles voice. Stop or hiding the HUD cancels the task.
+Choose a mode, model speed and cursor speed in the menu bar. Live goals yield for 1500 ms
 of physical idle by default. Say or type "continue" to request an earlier target check.
 overlay-demo shows the capsule, orb and annotations without sending input.
 stability measures the main display for 30 seconds at up to 60 fps by default.

@@ -26,6 +26,20 @@ package struct AppSettings: Codable, Equatable, Sendable {
     package var ambientTimelineEnabled = true
     package var readOnlyNativeToolsEnabled = true
     package var autoSkillDistillationEnabled = true
+    package var voiceRepliesEnabled = true
+
+    private enum CodingKeys: String, CodingKey {
+        case mode
+        case modelSpeed
+        case cursorSpeed
+        case localOnly
+        case keepFocus
+        case customInstructions
+        case ambientTimelineEnabled
+        case readOnlyNativeToolsEnabled
+        case autoSkillDistillationEnabled
+        case voiceRepliesEnabled
+    }
 
     package init() {}
 
@@ -41,6 +55,23 @@ package struct AppSettings: Codable, Equatable, Sendable {
         ambientTimelineEnabled = try values.decodeIfPresent(Bool.self, forKey: .ambientTimelineEnabled) ?? ambientTimelineEnabled
         readOnlyNativeToolsEnabled = try values.decodeIfPresent(Bool.self, forKey: .readOnlyNativeToolsEnabled) ?? readOnlyNativeToolsEnabled
         autoSkillDistillationEnabled = try values.decodeIfPresent(Bool.self, forKey: .autoSkillDistillationEnabled) ?? autoSkillDistillationEnabled
+        voiceRepliesEnabled = try values.decodeIfPresent(Bool.self, forKey: .voiceRepliesEnabled) ?? voiceRepliesEnabled
+    }
+
+    package func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(mode, forKey: .mode)
+        try container.encode(modelSpeed, forKey: .modelSpeed)
+        try container.encode(cursorSpeed, forKey: .cursorSpeed)
+        try container.encode(localOnly, forKey: .localOnly)
+        try container.encode(keepFocus, forKey: .keepFocus)
+        try container.encode(customInstructions, forKey: .customInstructions)
+        try container.encode(ambientTimelineEnabled, forKey: .ambientTimelineEnabled)
+        try container.encode(readOnlyNativeToolsEnabled, forKey: .readOnlyNativeToolsEnabled)
+        try container.encode(autoSkillDistillationEnabled, forKey: .autoSkillDistillationEnabled)
+        if !voiceRepliesEnabled {
+            try container.encode(voiceRepliesEnabled, forKey: .voiceRepliesEnabled)
+        }
     }
 }
 

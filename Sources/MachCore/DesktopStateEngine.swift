@@ -284,8 +284,8 @@ public enum DesktopStateEngine {
             // to the actual same-process mouse receiver at the sheet center.
             if let frame, !sameBounds(frame, rect) {
                 guard sheet, rect.contains(frame), entry[kCGWindowAlpha] as? Double != 0 else { continue }
-                let hit = CGPoint(x: frame.midX, y: CGDisplayBounds(CGMainDisplayID()).height - frame.midY)
-                guard NSWindow.windowNumber(at: hit, belowWindowWithWindowNumber: 0) == Int(id) else { continue }
+                let center = CGPoint(x: frame.midX, y: frame.midY)
+                guard TopmostWindowGuard.topmostWindowID(at: center, in: windows) == id else { continue }
             }
             return (id, rect, entry[kCGWindowName] as? String ?? "")
         }

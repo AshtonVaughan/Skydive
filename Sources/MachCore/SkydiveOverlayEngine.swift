@@ -47,6 +47,16 @@ private final class GuideCloseButton: NSButton {
 }
 
 @MainActor
+private final class GuideActionButton: NSButton {
+    var onClick: (() -> Void)?
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    @objc func invokeAction() {
+        onClick?()
+    }
+}
+
+@MainActor
 private struct GuideMark {
     enum Kind { case outline, shaft, head, region }
 
@@ -126,7 +136,20 @@ public final class SkydiveOverlayEngine: NSObject {
     public var onDismiss: ((String) -> Void)?
 
     private static func color(named name: String) -> NSColor? {
-        switch name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        let cleaned = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !cleaned.isEmpty else { return nil }
+        if cleaned.hasPrefix("#") {
+            return hexColor(cleaned)
+        }
+        let parts = cleaned.split(whereSeparator: \.isWhitespace).map(String.init)
+        if parts.count == 2, let base = baseColor(named: parts[1]) {
+            return applyShade(parts[0], to: base) ?? base
+        }
+        return baseColor(named: cleaned)
+    }
+
+    private static func baseColor(named name: String) -> NSColor? {
+        switch name {
         case "white": .white
         case "green": green
         case "blue": .systemBlue
@@ -136,10 +159,76 @@ public final class SkydiveOverlayEngine: NSObject {
         case "red": .systemRed
         case "pink": .systemPink
         case "purple": .systemPurple
+        case "orange": .systemOrange
+        case "teal": .systemTeal
+        case "indigo": .systemIndigo
+        case "mint": .systemMint
+        case "violet": NSColor(srgbRed: 0.56, green: 0.27, blue: 0.96, alpha: 1)
+        case "magenta": NSColor(srgbRed: 0.92, green: 0.16, blue: 0.68, alpha: 1)
+        case "brown": .systemBrown
+        case "gray", "grey": .systemGray
+        case "gold", "golden": NSColor(srgbRed: 0.95, green: 0.77, blue: 0.19, alpha: 1)
         case "dark": NSColor(srgbRed: 0.10, green: 0.12, blue: 0.16, alpha: 1)
+        case "light": NSColor(srgbRed: 0.94, green: 0.95, blue: 0.97, alpha: 1)
         case "black": .black
+        case "navy": NSColor(srgbRed: 0.08, green: 0.16, blue: 0.42, alpha: 1)
+        case "lavender": NSColor(srgbRed: 0.72, green: 0.62, blue: 0.96, alpha: 1)
+        case "lime": NSColor(srgbRed: 0.52, green: 0.88, blue: 0.18, alpha: 1)
+        case "turquoise", "aqua": NSColor(srgbRed: 0.18, green: 0.82, blue: 0.78, alpha: 1)
+        case "coral": NSColor(srgbRed: 1.0, green: 0.46, blue: 0.36, alpha: 1)
+        case "crimson": NSColor(srgbRed: 0.82, green: 0.08, blue: 0.22, alpha: 1)
+        case "silver": NSColor(srgbRed: 0.76, green: 0.78, blue: 0.82, alpha: 1)
+        case "beige": NSColor(srgbRed: 0.92, green: 0.87, blue: 0.76, alpha: 1)
+        case "maroon": NSColor(srgbRed: 0.50, green: 0.08, blue: 0.14, alpha: 1)
+        case "olive": NSColor(srgbRed: 0.46, green: 0.52, blue: 0.14, alpha: 1)
         default: nil
         }
+    }
+
+    private static func applyShade(_ shade: String, to base: NSColor) -> NSColor? {
+        guard let rgb = base.usingColorSpace(.sRGB) else { return nil }
+        let r = rgb.redComponent, g = rgb.greenComponent, b = rgb.blueComponent
+        func mix(_ target: CGFloat, _ amount: CGFloat) -> NSColor {
+            NSColor(srgbRed: r + (target - r) * amount,
+                    green: g + (target - g) * amount,
+                    blue: b + (target - b) * amount, alpha: 1)
+        }
+        switch shade {
+        case "dark", "deep": return mix(0, 0.38)
+        case "light", "pale", "pastel", "baby": return mix(1, 0.42)
+        case "bright", "neon", "hot":
+            return NSColor(srgbRed: min(1, r * 1.15), green: min(1, g * 1.15), blue: min(1, b * 1.15), alpha: 1)
+        case "sky": return mix(1, 0.30)
+        case "royal": return mix(0, 0.22)
+        default: return nil
+        }
+    }
+
+    private static func hexColor(_ hexString: String) -> NSColor? {
+        let raw = String(hexString.dropFirst())
+        let expanded: String
+        switch raw.count {
+        case 3:
+            expanded = raw.map { "\($0)\($0)" }.joined()
+        case 6:
+            expanded = raw
+        case 8:
+            expanded = raw
+        default:
+            return nil
+        }
+        guard let value = UInt64(expanded, radix: 16) else { return nil }
+        if expanded.count == 8 {
+            let r = CGFloat((value >> 24) & 0xFF) / 255
+            let g = CGFloat((value >> 16) & 0xFF) / 255
+            let b = CGFloat((value >> 8) & 0xFF) / 255
+            let a = CGFloat(value & 0xFF) / 255
+            return NSColor(srgbRed: r, green: g, blue: b, alpha: max(0.2, a))
+        }
+        let r = CGFloat((value >> 16) & 0xFF) / 255
+        let g = CGFloat((value >> 8) & 0xFF) / 255
+        let b = CGFloat(value & 0xFF) / 255
+        return NSColor(srgbRed: r, green: g, blue: b, alpha: 1)
     }
 
     @MainActor
@@ -152,6 +241,7 @@ public final class SkydiveOverlayEngine: NSObject {
         var label: OverlayCard?
         var shapes: [GuideMark] = []
         var dismiss: GuidePanel?
+        var actionPanel: GuidePanel?
         var reference: GuidePanel?
         var width: CGFloat = 0
         var revision: UInt64 = 0
@@ -160,7 +250,7 @@ public final class SkydiveOverlayEngine: NSObject {
             card?.removeFromSuperview()
             label?.removeFromSuperview()
             shapes.forEach { $0.layer.removeFromSuperlayer() }
-            for panel in [dismiss, reference].compactMap({ $0 }) {
+            for panel in [dismiss, actionPanel, reference].compactMap({ $0 }) {
                 panel.show(false)
                 panel.close()
             }
@@ -241,6 +331,23 @@ public final class SkydiveOverlayEngine: NSObject {
 
     public func askQuestion(id: String, text: String, at point: CGPoint) {
         card(.question, id: id, text: text, at: point, width: 360, color: .white)
+    }
+
+    /// Display a question card with clickable action buttons (e.g. Allow / Cancel)
+    /// in a separate non-activating interactive panel right below the card.
+    public func askQuestion(id: String, text: String, at point: CGPoint,
+                            actions: [(title: String, value: String, primary: Bool)],
+                            onAction: @escaping @MainActor (String) -> Void) {
+        card(.question, id: id, text: text, at: point, width: 360, color: .white)
+        guard !actions.isEmpty, var item = scene[id], let cardView = item.card,
+              let sheet = cardView.window else { return }
+        item.actionPanel?.show(false)
+        item.actionPanel?.close()
+        let bar = makeActionPanel(actions: actions, onAction: onAction, scale: sheet.backingScaleFactor)
+        item.actionPanel = bar
+        positionActionPanel(bar, on: sheet, bounds: cardView.frame)
+        scene[id] = item
+        bar.show(true, bringToFront: true)
     }
 
     public func showStepNumber(id: String, number: Int, at point: CGPoint) {
@@ -355,12 +462,31 @@ public final class SkydiveOverlayEngine: NSObject {
         sheet.convertFromScreen(sheet.screen?.visibleFrame ?? sheet.frame).insetBy(dx: 16, dy: 16)
     }
 
+    private func nearestSheet(to point: CGPoint) -> GuidePanel? {
+        if let containing = sheets.first(where: { quartzFrame(of: $0).contains(point) }) {
+            return containing
+        }
+        return sheets.min { a, b in
+            let fa = quartzFrame(of: a), fb = quartzFrame(of: b)
+            let da = hypot(max(fa.minX - point.x, 0, point.x - fa.maxX),
+                           max(fa.minY - point.y, 0, point.y - fa.maxY))
+            let db = hypot(max(fb.minX - point.x, 0, point.x - fb.maxX),
+                           max(fb.minY - point.y, 0, point.y - fb.maxY))
+            return da < db
+        }
+    }
+
     private func card(_ style: OverlayCard.Style, id: String, text: String, at point: CGPoint, width: CGFloat,
                       color: NSColor, duration: TimeInterval = 0, fraction: Double = 0,
                       owner: String? = nil, target: CGRect? = nil) {
-        guard canInsert(id, owner: owner), width.isFinite, !text.isEmpty,
-              let sheet = sheets.first(where: { quartzFrame(of: $0).contains(point) }),
+        guard canInsert(id, owner: owner), width.isFinite, point.x.isFinite, point.y.isFinite, !text.isEmpty,
+              let sheet = nearestSheet(to: point),
               let root = sheet.contentView else { return }
+        let frame = quartzFrame(of: sheet)
+        let clampedPoint = CGPoint(
+            x: min(max(point.x, frame.minX), max(frame.minX, frame.maxX - 1)),
+            y: min(max(point.y, frame.minY), max(frame.minY, frame.maxY - 1))
+        )
 
         let view: OverlayCard
         let raise: Bool
@@ -381,10 +507,11 @@ public final class SkydiveOverlayEngine: NSObject {
         view.setColor(color, animated: scene[id] != nil)
         view.update(text: String(text.prefix(2048)), width: limit, height: safe.height,
                     fraction: fraction, duration: duration)
-        var item = Annotation(id: id, anchor: point, owner: owner, card: view, target: target, width: limit)
+        var item = Annotation(id: id, anchor: clampedPoint, owner: owner, card: view, target: target, width: limit)
         if style == .card && hoverDismissal {
             item.dismiss = scene[id]?.dismiss ?? makeClosePanel(for: id, scale: sheet.backingScaleFactor)
         }
+        item.actionPanel = scene[id]?.actionPanel
         place(item, in: sheet)
         store(item)
         sheet.show(true)
@@ -487,6 +614,9 @@ public final class SkydiveOverlayEngine: NSObject {
         } else if hovered == item.id, let closePanel {
             positionClose(closePanel, on: sheet, bounds: view.frame)
         }
+        if let bar = item.actionPanel {
+            positionActionPanel(bar, on: sheet, bounds: view.frame)
+        }
     }
 
     private func clamped(_ point: CGPoint, size: CGSize, in area: CGRect) -> CGPoint {
@@ -507,6 +637,7 @@ public final class SkydiveOverlayEngine: NSObject {
         // Orient the head along the terminal tangent, with the rounded
         // shaft ending inside the notch so it never pokes through the tip.
         let tangent = hypot(tip.x - control.x, tip.y - control.y)
+        guard tangent.isFinite, tangent > 0.001 else { return }
         let tx = (tip.x - control.x) / tangent, ty = (tip.y - control.y) / tangent
         let head = min(18, length * 0.38)
         let neck = CGPoint(x: tip.x - tx * head * 0.72, y: tip.y - ty * head * 0.72)
@@ -620,21 +751,45 @@ public final class SkydiveOverlayEngine: NSObject {
         if hoverDismissal && localMonitor == nil { startHover() }
     }
 
-    /// Group edits start at cards, so each linked mark is updated exactly once.
+    /// Top-level annotations eligible for positional recoloring: cards, text,
+    /// prompts, progress bars, and standalone boxes/circles/arrows/highlights.
+    private func recolorableTargets(includeQuestions: Bool = true) -> [String] {
+        order.filter { id in
+            guard let item = scene[id], item.reference == nil, item.owner == nil else { return false }
+            if let style = item.card?.style {
+                if style == .badge || style == .step { return false }
+                if !includeQuestions && style == .question { return false }
+                return true
+            }
+            return !item.shapes.isEmpty
+        }
+    }
+
+    /// Group edits start at top-level cards or standalone marks, so each linked
+    /// child mark is updated exactly once. Supports "first", "last", "all",
+    /// 1-based ordinals ("1", "2", ...), and explicit annotation IDs.
     @discardableResult
     public func recolor(id: String, colorName: String) -> Bool {
         guard let color = Self.color(named: colorName) else { return false }
-        switch id {
-        case "last", "all":
-            let cards = order.filter {
-                guard let style = scene[$0]?.card?.style else { return false }
-                return style != .badge && style != .step
-            }
-            guard let last = cards.last else { return false }
-            if id == "last" { return updateAnnotation(id: last, color: color) }
-            for card in cards { updateAnnotation(id: card, color: color) }
+        let selector = id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch selector {
+        case "first":
+            guard let first = recolorableTargets().first else { return false }
+            return updateAnnotation(id: first, color: color)
+        case "last":
+            guard let last = recolorableTargets().last else { return false }
+            return updateAnnotation(id: last, color: color)
+        case "all":
+            let targets = recolorableTargets()
+            guard !targets.isEmpty else { return false }
+            for target in targets { updateAnnotation(id: target, color: color) }
             return true
         default:
+            if let ordinal = Int(selector), ordinal >= 1 {
+                let targets = recolorableTargets()
+                guard ordinal <= targets.count else { return false }
+                return updateAnnotation(id: targets[ordinal - 1], color: color)
+            }
             return updateAnnotation(id: id, color: color)
         }
     }
@@ -695,26 +850,87 @@ public final class SkydiveOverlayEngine: NSObject {
     @discardableResult
     public func handleCommand(_ command: String) -> Bool {
         guard !isEmpty || !imageLoads.isEmpty else { return false }
-        let words = command.lowercased().split { !$0.isLetter }.map(String.init)
+        let cleanedText = command.lowercased()
+            .replacingOccurrences(of: "’", with: "'")
+            .replacingOccurrences(of: "'s", with: "")
+        let words = cleanedText
+            .components(separatedBy: CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "# ")).inverted)
+            .joined(separator: " ")
+            .split(whereSeparator: \.isWhitespace)
+            .map(String.init)
         let normalized = words.joined(separator: " ")
-        if ["clear", "clear annotations", "clear guides", "clear the screen"].contains(normalized) {
+        let clearCommands: Set<String> = [
+            "clear", "clear annotations", "clear guides", "clear the screen", "clear overlays",
+            "clear all", "clear the overlays", "clear the annotations", "clear cards", "clear highlights",
+            "dismiss overlays", "dismiss annotations", "hide overlays", "remove overlays"
+        ]
+        if clearCommands.contains(normalized) {
             let dismissed = order
             clearAnnotations()
             dismissed.forEach { onDismiss?($0) }
             return true
         }
-        guard let name = words.last else { return false }
-        switch words.dropLast().joined(separator: " ") {
-        case "make the background", "make the card", "make it", "change the background to",
-             "change the card to", "recolor the card":
-            // Questions can be waiting for a literal color instruction.
-            guard let id = order.last(where: { scene[$0]?.card?.style == .card || scene[$0]?.card?.style == .text }),
-                  let color = Self.color(named: name) else { return false }
-            return updateAnnotation(id: id, color: color)
-        case "make all cards", "change all cards to", "recolor all cards":
-            return recolor(id: "all", colorName: name)
-        default: return false
+        guard words.count >= 2,
+              let verb = words.first,
+              ["make", "change", "set", "turn", "recolor", "color", "colour", "paint", "switch"].contains(verb)
+        else { return false }
+
+        // Resolve trailing color (either "#hex", "shade color", or "color").
+        var colorEnd = words.count - 1
+        while colorEnd > 0 && ["color", "colour", "background", "please"].contains(words[colorEnd]) {
+            colorEnd -= 1
         }
+        guard colorEnd >= 1 else { return false }
+        var colorStart = colorEnd
+        var resolvedColorName = words[colorEnd]
+        if colorEnd >= 2 {
+            let twoWord = "\(words[colorEnd - 1]) \(words[colorEnd])"
+            if Self.color(named: twoWord) != nil && Self.baseColor(named: words[colorEnd]) != nil
+                && ["dark", "light", "bright", "pale", "deep", "neon", "pastel", "hot", "sky", "royal", "baby"]
+                .contains(words[colorEnd - 1]) {
+                colorStart = colorEnd - 1
+                resolvedColorName = twoWord
+            }
+        }
+        guard Self.color(named: resolvedColorName) != nil else { return false }
+
+        let middle = Array(words[1..<colorStart])
+        let ordinalMap: [String: String] = [
+            "first": "first", "1st": "first", "1": "1",
+            "second": "2", "2nd": "2", "2": "2",
+            "third": "3", "3rd": "3", "3": "3",
+            "fourth": "4", "4th": "4", "4": "4",
+            "fifth": "5", "5th": "5", "5": "5",
+            "last": "last", "latest": "last",
+            "all": "all", "every": "all"
+        ]
+        let overlayTargets: Set<String> = [
+            "it", "that", "this", "them", "background", "card", "cards", "annotation", "annotations",
+            "overlay", "overlays", "highlight", "highlights", "box", "boxes", "circle", "circles",
+            "arrow", "arrows", "guide", "guides", "outline", "outlines", "reply", "label", "labels"
+        ]
+        let glue: Set<String> = [
+            "the", "a", "an", "to", "into", "in", "of", "color", "colour", "active", "current", "its", "be"
+        ]
+        guard middle.allSatisfy({
+            overlayTargets.contains($0) || ordinalMap[$0] != nil || glue.contains($0) || scene[$0] != nil
+        }) else { return false }
+        let hasTarget = middle.contains { overlayTargets.contains($0) || ordinalMap[$0] != nil || scene[$0] != nil }
+            || ["recolor", "color", "colour", "paint"].contains(verb)
+        guard hasTarget else { return false }
+
+        if middle.contains("all") || middle.contains("every") {
+            return recolor(id: "all", colorName: resolvedColorName)
+        }
+        if let explicitID = order.last(where: { middle.contains($0.lowercased()) }) {
+            return recolor(id: explicitID, colorName: resolvedColorName)
+        }
+        if let ordWord = middle.first(where: { ordinalMap[$0] != nil }), let selector = ordinalMap[ordWord] {
+            return recolor(id: selector, colorName: resolvedColorName)
+        }
+        // Questions can be waiting for a literal color instruction; skip them for implicit "make it <color>".
+        guard let targetID = recolorableTargets(includeQuestions: false).last else { return false }
+        return recolor(id: targetID, colorName: resolvedColorName)
     }
 
     // The display-wide panels stay passive. Only the small dismiss buttons
@@ -761,8 +977,10 @@ public final class SkydiveOverlayEngine: NSObject {
             guard let item = scene[id] else { continue }
             for mark in item.shapes where mark.layer.superlayer === sheet.contentView?.layer {
                 guard let path = mark.layer.path else { continue }
+                // O(1) control-point bbox fast-reject before exact curve bounds / stroking.
+                guard path.boundingBox.insetBy(dx: -8, dy: -8).contains(local) else { continue }
                 let bounds = path.boundingBoxOfPath
-                guard bounds.insetBy(dx: -5, dy: -5).contains(local) else { continue }
+                guard bounds.insetBy(dx: -6, dy: -6).contains(local) else { continue }
                 if mark.kind != .region, hovered != id,
                    !path.copy(strokingWithWidth: 12, lineCap: .round, lineJoin: .round, miterLimit: 1).contains(local) {
                     continue
@@ -827,6 +1045,65 @@ public final class SkydiveOverlayEngine: NSObject {
         cross.strokeColor = NSColor.white.cgColor
         cross.contentsScale = scale
         button.layer?.addSublayer(cross)
+        return panel
+    }
+
+    private func positionActionPanel(_ panel: GuidePanel, on sheet: NSWindow, bounds: CGRect) {
+        let area = sheet.convertFromScreen(sheet.screen?.visibleFrame ?? sheet.frame)
+        let gap: CGFloat = 8
+        let yBelow = bounds.minY - gap - panel.frame.height
+        let y = yBelow >= area.minY ? yBelow : bounds.maxY + gap
+        let origin = CGPoint(x: bounds.maxX - panel.frame.width, y: y)
+        panel.setFrameOrigin(sheet.convertPoint(toScreen: clamped(origin, size: panel.frame.size, in: area)))
+    }
+
+    private func makeActionPanel(actions: [(title: String, value: String, primary: Bool)],
+                                 onAction: @escaping @MainActor (String) -> Void,
+                                 scale: CGFloat) -> GuidePanel {
+        let buttonHeight: CGFloat = 30
+        let spacing: CGFloat = 8
+        let pad: CGFloat = 6
+        let font = NSFont.systemFont(ofSize: 13, weight: .semibold)
+        let widths = actions.map { action -> CGFloat in
+            let w = ceil((action.title as NSString).size(withAttributes: [.font: font]).width)
+            return max(74, w + 28)
+        }
+        let totalWidth = widths.reduce(0, +) + spacing * CGFloat(max(0, actions.count - 1)) + pad * 2
+        let panel = GuidePanel(frame: CGRect(x: 0, y: 0, width: totalWidth, height: buttonHeight + pad * 2),
+                               interactive: true)
+        panel.title = "Confirm action"
+        panel.hasShadow = true
+        let container = NSView(frame: CGRect(x: 0, y: 0, width: totalWidth, height: buttonHeight + pad * 2))
+        container.wantsLayer = true
+        container.layer?.cornerRadius = 14
+        container.layer?.cornerCurve = .continuous
+        container.layer?.backgroundColor = NSColor(white: 0.12, alpha: 0.92).cgColor
+        container.layer?.borderWidth = 1 / scale
+        container.layer?.borderColor = NSColor.white.withAlphaComponent(0.22).cgColor
+        var x = pad
+        for (index, action) in actions.enumerated() {
+            let w = widths[index]
+            let button = GuideActionButton(frame: CGRect(x: x, y: pad, width: w, height: buttonHeight))
+            button.isBordered = false
+            button.title = ""
+            button.wantsLayer = true
+            button.layer?.cornerRadius = 9
+            button.layer?.cornerCurve = .continuous
+            button.layer?.backgroundColor = action.primary
+                ? NSColor.systemBlue.cgColor
+                : NSColor.white.withAlphaComponent(0.16).cgColor
+            button.attributedTitle = NSAttributedString(
+                string: action.title,
+                attributes: [.font: font, .foregroundColor: NSColor.white]
+            )
+            button.setAccessibilityLabel(action.title)
+            button.onClick = { onAction(action.value) }
+            button.target = button
+            button.action = #selector(GuideActionButton.invokeAction)
+            container.addSubview(button)
+            x += w + spacing
+        }
+        panel.contentView = container
         return panel
     }
 

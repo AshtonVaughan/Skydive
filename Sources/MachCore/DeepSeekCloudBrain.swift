@@ -129,11 +129,15 @@ public enum DesktopAction: Sendable, Equatable, Codable, CustomStringConvertible
         "left", "right", "top-left", "top-right", "bottom-left", "bottom-right", "full", "center", "grid"
     ]
 
+    private static let disallowedCharacters = CharacterSet.controlCharacters
+        .union(.newlines)
+        .subtracting(CharacterSet(charactersIn: "\t"))
+
     public static func parse(_ line: String) throws -> DesktopAction {
         let isFilePayload = line.hasPrefix("WRITE_FILE ") || line.hasPrefix("PATCH_FILE ") ||
             line.hasPrefix("DECK_BUILD ") || line.hasPrefix("BLENDER_PY ")
         guard line.utf8.count <= (isFilePayload ? 32_768 : 4096),
-              line.rangeOfCharacter(from: .controlCharacters.union(.newlines)) == nil
+              line.rangeOfCharacter(from: disallowedCharacters) == nil
         else { throw CloudError.invalidAction }
         // Drop exactly the command and separator. Spaces in the payload may
         // be intentional, including trailing whitespace and indentation.
@@ -174,21 +178,44 @@ public enum DesktopAction: Sendable, Equatable, Codable, CustomStringConvertible
             return try .card(token(1), coordinate(2), coordinate(3), text)
         case "ARROW" where fields.count == 6:
             return try .arrow(token(1), coordinate(2), coordinate(3), coordinate(4), coordinate(5))
+        case "CIRCLE" where fields.count == 5:
+            let id = try token(1)
+            let cx = try coordinate(2), cy = try coordinate(3), r = try coordinate(4)
+            let x = max(0, cx - r)
+            let y = max(0, cy - r)
+            let w = min(1000 - x, max(1, r * 2))
+            let h = min(1000 - y, max(1, r * 2))
+            return .circle(id, x, y, w, h)
         case "CIRCLE" where fields.count == 6:
             return try .circle(token(1), coordinate(2), coordinate(3), coordinate(4), coordinate(5))
+        case "CIRCLE" where fields.count == 7:
+            _ = try token(6)
+            return try .circle(token(1), coordinate(2), coordinate(3), coordinate(4), coordinate(5))
+        case "HIGHLIGHT" where fields.count == 6:
+            return try .highlight(token(1), coordinate(2), coordinate(3), coordinate(4), coordinate(5), "blue")
         case "HIGHLIGHT" where fields.count == 7:
             return try .highlight(token(1), coordinate(2), coordinate(3), coordinate(4), coordinate(5), token(6))
         case "RECOLOR" where fields.count == 3: return try .recolor(token(1), token(2))
         case "CLEAR_OVERLAY" where fields.count == 1: return .clearOverlay
         case "TILE" where fields.count >= 3:
             let layout = fields[fields.count - 1]
-            let app = line[fields[1].startIndex..<layout.startIndex].trimmingCharacters(in: .whitespaces)
+            var app = line[fields[1].startIndex..<layout.startIndex].trimmingCharacters(in: .whitespaces)
+            if app.count >= 2, (app.hasPrefix("\"") && app.hasSuffix("\"")) || (app.hasPrefix("'") && app.hasSuffix("'")) {
+                app = String(app.dropFirst().dropLast()).trimmingCharacters(in: .whitespaces)
+            }
             if validApp(app), tileLayouts.contains(String(layout)) { return .tile(app, String(layout)) }
         case "SCREENSHOT" where fields.count == 2 && !fields[1].contains("="):
             return try .screenshot(token(1))
         case "PASTE" where fields.count == 1: return .pasteClipboard
         case "UNDO" where fields.count == 1: return .undo
-        case "OPEN" where validApp(payload): return .open(payload)
+        case "OPEN":
+            var appName = payload
+            if appName.count >= 2,
+               (appName.hasPrefix("\"") && appName.hasSuffix("\"")) ||
+               (appName.hasPrefix("'") && appName.hasSuffix("'")) {
+                appName = String(appName.dropFirst().dropLast()).trimmingCharacters(in: .whitespaces)
+            }
+            if validApp(appName) { return .open(appName) }
         case "WAIT" where fields.count == 2:
             if let ms = Int(fields[1]), ms >= 0 { return .wait(min(2_000, ms)) }
         case "NOTE":
@@ -197,8 +224,9 @@ public enum DesktopAction: Sendable, Equatable, Codable, CustomStringConvertible
             let value = payload[payload.index(after: split)...].trimmingCharacters(in: .whitespaces)
             if !key.isEmpty, !key.contains(where: \.isWhitespace), !value.isEmpty { return .note(key, value) }
         case "ASK" where fields.count >= 3:
-            let question = line[fields[2].startIndex...].trimmingCharacters(in: .whitespaces)
-            if let id = Int(fields[1]), (1...60).contains(id), question.count <= 180 {
+            let rawQuestion = line[fields[2].startIndex...].trimmingCharacters(in: .whitespaces)
+            if let id = Int(fields[1]), (1...60).contains(id), !rawQuestion.isEmpty {
+                let question = rawQuestion.count > 180 ? String(rawQuestion.prefix(179)) + "…" : rawQuestion
                 return .ask(id, question)
             }
         case "PLAN" where !payload.isEmpty: return .plan(payload)
@@ -256,14 +284,25 @@ package struct ActionDecoder {
     private var count = 0
     private var stepCount = 0
     private var finishedNormally = false
+    private var truncatedAtLength = false
     private var terminalCommand = false
     private var proseReply: String?
+    private var pendingDSMLVerb: String?
+    private var pendingDSMLParams: [String] = []
     private let planning: Bool
     private let decoder = JSONDecoder()
     private(set) var ttftMs: Double?
     package private(set) var ended = false
+    package var canFinishAtEOF: Bool {
+        !ended && (finishedNormally || (truncatedAtLength && (count > 0 || proseReply != nil || pendingDSMLVerb != nil)))
+    }
 
     package init(planning: Bool = false) { self.planning = planning }
+
+    package mutating func finishEOF() throws -> [DesktopAction] {
+        guard canFinishAtEOF else { throw CloudError.invalidStream }
+        return try finalizeStream(fromEOF: true)
+    }
 
     package mutating func receive(_ line: String, elapsedMs: Double) throws -> [DesktopAction] {
         guard !ended else { throw CloudError.invalidStream }
@@ -271,22 +310,25 @@ package struct ActionDecoder {
         let data = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
         let end = data == "[DONE]"
         if end {
-            pending.append("\n")
+            return try finalizeStream(fromEOF: false)
         } else {
             guard let chunk = try? decoder.decode(Chunk.self, from: Data(data.utf8)) else {
                 FileHandle.standardError.write(Data("mach-agent stream decode failed\n".utf8))
                 throw CloudError.invalidStream
             }
-            guard !finishedNormally || chunk.choices.isEmpty else {
-                FileHandle.standardError.write(Data("mach-agent stream chunk after finish_reason=stop\n".utf8))
+            guard (!finishedNormally && !truncatedAtLength) || chunk.choices.isEmpty else {
+                FileHandle.standardError.write(Data("mach-agent stream chunk after finish_reason\n".utf8))
                 throw CloudError.invalidStream
             }
             if let reason = chunk.choices.first?.finish_reason {
-                guard reason == "stop" else {
+                if reason == "stop" {
+                    finishedNormally = true
+                } else if reason == "length", planning, count > 0 {
+                    truncatedAtLength = true
+                } else {
                     FileHandle.standardError.write(Data("mach-agent stream finish_reason=\(reason)\n".utf8))
                     throw CloudError.invalidStream
                 }
-                finishedNormally = true
             }
             // A role, empty content, or reasoning_content is not an action token.
             guard let token = chunk.choices.first?.delta.content, !token.isEmpty else { return [] }
@@ -294,6 +336,41 @@ package struct ActionDecoder {
             pending.append(token)
         }
 
+        let result = try drainLines(isFinal: false)
+        guard pending.utf8.count <= 32_768 else { throw CloudError.invalidStream }
+        return result
+    }
+
+    private mutating func finalizeStream(fromEOF: Bool) throws -> [DesktopAction] {
+        if !pending.isEmpty {
+            pending.append("\n")
+        }
+        var result = try drainLines(isFinal: true)
+        if let verb = pendingDSMLVerb {
+            let combined = Self.composeDSMLCommand(verb: verb, params: pendingDSMLParams)
+            pendingDSMLVerb = nil
+            pendingDSMLParams = []
+            if let action = try? processCommandLine(combined, rawTrimmed: combined, allowDropOnTruncation: truncatedAtLength) {
+                result.append(action)
+            }
+        }
+        if let prose = proseReply {
+            result.append(.completed(prose))
+            proseReply = nil
+        }
+        let validTermination = finishedNormally || (truncatedAtLength && count > 0)
+        guard validTermination, count > 0, planning || count == 1 else {
+            FileHandle.standardError.write(Data(
+                "mach-agent stream end rejected: finishedNormally=\(finishedNormally) truncated=\(truncatedAtLength) fromEOF=\(fromEOF) count=\(count) planning=\(planning)\n".utf8
+            ))
+            throw CloudError.invalidStream
+        }
+        if !planning { result.append(.done) }
+        ended = true
+        return result
+    }
+
+    private mutating func drainLines(isFinal: Bool) throws -> [DesktopAction] {
         var result: [DesktopAction] = []
         while let newline = pending.firstIndex(where: { $0.isNewline }) {
             let rawLine = String(pending[..<newline])
@@ -301,80 +378,126 @@ package struct ActionDecoder {
             let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
             if trimmed.isEmpty || trimmed.hasPrefix("```") { continue }
             if planning && (trimmed == "PLAN" || trimmed == "PLAN:") { continue }
+
             var command = rawLine
             if planning {
-                guard let unwrapped = Self.unwrapMarkup(rawLine) else { continue }
-                command = Self.normalizePlanningLine(unwrapped)
-            }
-            if let existing = proseReply {
-                if Self.looksLikeCommand(command) {
-                    // Model emitted a brief prose preamble before its actual command;
-                    // discard the preamble and parse the real command below.
-                    proseReply = nil
-                    terminalCommand = false
-                    count = 0
-                } else {
-                    let extra = trimmed.trimmingCharacters(in: CharacterSet(charactersIn: "`"))
-                    if !extra.isEmpty && !Self.containsMarkup(extra) && (existing.utf8.count + extra.utf8.count) <= 2000 {
-                        proseReply = existing + " " + extra
-                    }
-                    continue
-                }
-            }
-            count += 1
-            guard count <= (planning ? 12 : 64), !terminalCommand else {
-                FileHandle.standardError.write(Data("mach-agent stream rejected count=\(count) terminal=\(terminalCommand)\n".utf8))
-                throw CloudError.invalidStream
-            }
-            let action: DesktopAction
-            do {
-                action = try DesktopAction.parse(command)
-            } catch {
-                // In interactive planning mode, handle conversational prose or
-                // occasional scratchpad leakage gracefully instead of crashing.
-                if planning && !Self.looksLikeCommand(command) && !Self.containsMarkup(command) {
-                    if count == 1 {
-                        let reply = trimmed.trimmingCharacters(in: CharacterSet(charactersIn: "`"))
-                        if !reply.isEmpty && reply.utf8.count <= 2000 {
-                            proseReply = reply
-                            terminalCommand = true
-                            continue
-                        }
+                let normalized = trimmed.replacingOccurrences(of: "｜", with: "|")
+                // Multi-line DSML invoke block handling:
+                if let activeVerb = pendingDSMLVerb {
+                    if normalized.range(of: #"^</\|*DSML\|*\s*invoke[^>]*>$"#, options: .regularExpression) != nil ||
+                        normalized == "</invoke>" {
+                        let combined = Self.composeDSMLCommand(verb: activeVerb, params: pendingDSMLParams)
+                        pendingDSMLVerb = nil
+                        pendingDSMLParams = []
+                        command = Self.normalizePlanningLine(combined)
+                    } else if let pm = normalized.firstMatch(of: #/<\|*DSML\|*\s*parameter[^>]*>(.*?)(?:</\|*DSML\|*\s*parameter>|</parameter>)?$/#) {
+                        let val = String(pm.1)
+                        let cleanedVal = activeVerb == "T" ? val : val.trimmingCharacters(in: .whitespaces)
+                        if !cleanedVal.isEmpty { pendingDSMLParams.append(cleanedVal) }
+                        continue
+                    } else if normalized.range(of: #"^</?\|*DSML\|*\s*(?:function_)?(?:calls|parameter)[^>]*>$"#, options: .regularExpression) != nil ||
+                                normalized == "</parameter>" || normalized == "</calls>" {
+                        continue
                     } else {
-                        // Ignore stray non-command reasoning line after PLAN/NOTE.
-                        count -= 1
+                        var fragment = normalized
+                            .replacingOccurrences(of: #"</\|*DSML\|*[^>]*>"#, with: "", options: .regularExpression)
+                            .replacingOccurrences(of: #"</(?:parameter|invoke|calls)>"#, with: "", options: .regularExpression)
+                        if activeVerb != "T" { fragment = fragment.trimmingCharacters(in: .whitespaces) }
+                        if !fragment.isEmpty { pendingDSMLParams.append(fragment) }
                         continue
                     }
+                } else if let openMatch = normalized.firstMatch(of: #/^<\|*DSML\|*\s*invoke\s+name="([A-Za-z_]+)"[^>]*>$/#) {
+                    let verb = String(openMatch.1).uppercased()
+                    if Self.commandVerbs.contains(verb) {
+                        pendingDSMLVerb = verb
+                        pendingDSMLParams = []
+                        continue
+                    }
+                } else {
+                    guard let unwrapped = Self.unwrapMarkup(rawLine) else { continue }
+                    command = Self.normalizePlanningLine(unwrapped)
                 }
-                FileHandle.standardError.write(Data("mach-agent parser rejected line \(count)\n".utf8))
-                throw error
             }
-            result.append(action)
-            terminalCommand = action.endsReply
-            if terminalCommand && !planning {
-                ended = true
-                return result
+
+            if let action = try processCommandLine(command, rawTrimmed: trimmed,
+                                                   allowDropOnTruncation: isFinal && truncatedAtLength) {
+                result.append(action)
+                if terminalCommand && !planning {
+                    ended = true
+                    return result
+                }
             }
         }
-        // The transport's [DONE] ends a planning turn, not the user's goal.
-        // Require normal termination before releasing a batch for execution.
-        // Legacy single-action callers expect an additional .done sentinel.
-        if end {
-            if let prose = proseReply {
-                result.append(.completed(prose))
-                proseReply = nil
-            }
-            guard finishedNormally, count > 0, planning || count == 1 else {
-                FileHandle.standardError.write(Data(
-                    "mach-agent stream end rejected: finishedNormally=\(finishedNormally) count=\(count) planning=\(planning)\n".utf8
-                ))
-                throw CloudError.invalidStream
-            }
-            if !planning { result.append(.done) }
-            ended = true
-        }
-        guard pending.utf8.count <= 32_768 else { throw CloudError.invalidStream }
         return result
+    }
+
+    private mutating func processCommandLine(_ command: String, rawTrimmed trimmed: String,
+                                             allowDropOnTruncation: Bool) throws -> DesktopAction? {
+        if let existing = proseReply {
+            if Self.looksLikeCommand(command) {
+                // Model emitted a brief prose preamble before its actual command;
+                // discard the preamble and parse the real command below.
+                proseReply = nil
+                terminalCommand = false
+                count = 0
+            } else {
+                let extra = trimmed.trimmingCharacters(in: CharacterSet(charactersIn: "`"))
+                if !extra.isEmpty && !Self.containsMarkup(extra) && (existing.utf8.count + extra.utf8.count) <= 2000 {
+                    proseReply = existing + " " + extra
+                }
+                return nil
+            }
+        }
+        // Ignore benign trailing prose/chatter after a terminal DONE/ASK line in planning mode.
+        if planning && terminalCommand && !Self.looksLikeCommand(command) {
+            return nil
+        }
+        count += 1
+        guard count <= (planning ? 12 : 64), !terminalCommand else {
+            FileHandle.standardError.write(Data("mach-agent stream rejected count=\(count) terminal=\(terminalCommand)\n".utf8))
+            throw CloudError.invalidStream
+        }
+        let action: DesktopAction
+        do {
+            action = try DesktopAction.parse(command)
+        } catch {
+            // If truncated at max_tokens after we already parsed valid actions, drop the broken tail fragment.
+            if allowDropOnTruncation && count > 1 {
+                count -= 1
+                return nil
+            }
+            // In interactive planning mode, handle conversational prose or
+            // occasional scratchpad leakage gracefully instead of crashing.
+            if planning && !Self.looksLikeCommand(command) && !Self.containsMarkup(command) {
+                if count == 1 {
+                    let reply = trimmed.trimmingCharacters(in: CharacterSet(charactersIn: "`"))
+                    if !reply.isEmpty && reply.utf8.count <= 2000 {
+                        proseReply = reply
+                        terminalCommand = true
+                        return nil
+                    }
+                } else {
+                    // Ignore stray non-command reasoning line after PLAN/NOTE.
+                    count -= 1
+                    return nil
+                }
+            }
+            FileHandle.standardError.write(Data("mach-agent parser rejected line \(count)\n".utf8))
+            throw error
+        }
+        terminalCommand = action.endsReply
+        return action
+    }
+
+    private static func composeDSMLCommand(verb: String, params: [String]) -> String {
+        guard !params.isEmpty else { return verb }
+        if (verb == "MAIL_DRAFT" || verb == "DECK_BUILD") && params.count >= 3 {
+            return "\(verb) \(params.joined(separator: " | "))"
+        }
+        if verb == "PATCH_FILE" && params.count == 3 {
+            return "PATCH_FILE \(params[0]) <<< \(params[1]) >>> \(params[2])"
+        }
+        return "\(verb) \(params.joined(separator: " "))"
     }
 
     private static let commandVerbs: Set<String> = Set([
@@ -405,19 +528,21 @@ package struct ActionDecoder {
             return nil
         }
         // Unwrap `<|DSML|invoke name="VERB" ...>PAYLOAD</|DSML|parameter>` into `VERB PAYLOAD`.
-        if let match = normalized.firstMatch(of: #/<\|*DSML\|*\s*invoke\s+name="([A-Z_]+)"[^>]*>(.*)/#) {
-            let verb = String(match.1)
+        if let match = normalized.firstMatch(of: #/<\|*DSML\|*\s*invoke\s+name="([A-Za-z_]+)"[^>]*>(.*)/#) {
+            let verb = String(match.1).uppercased()
             if commandVerbs.contains(verb) {
                 var body = String(match.2)
-                body = body.replacingOccurrences(of: #"</\|*DSML\|*[^>]*>"#, with: "", options: .regularExpression)
-                body = body.replacingOccurrences(of: #"</(?:parameter|invoke|calls)>"#, with: "", options: .regularExpression)
+                body = body.replacingOccurrences(of: #"<\|*DSML\|*\s*parameter[^>]*>"#, with: " ", options: .regularExpression)
+                body = body.replacingOccurrences(of: #"</\|*DSML\|*[^>]*>"#, with: " ", options: .regularExpression)
+                body = body.replacingOccurrences(of: #"</(?:parameter|invoke|calls)>"#, with: " ", options: .regularExpression)
                 body = body.trimmingCharacters(in: .whitespaces)
                 return body.isEmpty ? verb : "\(verb) \(body)"
             }
         }
-        // Strip accidental trailing closing tags from otherwise normal command lines.
+        // Strip accidental trailing closing tags from otherwise normal command lines (run against `normalized`!).
         if !raw.hasPrefix("T ") {
-            var cleaned = raw.replacingOccurrences(of: #"</\|*DSML\|*[^>]*>"#, with: "", options: .regularExpression)
+            let source = raw.contains("DSML") ? normalized : trimmed
+            var cleaned = source.replacingOccurrences(of: #"</\|*DSML\|*[^>]*>"#, with: "", options: .regularExpression)
             cleaned = cleaned.replacingOccurrences(of: #"</(?:parameter|invoke|calls)>"#, with: "", options: .regularExpression)
             cleaned = cleaned.trimmingCharacters(in: .whitespaces)
             return cleaned.isEmpty ? nil : cleaned
@@ -425,34 +550,101 @@ package struct ActionDecoder {
         return raw
     }
 
+    private static let literalPayloadVerbs: Set<String> = [
+        "T", "DONE", "NOTE", "PLAN", "ASK", "CARD", "WRITE_FILE", "PATCH_FILE", "RUN_CMD",
+        "BLENDER_PY", "MAIL_DRAFT", "DECK_BUILD", "OPEN_URL", "WEB_READ", "WEB_SEARCH",
+        "SET_CLIPBOARD", "REMEMBER", "CHECKLIST"
+    ]
+
     private static func normalizePlanningLine(_ raw: String) -> String {
         if raw.hasPrefix("T ") { return raw }
         var line = raw.trimmingCharacters(in: .whitespaces)
-        if line.hasPrefix("`") && line.hasSuffix("`") && line.count > 2 {
-            line = String(line.dropFirst().dropLast()).trimmingCharacters(in: .whitespaces)
-        }
-        if line.hasPrefix("- ") || line.hasPrefix("* ") {
-            line = String(line.dropFirst(2)).trimmingCharacters(in: .whitespaces)
+        // Strip markdown wrappers, numbered prefixes (1. / 2)), and bullets iteratively.
+        for _ in 0..<3 {
+            let before = line
+            if line.hasPrefix("**") && line.hasSuffix("**") && line.count > 4 {
+                line = String(line.dropFirst(2).dropLast(2)).trimmingCharacters(in: .whitespaces)
+            }
+            if line.hasPrefix("`") && line.hasSuffix("`") && line.count > 2 {
+                line = String(line.dropFirst().dropLast()).trimmingCharacters(in: .whitespaces)
+            }
+            if line.hasPrefix("- ") || line.hasPrefix("* ") || line.hasPrefix("• ") {
+                line = String(line.dropFirst(2)).trimmingCharacters(in: .whitespaces)
+            }
+            if let numRange = line.range(of: #"^\d+[.):]\s+"#, options: .regularExpression) {
+                line.removeSubrange(numRange)
+                line = line.trimmingCharacters(in: .whitespaces)
+            }
+            if line == before { break }
         }
         if line.hasPrefix("T ") { return line }
+        let initialParts = line.split(separator: " ")
+        guard let initialHead = initialParts.first else { return line }
+        // Strip trailing inline `// comment` on non-text / non-URL / non-code lines.
+        if !literalPayloadVerbs.contains(String(initialHead)),
+           let commentRange = line.range(of: " //") {
+            let prefix = String(line[..<commentRange.lowerBound]).trimmingCharacters(in: .whitespaces)
+            if !prefix.isEmpty { line = prefix }
+        }
         let parts = line.split(separator: " ")
         guard let head = parts.first else { return line }
         func integer(_ token: Substring) -> String {
-            let stripped = token.trimmingCharacters(in: CharacterSet(charactersIn: ",()[]"))
+            let stripped = token.trimmingCharacters(in: CharacterSet(charactersIn: ",()[]#"))
             guard let value = Double(stripped), let n = Int(exactly: value.rounded()) else { return stripped }
             return String(n)
         }
         switch head {
-        case "C", "DC", "RC", "DRAG", "S":
-            return ([String(head)] + parts.dropFirst().map(integer)).joined(separator: " ")
-        case "CARD", "ARROW", "CIRCLE", "HIGHLIGHT":
-            // Normalize only coordinates. IDs, colors and teaching text are literal.
-            let end = head == "CARD" ? 4 : 6
-            guard parts.count >= end else { return line }
-            let coordinates = parts[2..<end].map(integer).joined(separator: " ")
-            line.replaceSubrange(parts[2].startIndex..<parts[end - 1].endIndex, with: coordinates)
+        case "E" where parts.count >= 2:
+            let cleaned = parts[1].trimmingCharacters(in: CharacterSet(charactersIn: "#,()[]:"))
+            if let n = Int(cleaned), n >= 0 { return "E \(n)" }
             return line
+        case "C", "DC", "RC", "DRAG", "S":
+            let expanded = line[head.endIndex...]
+                .replacingOccurrences(of: ",", with: " ")
+                .split(whereSeparator: \.isWhitespace)
+            return ([String(head)] + expanded.map(integer)).joined(separator: " ")
+        case "OPEN" where parts.count >= 2:
+            var app = line[head.endIndex...].trimmingCharacters(in: .whitespaces)
+            if app.count >= 2,
+               (app.hasPrefix("\"") && app.hasSuffix("\"")) || (app.hasPrefix("'") && app.hasSuffix("'")) {
+                app = String(app.dropFirst().dropLast()).trimmingCharacters(in: .whitespaces)
+            }
+            return "OPEN " + app
+        case "CARD":
+            guard parts.count >= 3 else { return line }
+            // Support `CARD id 500,500 text` as well as `CARD id 500 500 text`.
+            if parts[2].contains(",") {
+                let coords = parts[2].split(separator: ",").map(integer)
+                if coords.count == 2 {
+                    line.replaceSubrange(parts[2].startIndex..<parts[2].endIndex, with: coords.joined(separator: " "))
+                }
+            } else if parts.count >= 4 {
+                let coordinates = parts[2..<4].map(integer).joined(separator: " ")
+                line.replaceSubrange(parts[2].startIndex..<parts[3].endIndex, with: coordinates)
+            }
+            return line
+        case "ARROW", "CIRCLE", "HIGHLIGHT":
+            // Normalize coordinates (including comma-joined coordinates) while keeping IDs and color tokens literal.
+            guard parts.count >= 3 else { return line }
+            let id = String(parts[1])
+            let restTokens = line[parts[1].endIndex...]
+                .replacingOccurrences(of: ",", with: " ")
+                .split(whereSeparator: \.isWhitespace)
+            var out = [String(head), id]
+            let numericCount = (head == "CIRCLE" && restTokens.count == 3) ? 3 : min(4, restTokens.count)
+            for (idx, tok) in restTokens.enumerated() {
+                out.append(idx < numericCount ? integer(tok) : String(tok))
+            }
+            return out.joined(separator: " ")
         case "ZOOM":
+            guard parts.count >= 2 else { return line }
+            if parts[1].contains(",") {
+                let commaParts = parts[1].split(separator: ",").map(integer)
+                if commaParts.count == 4 {
+                    let tail = parts.count > 2 ? " " + line[parts[2].startIndex...] : ""
+                    return "ZOOM " + commaParts.joined(separator: " ") + tail
+                }
+            }
             guard parts.count >= 5 else { return line }
             let coordinates = parts[1..<5].map(integer).joined(separator: " ")
             line.replaceSubrange(parts[1].startIndex..<parts[4].endIndex, with: coordinates)
@@ -619,7 +811,10 @@ public struct DeepSeekCloudBrain: Sendable {
         }
         switch action {
         case .element(let id), .ask(let id, _):
-            guard context?.element(id)?.enabled == true else { throw CloudError.invalidAction }
+            guard let context else { throw CloudError.invalidAction }
+            // Keep missing/stale element IDs recoverable instead of aborting the whole stream;
+            // GoalExecutor reports a clean tool failure so the planner picks a live target next turn.
+            _ = context.element(id)
             return action
         case .click(let x, let y): return try .click(px(x), py(y))
         case .doubleClick(let x, let y): return try .doubleClick(px(x), py(y))
@@ -704,6 +899,17 @@ public struct DeepSeekCloudBrain: Sendable {
             }
             if decoder.ended {
                 guard let ttftMs = decoder.ttftMs, let firstActionMs else { throw CloudError.invalidStream }
+                return Timing(ttftMs: ttftMs, firstActionMs: firstActionMs,
+                              totalMs: MachClock.elapsedMs(since: start))
+            }
+        }
+        if decoder.canFinishAtEOF {
+            for action in try decoder.finishEOF() {
+                let resolved = try resolveModelAction(action, context: context, imageRect: crop?.pixelRect)
+                if firstActionMs == nil { firstActionMs = MachClock.elapsedMs(since: start) }
+                emit(resolved)
+            }
+            if decoder.ended, let ttftMs = decoder.ttftMs, let firstActionMs {
                 return Timing(ttftMs: ttftMs, firstActionMs: firstActionMs,
                               totalMs: MachClock.elapsedMs(since: start))
             }

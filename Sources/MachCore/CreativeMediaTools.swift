@@ -3,6 +3,7 @@ import AVFoundation
 import CoreServices
 import Darwin
 import ImageIO
+import Synchronization
 import UniformTypeIdentifiers
 
 package enum CreativeMediaTools {
@@ -28,9 +29,11 @@ package enum CreativeMediaTools {
 
     // MARK: - Mail
 
-    @MainActor
+    /// Runs AppleScript via `/usr/bin/osascript` off `@MainActor` with a hard timeout,
+    /// only targeting Mail when it is already running and has an enabled account.
     package static func draftEmail(to: String, subject: String, body: String, attachmentPath: String?) -> ToolResult {
-        let message = body.replacingOccurrences(of: "\\r\\n", with: "\n").replacingOccurrences(of: "\\n", with: "\n")
+        let decoded = body.contains("\n") ? body : FileAndWebTools.unescapeLiteral(body)
+        let message = decoded.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
         guard ![to, subject, body, message, attachmentPath ?? ""].contains(where: HybridToolkit.containsSecret)
         else { return failure("Sensitive draft content refused.") }
 
@@ -46,20 +49,12 @@ package enum CreativeMediaTools {
             attachment = file.path
         }
 
-        if NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.mail") != nil,
-           let script = NSAppleScript(source: mailScript) {
-            let event = NSAppleEventDescriptor(eventClass: AEEventClass(kCoreEventClass),
-                                               eventID: AEEventID(kAEOpenApplication), targetDescriptor: nil,
-                                               returnID: AEReturnID(kAutoGenerateReturnID),
-                                               transactionID: AETransactionID(kAnyTransactionID))
-            let arguments = NSAppleEventDescriptor.list()
-            for value in [subject, message, attachment] + recipients {
-                arguments.insert(NSAppleEventDescriptor(string: value), at: arguments.numberOfItems + 1)
-            }
-            event.setParam(arguments, forKeyword: AEKeyword(keyDirectObject))
-            var error: NSDictionary?
-            let status = script.executeAppleEvent(event, error: &error).stringValue
-            if error == nil, status == "ready" { return success("Mail draft opened for your review.") }
+        let mailRunning = !NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.mail").isEmpty
+        if mailRunning,
+           let rawStatus = ProAppBridge.runOsascript(mailScript, arguments: [subject, message, attachment] + recipients,
+                                                     timeoutSeconds: 8.0) {
+            let status = rawStatus.trimmingCharacters(in: .whitespacesAndNewlines)
+            if status == "ready" { return success("Mail draft opened for your review.") }
             if status == "partial" {
                 return failure("Mail opened an incomplete draft. Check the recipients and attachment before sending.")
             }
@@ -71,8 +66,11 @@ package enum CreativeMediaTools {
                 withAllowedCharacters: allowed.union(CharacterSet(charactersIn: "@,"))),
               let title = subject.addingPercentEncoding(withAllowedCharacters: allowed),
               let text = message.addingPercentEncoding(withAllowedCharacters: allowed),
-              let url = URL(string: "mailto:\(addresses)?subject=\(title)&body=\(text)"),
-              NSWorkspace.shared.open(url) else { return failure("Could not open a draft in a mail app.") }
+              let url = URL(string: "mailto:\(addresses)?subject=\(title)&body=\(text)") else {
+            return failure("Could not open a draft in a mail app.")
+        }
+        let opened = Thread.isMainThread ? NSWorkspace.shared.open(url) : DispatchQueue.main.sync { NSWorkspace.shared.open(url) }
+        guard opened else { return failure("Could not open a draft in a mail app.") }
         return success(attachment.isEmpty ? "Opened a draft for review in your default mail app." :
             "Opened a draft for review. Add the attachment manually before sending.")
     }
@@ -117,8 +115,12 @@ package enum CreativeMediaTools {
         guard approved else { return failure("Presentation write requires approval.") }
         let palette = theme.lowercased()
         guard ["dark", "light", "editorial", "midnight"].contains(palette),
-              !slides.isEmpty, let url = fileURL(outputPath), ["html", "htm"].contains(url.pathExtension.lowercased())
-        else { return failure("Choose a supported theme, at least one slide and an HTML output path.") }
+              !slides.isEmpty,
+              let safePath = try? FileAndWebTools.checkedPath(outputPath),
+              let url = fileURL(safePath), ["html", "htm"].contains(url.pathExtension.lowercased())
+        else { return failure("Choose a supported theme, at least one slide and a safe HTML output path.") }
+        let allSlideText = ([title] + slides.flatMap { [$0.heading] + $0.bullets + [$0.note ?? ""] }).joined(separator: "\n")
+        guard !HybridToolkit.containsSecret(allSlideText) else { return failure("Sensitive presentation content refused.") }
         let replacing = FileManager.default.fileExists(atPath: url.path)
         let action = replacing ? "Replace" : "Create"
         guard !Task.isCancelled, await approval("\(action) \(url.path) with a \(slides.count)-slide \(palette) presentation?"),
@@ -156,6 +158,9 @@ package enum CreativeMediaTools {
             """
         do {
             try Task.checkCancellation()
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(),
+                                                    withIntermediateDirectories: true,
+                                                    attributes: [.posixPermissions: 0o700])
             let data = Data(html.utf8)
             if replacing {
                 try data.write(to: url, options: .atomic)
@@ -307,12 +312,17 @@ package enum CreativeMediaTools {
             guard let track = movie.tracks(withMediaType: .video).first,
                   let format = (track.formatDescriptions as? [CMFormatDescription])?.first,
                   movie.duration.seconds.isFinite else { return failure("No readable video track.") }
-            let size = CGRect(origin: .zero, size: track.naturalSize).applying(track.preferredTransform).size
+            let size = CGRect(origin: .zero, size: track.naturalSize).applying(track.preferredTransform).standardized.size
+            let durationSec = movie.duration.seconds
+            let fps = Double(track.nominalFrameRate)
+            guard durationSec.isFinite, size.width.isFinite, size.height.isFinite, fps.isFinite else {
+                return failure("Video track contains non-finite metadata.")
+            }
             let codec = format.mediaSubType.description.trimmingCharacters(in: CharacterSet(charactersIn: "'"))
             let summary = String(format: "%.3f s · %.0f×%.0f · %@ · %.2f fps",
-                                 movie.duration.seconds, size.width, size.height, codec, track.nominalFrameRate)
-            let metadata: [String: Any] = ["durationSeconds": movie.duration.seconds, "width": size.width,
-                                           "height": size.height, "codec": codec, "fps": track.nominalFrameRate]
+                                 durationSec, size.width, size.height, codec, fps)
+            let metadata: [String: Any] = ["durationSeconds": durationSec, "width": size.width,
+                                           "height": size.height, "codec": codec, "fps": fps]
             let data = try JSONSerialization.data(withJSONObject: metadata, options: .sortedKeys)
             return success(summary, data: String(decoding: data, as: UTF8.self))
         } catch { return failure("Could not read movie metadata. \(error.localizedDescription)") }
@@ -341,8 +351,9 @@ package enum CreativeMediaTools {
               start.isFinite, start >= 0, durationSec.map({ $0.isFinite && $0 > 0 }) ?? true
         else { return failure("Invalid video operation, source or time range.") }
         let suggested = input.deletingPathExtension().path + "-\(operation.rawValue).\(operation.extensions[0])"
-        guard let output = fileURL(outputPath ?? suggested), operation.extensions.contains(output.pathExtension.lowercased())
-        else { return failure("Choose an output ending in \(operation.extensions.joined(separator: ", ")).") }
+        guard let safeOutputPath = try? FileAndWebTools.checkedPath(outputPath ?? suggested),
+              let output = fileURL(safeOutputPath), operation.extensions.contains(output.pathExtension.lowercased())
+        else { return failure("Choose a safe output ending in \(operation.extensions.joined(separator: ", ")).") }
         let manager = FileManager.default
         guard !manager.fileExists(atPath: output.path) else { return failure("Choose a new output file.") }
         let interval = durationSec.map { " for \($0)s" } ?? ""
@@ -353,12 +364,14 @@ package enum CreativeMediaTools {
         do {
             // Keep incomplete exports private. Exclusive rename also protects against a
             // destination created while approval was pending or an export was running.
+            try manager.createDirectory(at: output.deletingLastPathComponent(),
+                                        withIntermediateDirectories: true,
+                                        attributes: [.posixPermissions: 0o700])
             let folder = try temporaryDirectory(in: output.deletingLastPathComponent())
             defer { try? manager.removeItem(at: folder) }
             let staged = folder.appendingPathComponent(output.lastPathComponent)
             if operation == .ffmpeg {
-                let executable = "/opt/homebrew/bin/ffmpeg"
-                guard manager.isExecutableFile(atPath: executable) else { return failure("ffmpeg is unavailable.") }
+                guard let executable = findFFmpeg() else { return failure("ffmpeg is unavailable.") }
                 var arguments = ["-nostdin", "-n", "-protocol_whitelist", "file", "-ss", String(start), "-i", input.path]
                 if let durationSec { arguments += ["-t", String(durationSec)] }
                 switch output.pathExtension.lowercased() {
@@ -424,7 +437,9 @@ package enum CreativeMediaTools {
         approval: @MainActor @Sendable (String) async -> Bool
     ) async -> ToolResult {
         guard approved else { return failure("Blender scripts require approval.") }
-        let script = scriptBody.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+        let decoded = (!scriptBody.contains(where: \.isNewline) && scriptBody.utf8.contains(UInt8(ascii: "\\")))
+            ? FileAndWebTools.unescapeLiteral(scriptBody) : scriptBody
+        let script = decoded.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
         let forbidden = CharacterSet.controlCharacters.subtracting(CharacterSet(charactersIn: "\n\t"))
         guard !script.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               script.rangeOfCharacter(from: forbidden) == nil, !HybridToolkit.containsSecret(script)
@@ -484,21 +499,34 @@ package enum CreativeMediaTools {
         }
     }
 
+    private static func findFFmpeg() -> String? {
+        let fm = FileManager.default
+        var candidates: [String] = []
+        if let pathEnv = ProcessInfo.processInfo.environment["PATH"] {
+            for dir in pathEnv.split(separator: ":") where !dir.isEmpty {
+                candidates.append(String(dir) + "/ffmpeg")
+            }
+        }
+        candidates.append(contentsOf: ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/usr/bin/ffmpeg"])
+        return candidates.first { fm.isExecutableFile(atPath: $0) }
+    }
+
     private enum MediaError: LocalizedError {
-        case invalidTime, unsupported, exit(Int32)
+        case invalidTime, unsupported, timedOut, exit(Int32)
 
         var errorDescription: String? {
             switch self {
             case .invalidTime: "Choose a time range within the video."
             case .unsupported: "Missing media track or incompatible output format."
+            case .timedOut: "The media process timed out."
             case .exit(let code): "The process exited with status \(code)."
             }
         }
     }
 
-    /// Pass arguments directly, without a shell or inherited credentials. Wait for
-    /// termination even on cancellation so staged files are no longer in use.
-    private static func runProcess(_ executable: String, arguments: [String]) async throws {
+    /// Pass arguments directly, without a shell or inherited credentials. Enforces a
+    /// hard timeout with SIGTERM -> SIGKILL escalation and thread-safe cancellation.
+    private static func runProcess(_ executable: String, arguments: [String], timeoutSeconds: Double = 30.0) async throws {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = arguments
@@ -507,17 +535,52 @@ package enum CreativeMediaTools {
         process.standardOutput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice
         try Task.checkCancellation()
+
+        let state = Mutex<(resumed: Bool, timedOut: Bool)>((false, false))
+        let timer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
+
+        let terminateWithEscalation: @Sendable () -> Void = {
+            guard process.isRunning else { return }
+            let pid = process.processIdentifier
+            process.terminate()
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + .milliseconds(500)) {
+                if process.isRunning { kill(pid, SIGKILL) }
+            }
+        }
+
         let status = try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Int32, Error>) in
-                process.terminationHandler = { continuation.resume(returning: $0.terminationStatus) }
+                let finish: @Sendable (Result<Int32, Error>) -> Void = { result in
+                    let shouldResume = state.withLock { s -> Bool in
+                        guard !s.resumed else { return false }
+                        s.resumed = true
+                        return true
+                    }
+                    guard shouldResume else { return }
+                    timer.cancel()
+                    continuation.resume(with: result)
+                }
+
+                process.terminationHandler = { finishedProcess in
+                    finish(.success(finishedProcess.terminationStatus))
+                }
+                timer.setEventHandler {
+                    state.withLock { $0.timedOut = true }
+                    terminateWithEscalation()
+                }
+                timer.schedule(deadline: .now() + timeoutSeconds)
+                timer.activate()
                 do {
                     try process.run()
-                    if Task.isCancelled, process.isRunning { process.terminate() }
-                } catch { continuation.resume(throwing: error) }
+                    if Task.isCancelled { terminateWithEscalation() }
+                } catch {
+                    finish(.failure(error))
+                }
             }
         } onCancel: {
-            if process.isRunning { process.terminate() }
+            terminateWithEscalation()
         }
+        if state.withLock({ $0.timedOut }) { throw MediaError.timedOut }
         try Task.checkCancellation()
         guard status == 0 else { throw MediaError.exit(status) }
     }

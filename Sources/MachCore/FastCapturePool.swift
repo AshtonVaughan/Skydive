@@ -1,6 +1,7 @@
 import AppKit
 import MachShared
 import Metal
+import Synchronization
 
 /// One task owns one active capture. Borrowers leave the stream running
 /// between observations and call closeAll() when the task ends.
@@ -84,14 +85,45 @@ package actor FastCapturePool {
                 try await stream.start(windowID: context.windowID, fps: fps)
             }
             // nextFrame synchronizes the initial surface and can block on SCK.
-            try await withCheckedThrowingContinuation { (ready: CheckedContinuation<Void, Error>) in
-                DispatchQueue.global(qos: .userInitiated).async {
-                    ready.resume(with: Result {
-                        guard try stream.nextFrame(timeoutMs: 1_500) != nil else {
-                            throw DesktopStateEngine.Failure.offDisplay
+            // Unblock immediately on cancellation so `defer { leave() }` releases `busy`.
+            let pending = Mutex<(continuation: CheckedContinuation<Void, Error>?, cancelled: Bool)>((nil, false))
+            try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { (ready: CheckedContinuation<Void, Error>) in
+                    let alreadyCancelled = pending.withLock { slot -> Bool in
+                        if slot.cancelled || Task.isCancelled {
+                            slot.cancelled = true
+                            return true
                         }
-                    })
+                        slot.continuation = ready
+                        return false
+                    }
+                    if alreadyCancelled {
+                        ready.resume(throwing: CancellationError())
+                        return
+                    }
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        let result: Result<Void, Error> = Result {
+                            guard try stream.nextFrame(timeoutMs: 1_500) != nil else {
+                                throw DesktopStateEngine.Failure.offDisplay
+                            }
+                        }
+                        let continuation = pending.withLock { slot -> CheckedContinuation<Void, Error>? in
+                            let current = slot.continuation
+                            slot.continuation = nil
+                            return current
+                        }
+                        continuation?.resume(with: result)
+                    }
                 }
+            } onCancel: {
+                let continuation = pending.withLock { slot -> CheckedContinuation<Void, Error>? in
+                    slot.cancelled = true
+                    let current = slot.continuation
+                    slot.continuation = nil
+                    return current
+                }
+                continuation?.resume(throwing: CancellationError())
+                Task { await stream.stop() }
             }
             try Task.checkCancellation()
             guard Self.isLive(context), let frame = stream.latest, Self.matches(frame, context) else {

@@ -18,7 +18,13 @@ package enum AdaptiveSettle {
             return SettleProfile(firstChangeTimeoutMs: 450, settleQuietMs: 50)
         case .click, .doubleClick, .rightClick, .element, .drag, .hybrid(.menu):
             return SettleProfile(firstChangeTimeoutMs: 280, settleQuietMs: 35)
-        case .type, .shortcut, .pasteClipboard, .undo, .scroll, .scrollAt, .ask:
+        case .shortcut(let chord):
+            let canonical = PipelinedBatchPolicy.normalizedChord(chord)
+            if canonical.contains("CMD+SHIFT") || PipelinedBatchPolicy.windowSpawningChords.contains(canonical) {
+                return SettleProfile(firstChangeTimeoutMs: 220, settleQuietMs: 35)
+            }
+            return SettleProfile(firstChangeTimeoutMs: 140, settleQuietMs: 25)
+        case .type, .pasteClipboard, .undo, .scroll, .scrollAt, .ask:
             return SettleProfile(firstChangeTimeoutMs: 140, settleQuietMs: 25)
         case .wait, .card, .arrow, .circle, .highlight, .recolor, .clearOverlay,
              .screenshot, .hybrid, .note, .plan, .completed, .done:

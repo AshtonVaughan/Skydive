@@ -1,6 +1,8 @@
+import ApplicationServices
 import CoreVideo
 import Foundation
 import MachShared
+import Synchronization
 
 /// One local routing pass against the immutable observation owned by the engine.
 struct GoalTurn {
@@ -69,8 +71,12 @@ extension GoalObservation {
                 throw DesktopStateEngine.Failure.staleWindow
             }
             let p = screenPoint(x: x, y: y)
-            let px = min(Int(ceil(context.frame.maxX)) - 1, Int(p.x.rounded()))
-            let py = min(Int(ceil(context.frame.maxY)) - 1, Int(p.y.rounded()))
+            let minX = Int(ceil(context.frame.minX))
+            let minY = Int(ceil(context.frame.minY))
+            let maxX = max(minX, Int(ceil(context.frame.maxX)) - 1)
+            let maxY = max(minY, Int(ceil(context.frame.maxY)) - 1)
+            let px = max(minX, min(maxX, Int(p.x.rounded())))
+            let py = max(minY, min(maxY, Int(p.y.rounded())))
             guard context.frame.contains(CGPoint(x: px, y: py)) else { throw DesktopStateEngine.Failure.staleWindow }
             return (px, py)
         }
@@ -116,16 +122,18 @@ extension GoalObservation {
         }
     }
 
-    /// Reject coordinates if the destination changed during inference. A
-    /// flat canvas has no patch identity, so compare the patch bytes directly.
+    /// Reject coordinates if the destination changed substantially during inference.
+    /// Tolerates minor live-page animation or blinking carets (small mean luminance
+    /// delta or small fraction of changed pixels) while catching layout shifts/modals.
     private func unchanged(at p: CGPoint) -> Bool {
         let frame = capture.frame
         guard context.windowID != 0, context.frame.contains(p), let latest = capture.stream.latest,
               latest.screenFrame == frame.screenFrame, latest.windowID == frame.windowID,
               latest.contentPixels == frame.contentPixels else { return false }
         if latest.sequence == frame.sequence { return true }
-        if let hash = ExperienceCache.fingerprint(frame, at: p, in: context) {
-            return hash == ExperienceCache.fingerprint(latest, at: p, in: context)
+        if let hash = ExperienceCache.fingerprint(frame, at: p, in: context),
+           hash == ExperienceCache.fingerprint(latest, at: p, in: context) {
+            return true
         }
         let area = frame.contentPixels
         let x = area.minX + (p.x - context.frame.minX) * area.width / context.frame.width
@@ -138,13 +146,36 @@ extension GoalObservation {
         defer { CVPixelBufferUnlockBaseAddress(a, .readOnly) }
         guard CVPixelBufferLockBaseAddress(b, .readOnly) == kCVReturnSuccess else { return false }
         defer { CVPixelBufferUnlockBaseAddress(b, .readOnly) }
-        guard let left = CVPixelBufferGetBaseAddress(a), let right = CVPixelBufferGetBaseAddress(b) else { return false }
-        let offset = Int(box.minX) * 4
-        for y in Int(box.minY)..<Int(box.maxY) {
-            if memcmp(left + y * CVPixelBufferGetBytesPerRow(a) + offset,
-                      right + y * CVPixelBufferGetBytesPerRow(b) + offset, 4 * Int(box.width)) != 0 { return false }
+        guard let leftRaw = CVPixelBufferGetBaseAddress(a), let rightRaw = CVPixelBufferGetBaseAddress(b) else { return false }
+        let left = leftRaw.assumingMemoryBound(to: UInt8.self)
+        let right = rightRaw.assumingMemoryBound(to: UInt8.self)
+        let strideA = CVPixelBufferGetBytesPerRow(a)
+        let strideB = CVPixelBufferGetBytesPerRow(b)
+        let startX = Int(box.minX), endX = Int(box.maxX)
+        let startY = Int(box.minY), endY = Int(box.maxY)
+        let pixelCount = (endX - startX) * (endY - startY)
+        guard pixelCount > 0 else { return false }
+        var totalLumDiff = 0
+        var changedPixels = 0
+        for row in startY..<endY {
+            let rowA = left + row * strideA
+            let rowB = right + row * strideB
+            for col in startX..<endX {
+                let off = col * 4
+                let bA = Int(rowA[off]), gA = Int(rowA[off + 1]), rA = Int(rowA[off + 2])
+                let bB = Int(rowB[off]), gB = Int(rowB[off + 1]), rB = Int(rowB[off + 2])
+                let lumA = (77 * rA + 150 * gA + 29 * bA) >> 8
+                let lumB = (77 * rB + 150 * gB + 29 * bB) >> 8
+                let diff = abs(lumA - lumB)
+                totalLumDiff += diff
+                if diff > 12 || abs(rA - rB) > 16 || abs(gA - gB) > 16 || abs(bA - bB) > 16 {
+                    changedPixels += 1
+                }
+            }
         }
-        return true
+        let meanLumDelta = Double(totalLumDiff) / Double(pixelCount)
+        let changedFraction = Double(changedPixels) / Double(pixelCount)
+        return meanLumDelta < 6.0 || changedFraction < 0.15
     }
 
     func destination(for action: DesktopAction) -> CGPoint? {
@@ -164,6 +195,7 @@ extension GoalObservation {
         var toolResult: ToolResult?
         var recolorMs: Double?
         var screenshotPath: String?
+        var userDeclined: Bool = false
     }
 
     func dispatch(_ action: DesktopAction, input: NativeInputController, answer: String? = nil,
@@ -179,15 +211,47 @@ extension GoalObservation {
         let window: CGWindowID? = id == 0 ? nil : id
         if let p = action.primaryPoint, !unchanged(at: p) { throw DesktopStateEngine.Failure.staleWindow }
         func ok(_ sent: Bool) -> DispatchOutcome { DispatchOutcome(sent: sent) }
+        let declined = Mutex(false)
+        let trackedApproval: (@MainActor @Sendable (String) async -> Bool)? = approveCommand.map { handler in
+            { prompt in
+                let allowed = await handler(prompt)
+                if !allowed { declined.withLock { $0 = true } }
+                return allowed
+            }
+        }
+        func toolOutcome(_ result: ToolResult) -> DispatchOutcome {
+            if declined.withLock({ $0 }) {
+                return DispatchOutcome(sent: false, toolResult: result, userDeclined: true)
+            }
+            return DispatchOutcome(sent: true, toolResult: result)
+        }
         switch action {
         case let .element(key):
-            if snapshot.element(key)?.menu == true {
+            guard let target = snapshot.element(key) else {
+                return DispatchOutcome(
+                    sent: false,
+                    toolResult: ToolResult(
+                        ok: false,
+                        summary: "Element E \(key) is not present in the current observation. Choose an enabled element ID from snapshot.elements or use image coordinates.",
+                        data: nil, groundedPoint: nil
+                    )
+                )
+            }
+            if target.menu {
                 try input.pressMenuItem(verifiedMenuItem(key), expectedPID: pid, expectedWindowID: window)
             } else {
                 let live = try verifiedElement(key)
                 let item = live.item
                 guard id != 0, frame.contains(item.activationPoint) else { throw DesktopStateEngine.Failure.staleWindow }
-                if (try? input.pressAX(live.handle, expectedPID: pid, expectedWindowID: id)) == true { return ok(true) }
+                do {
+                    if try input.pressAX(live.handle, expectedPID: pid, expectedWindowID: id) { return ok(true) }
+                } catch is InputRevoked {
+                    throw InputRevoked()
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    // Unsupported or unconfirmed AXPress falls back to guarded pointer click below.
+                }
                 guard !input.aborted else { throw CancellationError() }
                 return ok(try input.click(at: item.activationPoint, newCommand: true, expectedPID: pid,
                                           expectedWindowID: id, expectedWindowFrame: frame,
@@ -237,6 +301,44 @@ extension GoalObservation {
             return ok(try await input.drag(from: CGPoint(x: x, y: y), to: end, expectedPID: pid,
                                            expectedWindowID: id, expectedWindowFrame: frame))
         case .type(let text):
+            if context.appBundleId.caseInsensitiveCompare("com.apple.finder") == .orderedSame ||
+                context.appName.caseInsensitiveCompare("Finder") == .orderedSame {
+                let editableFinderRoles: Set<String> = [
+                    kAXTextFieldRole, kAXTextAreaRole, kAXComboBoxRole, kAXSearchFieldSubrole
+                ]
+                let liveFocus = UniversalAppObserver.focus(in: context).node ?? focusedNode
+                let isEditable = liveFocus.map { editableFinderRoles.contains($0.item.role) } ?? false
+                let inFinderFileList: Bool = {
+                    guard let node = liveFocus, node.item.role == kAXTextFieldRole, !snapshot.modal else { return false }
+                    var cursor: AXUIElement? = node.handle
+                    for _ in 0..<8 {
+                        guard let cur = cursor,
+                              let fields = DesktopStateEngine.read(cur, [kAXRoleAttribute, kAXParentAttribute], timeout: 0.05)
+                        else { break }
+                        let role = fields[0] as? String
+                        if role == kAXSheetRole || role == kAXComboBoxRole || role == kAXToolbarRole { return false }
+                        if role == kAXOutlineRole || role == kAXRowRole || role == kAXBrowserRole || role == kAXTableRole {
+                            return true
+                        }
+                        if CFGetTypeID(fields[1]) == AXUIElementGetTypeID() {
+                            cursor = (fields[1] as! AXUIElement)
+                        } else {
+                            break
+                        }
+                    }
+                    return false
+                }()
+                if !isEditable || inFinderFileList {
+                    return DispatchOutcome(
+                        sent: false,
+                        toolResult: ToolResult(
+                            ok: false,
+                            summary: "No editable text field focused in Finder; open Go to Folder (Shift+Cmd+G) or search first.",
+                            data: nil, groundedPoint: nil
+                        )
+                    )
+                }
+            }
             try verifyFocus()
             if let handle = focusHandle, snapshot.focused?.value == "",
                try input.setAXValue(text, on: handle, expectedPID: pid, expectedWindowID: window) { return ok(true) }
@@ -247,7 +349,8 @@ extension GoalObservation {
             try input.shortcut(chord, expectedPID: pid, expectedWindowID: window)
         case .scroll(let dy):
             guard id != 0 else { throw DesktopStateEngine.Failure.staleWindow }
-            try input.scroll(by: dy, expectedPID: pid, expectedWindowID: id, expectedWindowFrame: frame)
+            try input.scroll(by: dy, at: CGPoint(x: frame.midX, y: frame.midY),
+                             expectedPID: pid, expectedWindowID: id, expectedWindowFrame: frame)
         case let .scrollAt(x, y, dy):
             try input.scroll(by: dy, at: CGPoint(x: x, y: y), expectedPID: pid,
                              expectedWindowID: id, expectedWindowFrame: frame)
@@ -283,7 +386,17 @@ extension GoalObservation {
         case let .recolor(targetID, color):
             guard let overlay else { return ok(true) }
             let recolorStart = MachClock.nowNanos()
-            _ = await MainActor.run { overlay.recolor(id: targetID, colorName: color) }
+            let updated = await MainActor.run { overlay.recolor(id: targetID, colorName: color) }
+            guard updated else {
+                return DispatchOutcome(
+                    sent: false,
+                    toolResult: ToolResult(
+                        ok: false,
+                        summary: "Overlay '\(targetID)' not found or color '\(color)' invalid.",
+                        data: nil, groundedPoint: nil
+                    )
+                )
+            }
             return DispatchOutcome(sent: true, recolorMs: MachClock.elapsedMs(since: recolorStart))
         case .clearOverlay:
             guard let overlay else { return ok(true) }
@@ -314,13 +427,33 @@ extension GoalObservation {
         case let .hybrid(command):
             switch command {
             case let .menu(path):
-                _ = try MenuBarObserver.invokeMenu(path: path, pid: pid)
-                return ok(true)
+                do {
+                    _ = try MenuBarObserver.invokeMenu(path: path, pid: pid)
+                    return ok(true)
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch is InputRevoked {
+                    throw InputRevoked()
+                } catch let blocked as InputGuardBlocked {
+                    throw blocked
+                } catch let error as DesktopStateEngine.Failure where error == .untrusted {
+                    throw error
+                } catch {
+                    return DispatchOutcome(
+                        sent: false,
+                        toolResult: ToolResult(
+                            ok: false,
+                            summary: "Menu '\(path)' failed: \(error.localizedDescription)",
+                            data: nil, groundedPoint: nil
+                        )
+                    )
+                }
             case let .zoom(x, y, w, h, query):
                 let result = try await HybridToolkit.zoomCrop(
                     pixelBuffer: capture.frame.pixelBuffer,
                     normalizedRect: CGRect(x: x, y: y, width: w, height: h),
-                    screenFrame: frame, query: query, holoMode: holoMode
+                    screenFrame: frame, query: query, holoMode: holoMode,
+                    contentPixels: capture.frame.contentPixels
                 )
                 return DispatchOutcome(sent: result.ok, toolResult: result)
             case let .focusWindow(app, title):
@@ -330,7 +463,7 @@ extension GoalObservation {
                 let result = await MainActor.run { HybridToolkit.openURL(url) }
                 return DispatchOutcome(sent: result.ok, toolResult: result)
             case .listTabs:
-                let result = await MainActor.run { HybridToolkit.listBrowserTabs() }
+                let result = await Task.detached(priority: .userInitiated) { HybridToolkit.listBrowserTabs() }.value
                 return DispatchOutcome(sent: result.ok, toolResult: result)
             case .readClipboard:
                 let result = await MainActor.run { HybridToolkit.readClipboardSafe() }
@@ -345,38 +478,47 @@ extension GoalObservation {
                 let result = HybridToolkit.runReadTool(kind: kind, argument: argument)
                 return DispatchOutcome(sent: true, toolResult: result)
             case let .runCmd(cmd):
-                guard let approveCommand else {
+                guard let trackedApproval else {
                     return DispatchOutcome(sent: true, toolResult: ToolResult(ok: false, summary: "Command execution requires approval.", data: nil, groundedPoint: nil))
                 }
-                let result = await HybridToolkit.runWriteCommand(cmd, approved: true, approval: approveCommand)
-                return DispatchOutcome(sent: true, toolResult: result)
+                let result = await HybridToolkit.runWriteCommand(cmd, approved: true, approval: trackedApproval)
+                return toolOutcome(result)
             case let .remember(scope, key, value):
                 let bundle = scope.lowercased() == "app" ? context.appBundleId : nil
                 let saved = memoryStore?.remember(scope: scope, key: key, value: value, bundleID: bundle) ?? false
                 return DispatchOutcome(sent: true, toolResult: ToolResult(ok: saved, summary: saved ? "Remembered \(key)" : "Refused to store sensitive value", data: nil, groundedPoint: nil))
             case let .forget(key):
                 let removed = memoryStore?.forget(key: key) ?? false
-                return DispatchOutcome(sent: true, toolResult: ToolResult(ok: true, summary: removed ? "Forgot \(key)" : "\(key) was not stored", data: nil, groundedPoint: nil))
+                let summary: String
+                if removed {
+                    summary = "Forgot \(key)"
+                } else {
+                    let keys = (memoryStore?.standing.allEntries().map(\.key) ?? [])
+                        + (memoryStore?.apps.allQuirks().map(\.key) ?? [])
+                    let list = keys.isEmpty ? "none" : keys.joined(separator: ", ")
+                    summary = "No rule matched \(key); current keys: \(list)"
+                }
+                return DispatchOutcome(sent: true, toolResult: ToolResult(ok: removed, summary: summary, data: nil, groundedPoint: nil))
             case .checklist:
                 return ok(true)
             case let .writeFile(path, content):
                 let result = await FileAndWebTools.writeFile(
-                    path: path, content: content, approved: approveCommand != nil,
-                    approval: approveCommand ?? { _ in false }
+                    path: path, content: content, approved: trackedApproval != nil,
+                    approval: trackedApproval ?? { _ in false }
                 )
-                return DispatchOutcome(sent: true, toolResult: result)
+                return toolOutcome(result)
             case let .patchFile(path, target, replacement):
                 let result = await FileAndWebTools.patchFile(
                     path: path, target: target, replacement: replacement,
-                    approved: approveCommand != nil, approval: approveCommand ?? { _ in false }
+                    approved: trackedApproval != nil, approval: trackedApproval ?? { _ in false }
                 )
-                return DispatchOutcome(sent: true, toolResult: result)
+                return toolOutcome(result)
             case let .organizeFiles(directory, strategy, dryRun):
                 let result = await FileAndWebTools.organizeFiles(
                     directory: directory, strategy: strategy, dryRun: dryRun,
-                    approved: dryRun || approveCommand != nil, approval: approveCommand ?? { _ in false }
+                    approved: dryRun || trackedApproval != nil, approval: trackedApproval ?? { _ in false }
                 )
-                return DispatchOutcome(sent: true, toolResult: result)
+                return toolOutcome(result)
             case .undoOrganize:
                 let result = FileAndWebTools.undoLastOrganize()
                 return DispatchOutcome(sent: true, toolResult: result)
@@ -388,7 +530,8 @@ extension GoalObservation {
                 return DispatchOutcome(sent: true, toolResult: result)
             case let .watchScreen(seconds, frames):
                 let board = try await TemporalScreenWatcher.watchScreen(
-                    durationSeconds: seconds, frameCount: frames, context: context
+                    durationSeconds: seconds, frameCount: frames, context: context,
+                    existingStream: capture.stream
                 )
                 let crop = DeepSeekCloudBrain.Crop(jpeg: board.contactSheetJPEG, pixelRect: CGRect(x: 0, y: 0, width: 1280, height: 720))
                 let result = ToolResult(ok: true, summary: board.summary, data: nil, zoomCrop: crop, groundedPoint: nil)
@@ -399,9 +542,9 @@ extension GoalObservation {
                 let result = ToolResult(ok: true, summary: "Analyzed screen.", data: digest, groundedPoint: nil)
                 return DispatchOutcome(sent: true, toolResult: result)
             case let .mailDraft(to, subject, body):
-                let result = await MainActor.run {
+                let result = await Task.detached(priority: .userInitiated) {
                     CreativeMediaTools.draftEmail(to: to, subject: subject, body: body, attachmentPath: nil)
-                }
+                }.value
                 return DispatchOutcome(sent: true, toolResult: result)
             case let .deckBuild(outputPath, theme, title, slidesSpec):
                 let parsedSlides: [(heading: String, bullets: [String], note: String?)] = slidesSpec
@@ -420,9 +563,9 @@ extension GoalObservation {
                     }
                 let result = await CreativeMediaTools.buildPresentationHTML(
                     title: title, slides: parsedSlides, theme: theme, outputPath: outputPath,
-                    approved: approveCommand != nil, approval: approveCommand ?? { _ in false }
+                    approved: trackedApproval != nil, approval: trackedApproval ?? { _ in false }
                 )
-                return DispatchOutcome(sent: true, toolResult: result)
+                return toolOutcome(result)
             case let .videoOp(op, input, output, startSec, durationSec):
                 let result: ToolResult
                 if op.lowercased() == "probe" {
@@ -431,16 +574,16 @@ extension GoalObservation {
                     result = await CreativeMediaTools.videoOperate(
                         op: op, inputPath: input, outputPath: output,
                         startSec: startSec, durationSec: durationSec,
-                        approved: approveCommand != nil, approval: approveCommand ?? { _ in false }
+                        approved: trackedApproval != nil, approval: trackedApproval ?? { _ in false }
                     )
                 }
-                return DispatchOutcome(sent: true, toolResult: result)
+                return toolOutcome(result)
             case let .blenderPy(script):
                 let result = await CreativeMediaTools.blenderScriptHelper(
                     scriptBody: script, blendFilePath: nil,
-                    approved: approveCommand != nil, approval: approveCommand ?? { _ in false }
+                    approved: trackedApproval != nil, approval: trackedApproval ?? { _ in false }
                 )
-                return DispatchOutcome(sent: true, toolResult: result)
+                return toolOutcome(result)
             }
         default: return ok(false)
         }

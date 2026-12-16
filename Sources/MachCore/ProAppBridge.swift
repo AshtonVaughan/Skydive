@@ -1,4 +1,6 @@
+import AppKit
 import CoreServices
+import Darwin
 import Foundation
 
 public enum ProAppBridge {
@@ -54,6 +56,13 @@ public enum ProAppBridge {
         case "com.apple.calculator":
             return ["basic": "CMD+1", "scientific": "CMD+2", "programmer": "CMD+3",
                     "clear": "ESC", "clear all": "OPT+ESC", "equals": "="]
+        case "com.apple.freeform":
+            return ["new board": "CMD+N", "zoom to fit": "CMD+0", "zoom in": "CMD+=",
+                    "zoom out": "CMD+-", "find": "CMD+F", "duplicate": "CMD+D"]
+        case "com.apple.notes":
+            return ["new note": "CMD+N", "new checklist": "CMD+SHIFT+L", "find": "CMD+F",
+                    "find in all notes": "CMD+OPT+F", "title": "CMD+SHIFT+T",
+                    "heading": "CMD+SHIFT+H", "body": "CMD+SHIFT+B"]
         default:
             return [:]
         }
@@ -66,7 +75,8 @@ public enum ProAppBridge {
              "com.apple.finalcut", "com.apple.finalcutpro", "com.adobe.aftereffects",
              "com.apple.logic10", "com.apple.logicpro", "com.unity3d.unityeditor",
              "com.epicgames.unrealeditor", "com.epicgames.ue4editor", "org.godotengine.godot",
-             "com.apple.calculator", "com.apple.preview", "com.google.chrome", "com.apple.safari":
+             "com.apple.calculator", "com.apple.preview", "com.google.chrome", "com.apple.safari",
+             "com.apple.freeform":
             return true
         default:
             break
@@ -84,7 +94,7 @@ public enum ProAppBridge {
              "davinci resolve", "davinci resolve studio", "final cut", "final cut pro",
              "after effects", "logic pro", "logic pro x", "unity", "unity editor", "unreal",
              "unreal engine", "unrealeditor", "unreal editor", "godot", "godot engine",
-             "calculator", "preview", "chrome", "google chrome", "safari":
+             "calculator", "preview", "chrome", "google chrome", "safari", "freeform":
             return true
         default:
             return false
@@ -111,21 +121,82 @@ public enum ProAppBridge {
         }
     }
 
-    /// One URL per tab, in window order. Does not launch Safari to inspect it.
-    @MainActor
+    /// One URL per tab, in window order. Runs via `/usr/bin/osascript` off `@MainActor`
+    /// with a hard 3-second timeout and never launches Safari.
     public static func safariTabs() -> [String] {
-        (try? run("""
-            if application id "com.apple.Safari" is not running then return {}
-            with timeout of 5 seconds
-                tell application id "com.apple.Safari"
-                    set addresses to {}
-                    repeat with browserWindow in windows
-                        set addresses to addresses & (URL of every tab of browserWindow)
-                    end repeat
-                    return addresses
-                end tell
-            end timeout
-            """)) ?? []
+        guard !NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.Safari").isEmpty else {
+            return []
+        }
+        let script = """
+            tell application id "com.apple.Safari"
+                set addresses to {}
+                repeat with browserWindow in windows
+                    try
+                        repeat with t in tabs of browserWindow
+                            try
+                                set u to URL of t
+                                if u is not missing value and u is not "" then
+                                    set end of addresses to u
+                                end if
+                            end try
+                        end repeat
+                    end try
+                end repeat
+                set AppleScript's text item delimiters to linefeed
+                return addresses as text
+            end tell
+            """
+        guard let output = runOsascript(script, timeoutSeconds: 3.0) else { return [] }
+        return output.split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+    }
+
+    /// Run an AppleScript via `/usr/bin/osascript` off the main actor with a hard timeout.
+    package static func runOsascript(_ script: String, arguments: [String] = [],
+                                     timeoutSeconds: Double = 3.0) -> String? {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        process.arguments = ["-e", script] + arguments
+        process.environment = ["PATH": "/usr/bin:/bin"]
+        process.standardInput = FileHandle.nullDevice
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = FileHandle.nullDevice
+        let reader = pipe.fileHandleForReading
+        defer { try? reader.close() }
+        let fd = reader.fileDescriptor
+        guard fcntl(fd, F_SETFL, O_NONBLOCK) == 0 else { return nil }
+        let done = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in done.signal() }
+        let deadline = DispatchTime.now() + timeoutSeconds
+        do { try process.run() } catch { return nil }
+        let pid = process.processIdentifier
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+        while true {
+            let now = DispatchTime.now()
+            if now >= deadline {
+                if process.isRunning { kill(pid, SIGKILL) }
+                return nil
+            }
+            let count = Darwin.read(fd, &buffer, buffer.count)
+            if count > 0 {
+                let remaining = max(0, 65_536 - data.count)
+                if remaining > 0 { data.append(contentsOf: buffer.prefix(min(count, remaining))) }
+            } else if count == 0 {
+                if done.wait(timeout: deadline) == .success { break }
+            } else if errno == EAGAIN {
+                let remMs = (deadline.uptimeNanoseconds - now.uptimeNanoseconds) / 1_000_000
+                _ = poll(&pfd, 1, Int32(min(remMs, 20)))
+            } else if errno != EINTR {
+                if process.isRunning { kill(pid, SIGKILL) }
+                return nil
+            }
+        }
+        guard process.terminationStatus == 0 else { return nil }
+        return String(decoding: data, as: UTF8.self)
     }
 
     /// Validate the entire batch before creating any tabs. Existing tabs are never reused.

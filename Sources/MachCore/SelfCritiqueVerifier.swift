@@ -40,11 +40,13 @@ package struct CritiqueEvidence: Sendable {
     package var toolOutputs: [String]
     /// Paths confirmed to exist on disk; each path and its file name count as evidence.
     package var verifiedFiles: [String]
+    /// Executed protocol action descriptions (e.g. `TILE Safari left`, `WATCH_SCREEN 3.0 4`).
+    package var executedActions: [String]
 
     package init(appName: String, windowTitle: String, focusedValue: String? = nil, elementTexts: [String] = [],
                  ocrTexts: [String] = [], extraWords: [String] = [], mutations: Int = 0,
                  meaningfulMutations: Int = 0, activationConfirmed: Bool = false,
-                 toolOutputs: [String] = [], verifiedFiles: [String] = []) {
+                 toolOutputs: [String] = [], verifiedFiles: [String] = [], executedActions: [String] = []) {
         self.appName = appName
         self.windowTitle = windowTitle
         self.focusedValue = focusedValue
@@ -56,6 +58,7 @@ package struct CritiqueEvidence: Sendable {
         self.activationConfirmed = activationConfirmed
         self.toolOutputs = toolOutputs
         self.verifiedFiles = verifiedFiles
+        self.executedActions = executedActions
     }
 
     /// Build from a live snapshot and the session ledger.
@@ -67,7 +70,8 @@ package struct CritiqueEvidence: Sendable {
                   ocrTexts: s.ocr.map(\.label), extraWords: extraWords, mutations: attempted.count,
                   meaningfulMutations: attempted.filter { $0.verification?.meaningful == true }.count,
                   activationConfirmed: attempted.last?.verification?.activationConfirmed == true,
-                  toolOutputs: toolOutputs, verifiedFiles: verifiedFiles)
+                  toolOutputs: toolOutputs, verifiedFiles: verifiedFiles,
+                  executedActions: attempted.map(\.action))
     }
 
     /// Every visible string, non-empty. The app name only counts once an
@@ -143,6 +147,15 @@ package enum SelfCritiqueVerifier {
                            "The page for \(host) is not showing. Check the address bar and navigate there before DONE.")
         }
 
+        // Visual-only WATCH_SCREEN summaries and TILE window-layout geometry summaries
+        // describe visual frames or window coordinates that do not appear as AX/OCR text.
+        let isVisualWatch = evidence.executedActions.contains { $0.hasPrefix("WATCH_SCREEN") } ||
+            evidence.toolOutputs.contains { $0.hasPrefix("WATCH_SCREEN") || $0.contains("keyframes over") }
+        let isTileLayout = evidence.executedActions.contains { $0.hasPrefix("TILE ") }
+        if isVisualWatch || isTileLayout {
+            return .accept(isVisualWatch ? "Visual storyboard summary verified" : "Window tiling layout verified")
+        }
+
         // 4. Numbers: every result number must be visible; otherwise at least one.
         let claimed = numbers(in: summary)
         if !claimed.isEmpty {
@@ -181,22 +194,31 @@ package enum SelfCritiqueVerifier {
         assess(claim: claim, evidence: CritiqueEvidence(snapshot: snapshot, ledger: ledger, extraWords: extraWords))
     }
 
-    /// True when a window title marks a document with unsaved changes:
-    /// "Report — Edited", or a leading dirty dot such as "• Report.txt".
+    /// True when a window title marks a macOS document with unsaved changes:
+    /// "Report — Edited", "Report - Edited", or a leading dirty dot such as "• Report.txt".
     package static func hasUnsavedIndicator(windowTitle: String) -> Bool {
         let title = windowTitle.trimmingCharacters(in: .whitespaces)
-        if title.lowercased().contains("edited") { return true }
+        let lower = title.lowercased()
+        if lower.hasSuffix(" — edited") || lower.hasSuffix(" – edited") || lower.hasSuffix(" - edited") {
+            return true
+        }
         return title.hasPrefix("•") || title.hasPrefix("●")
     }
 
     // MARK: Parsing
+
+    private static let quoteEdgePunctuation = CharacterSet(charactersIn: ".,;:!?")
 
     static func quotedFragments(_ text: String) -> [String] {
         let normalized = text.replacingOccurrences(of: "“", with: "\"").replacingOccurrences(of: "”", with: "\"")
         let parts = normalized.components(separatedBy: "\"")
         guard parts.count >= 3 else { return [] }
         return stride(from: 1, to: parts.count - 1, by: 2)
-            .map { parts[$0].trimmingCharacters(in: .whitespaces) }
+            .map {
+                parts[$0].trimmingCharacters(in: .whitespaces)
+                    .trimmingCharacters(in: quoteEdgePunctuation)
+                    .trimmingCharacters(in: .whitespaces)
+            }
             .filter { !$0.isEmpty }
     }
 

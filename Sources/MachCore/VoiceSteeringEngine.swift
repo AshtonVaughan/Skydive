@@ -407,26 +407,37 @@ public struct VoiceSteeringClassifier: Sendable {
         "beige", "maroon", "olive", "transparent", "clear", "rainbow",
     ]
     private static let shades: Set<String> = ["dark", "light", "bright", "pale", "deep", "neon", "pastel", "hot", "sky", "royal", "baby"]
-    private static let recolorVerbs: Set<String> = ["make", "change", "turn", "set", "color", "colour", "paint", "switch", "use"]
+    private static let recolorVerbs: Set<String> = ["make", "change", "turn", "set", "color", "colour", "paint", "recolor", "switch", "use"]
     private static let recolorTargets: Set<String> = [
-        "it", "background", "overlay", "glow", "highlight", "cursor", "orb", "border", "outline",
-        "theme", "color", "colour", "this", "that", "backdrop", "hud", "bubble",
+        "it", "background", "overlay", "overlays", "glow", "highlight", "highlights", "cursor", "orb",
+        "border", "outline", "theme", "color", "colour", "this", "that", "backdrop", "hud", "bubble",
+        "card", "cards", "annotation", "annotations", "box", "boxes", "circle", "circles", "arrow", "arrows",
+        "guide", "guides", "reply"
+    ]
+    private static let recolorOrdinals: Set<String> = [
+        "first", "second", "third", "fourth", "fifth", "1st", "2nd", "3rd", "4th", "5th",
+        "last", "latest", "all", "every", "1", "2", "3", "4", "5"
     ]
 
     private static func recolor(_ t: [String]) -> String? {
-        guard t.count <= 9, let verbIndex = t.firstIndex(where: recolorVerbs.contains),
-              let colorIndex = t.lastIndex(where: colors.contains), colorIndex > verbIndex
+        let normalized = t.map { token -> String in
+            if token.hasSuffix("'s"), token.count > 2 { return String(token.dropLast(2)) }
+            return token
+        }
+        guard normalized.count <= 12, let verbIndex = normalized.firstIndex(where: recolorVerbs.contains),
+              let colorIndex = normalized.lastIndex(where: colors.contains), colorIndex > verbIndex
         else { return nil }
-        let between = t[(verbIndex + 1)..<colorIndex]
-        guard between.contains(where: recolorTargets.contains) || t[verbIndex] == "color" || t[verbIndex] == "colour"
-                || t[verbIndex] == "paint" else { return nil }
-        // Every word between the verb and the color must be a target, article or preposition.
-        let glue: Set<String> = ["the", "a", "to", "into", "in", "back", "its", "it's", "your", "overlay's", "of", "more", "be"]
-        guard between.allSatisfy({ recolorTargets.contains($0) || glue.contains($0) || shades.contains($0) || colors.contains($0) })
-        else { return nil }
+        let between = normalized[(verbIndex + 1)..<colorIndex]
+        guard between.contains(where: recolorTargets.contains) || normalized[verbIndex] == "color" || normalized[verbIndex] == "colour"
+                || normalized[verbIndex] == "paint" || normalized[verbIndex] == "recolor" else { return nil }
+        // Every word between the verb and the color must be a target, ordinal, article or preposition.
+        let glue: Set<String> = ["the", "a", "an", "to", "into", "in", "back", "its", "it's", "your", "overlay's", "of", "more", "be", "active", "current"]
+        guard between.allSatisfy({
+            recolorTargets.contains($0) || recolorOrdinals.contains($0) || glue.contains($0) || shades.contains($0) || colors.contains($0)
+        }) else { return nil }
         var start = colorIndex
-        while start > verbIndex + 1, shades.contains(t[start - 1]) { start -= 1 }
-        return t[start...colorIndex].joined(separator: " ")
+        while start > verbIndex + 1, shades.contains(normalized[start - 1]) { start -= 1 }
+        return normalized[start...colorIndex].joined(separator: " ")
     }
 
     // MARK: Relative adjustments

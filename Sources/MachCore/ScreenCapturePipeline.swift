@@ -49,8 +49,7 @@ public struct CapturedFrame {
         guard screenFrame.contains(screenPoint) else { return false }
         let display = CGDisplayBounds(CGMainDisplayID())
         guard let windowID else { return display == screenFrame }
-        let appKitPoint = CGPoint(x: screenPoint.x, y: display.height - screenPoint.y)
-        guard NSWindow.windowNumber(at: appKitPoint, belowWindowWithWindowNumber: 0) == Int(windowID),
+        guard TopmostWindowGuard.topmostWindowID(at: screenPoint) == windowID,
               let windows = CGWindowListCopyWindowInfo(.optionIncludingWindow, windowID) as? [[String: Any]],
               let info = windows.first, info[kCGWindowIsOnscreen as String] as? Bool == true,
               let bounds = rectValue(info[kCGWindowBounds as String]) else { return false }

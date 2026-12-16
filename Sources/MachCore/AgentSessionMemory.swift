@@ -17,7 +17,8 @@ package struct PostActionVerification: Codable, Sendable {
     package let verifiedOutcome: String
 
     package var meaningful: Bool {
-        applicationChanged || windowChanged || modalAppeared || axChanged || focusChanged || valueChanged || visualDeltaPct >= 0.02
+        applicationChanged || windowChanged || modalAppeared || axChanged || focusChanged || valueChanged ||
+            activationConfirmed == true || visualDeltaPct >= 0.002
     }
 
     package init(visualDeltaPct: Double, axChanged: Bool, focusChanged: Bool = false, valueChanged: Bool = false,
@@ -95,7 +96,7 @@ package struct PostActionVerification: Codable, Sendable {
                 syntheticVerified = true
                 outcome = "Updated task checklist"
             case .menu(let path):
-                syntheticVerified = ax || app || window || modal || delta >= 0.02
+                syntheticVerified = ax || app || window || modal || delta >= 0.002
                 outcome = syntheticVerified ? "Invoked menu \(path)" : "Menu command had no visible effect"
             case .focusWindow:
                 syntheticVerified = app || window || focus
@@ -150,12 +151,12 @@ package struct PostActionVerification: Codable, Sendable {
             } else if modal { outcome = "Modal appeared" }
             else if app { outcome = "Application changed" }
             else if window { outcome = "Window changed" }
-            else if case .type(let text) = action, value, b.focused?.value?.contains(text) == true {
+            else if case .type(let text) = action, value, b.focused?.value?.localizedCaseInsensitiveContains(text) == true {
                 outcome = "Entered text visible in focused control"
             } else if focus { outcome = "Focus changed" }
             else if value { outcome = "Focused value changed" }
             else if ax { outcome = "Accessibility state changed" }
-            else if delta >= 0.02 { outcome = "Visual change only" }
+            else if delta >= 0.002 { outcome = "Visual change only" }
             else { outcome = "No meaningful change observed" }
         }
         self.init(visualDeltaPct: delta, axChanged: ax || syntheticVerified, focusChanged: focus, valueChanged: value,

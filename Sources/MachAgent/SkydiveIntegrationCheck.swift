@@ -203,11 +203,15 @@ private func checkSkydiveWindowGuard() throws {
                 [window("Safari", app, 21, 0, parent.offsetBy(dx: 30, dy: 30)), document])
     try blocked("a small titled same-app window",
                 [window("Safari", app, 22, 0, CGRect(x: 300, y: 300, width: 300, height: 120), title: "Downloads"), document])
-    try blocked("a same-app layer-8 modal panel",
-                [window("Safari", app, 99, 8, CGRect(x: 400, y: 300, width: 420, height: 200)), document])
-    try blocked("a foreign floating panel",
-                [window("Notes", other, 31, 3, CGRect(x: 1400, y: 100, width: 300, height: 300)), document])
-    for owner in ["SecurityAgent", "UserNotificationCenter", "CoreServicesUIAgent"] {
+    // Same-app attached sheets/modal panels are allowed (e.g. Save/Open/Print sheets).
+    try keyboard([window("Safari", app, 99, 8, CGRect(x: 400, y: 300, width: 420, height: 200)), document])
+    // Non-overlapping foreign floating panel away from the document is allowed; overlapping foreign modal is blocked.
+    try keyboard([window("Notes", other, 31, 3, CGRect(x: 1400, y: 100, width: 300, height: 300)), document])
+    try blocked("an overlapping foreign high-layer modal",
+                [window("Notes", other, 32, 10, CGRect(x: 400, y: 300, width: 420, height: 240)), document])
+    // Non-focused UserNotificationCenter banner away from document is allowed; SecurityAgent/CoreServicesUIAgent always block.
+    try keyboard([trafficLights, window("UserNotificationCenter", other, 91, 8, CGRect(x: 1500, y: 40, width: 360, height: 90)), document])
+    for owner in ["SecurityAgent", "CoreServicesUIAgent"] {
         try blocked("a protected \(owner) dialog",
                     [window(owner, other, 90, 8, CGRect(x: 600, y: 400, width: 420, height: 180)), document])
         try blocked("a protected \(owner) dialog beside a child overlay",

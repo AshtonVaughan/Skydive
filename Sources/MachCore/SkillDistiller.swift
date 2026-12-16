@@ -79,8 +79,11 @@ package enum SkillDistiller {
         }
 
         var isInspection: Bool {
-            instruction == "LIST_TABS" || instruction.hasPrefix("READ_TOOL ") ||
-                instruction.hasPrefix("Scroll ") || instruction.hasPrefix("ZOOM ")
+            instruction == "LIST_TABS" || instruction == "READ_CLIPBOARD" ||
+                instruction == "ANALYZE_SCREEN" || instruction.hasPrefix("READ_TOOL ") ||
+                instruction.hasPrefix("Scroll ") || instruction.hasPrefix("ZOOM ") ||
+                instruction.hasPrefix("WEB_READ ") || instruction.hasPrefix("WEB_SEARCH ") ||
+                instruction.hasPrefix("WATCH_SCREEN ")
         }
 
         func pairsWith(_ next: Step) -> Bool {
@@ -285,6 +288,24 @@ package enum SkillDistiller {
         if ["overlay displayed", "overlay recolored", "overlays cleared"].contains(value) {
             return "Verify the current overlays and target bounds."
         }
+        if value.hasPrefix("wrote ") || value.hasPrefix("patched ") || value.hasPrefix("saved ") ||
+            value.hasPrefix("built presentation") {
+            return "Verify the output file exists on disk."
+        }
+        if value.hasPrefix("organized ") || value.hasPrefix("planned ") || value.hasPrefix("restored ") {
+            return "Verify the organized folder layout."
+        }
+        if value.hasPrefix("read ") || value.hasPrefix("found ") || value.hasPrefix("analyzed screen") ||
+            value.hasPrefix("watched screen") || value.hasPrefix("captured ") ||
+            value.hasPrefix("clipboard ") || value.hasPrefix("copied ") ||
+            value.hasPrefix("opened mail draft") || value.hasPrefix("mail draft opened") ||
+            value.hasPrefix("opened a draft") || value.hasPrefix("video ") ||
+            value.hasPrefix("blender ") || value.hasPrefix("command exited with status 0") ||
+            value == "command completed" || value.hasPrefix("remembered ") ||
+            value.hasPrefix("forgot ") || value.hasPrefix("updated task checklist") ||
+            value.hasPrefix("saved to standing memory") || value.hasPrefix("removed from standing memory") {
+            return "Verify the tool result matches the requested outcome."
+        }
         guard value.firstMatch(of: #/^(verified|confirmed|ok|success|successful|succeeded|changed|visible|opened|created|saved|exported|applied|selected|captured|displayed|completed|passed|accessibility state changed|screenshot captured|value changed|text visible)\b/#) != nil
         else { return nil }
         return "Confirm the expected UI state before continuing."
@@ -306,6 +327,22 @@ package enum SkillDistiller {
             return "MENU " + parts.joined(separator: " > ")
         case "OPEN_URL": return "OPEN_URL {url}"
         case "LIST_TABS": return "LIST_TABS"
+        case "READ_CLIPBOARD": return "READ_CLIPBOARD"
+        case "SET_CLIPBOARD": return "SET_CLIPBOARD {value}"
+        case "WRITE_FILE": return "WRITE_FILE {path} {content}"
+        case "PATCH_FILE": return "PATCH_FILE {path} <<< {old} >>> {new}"
+        case "MAIL_DRAFT": return "MAIL_DRAFT {recipient} | {subject} | {body}"
+        case "DECK_BUILD": return "DECK_BUILD {path} | {theme} | {title} | {slides}"
+        case "BLENDER_PY": return "BLENDER_PY {script}"
+        case "RUN_CMD": return "RUN_CMD {command}"
+        case "WEB_READ": return "WEB_READ {url}"
+        case "WEB_SEARCH": return "WEB_SEARCH {query}"
+        case "WATCH_SCREEN": return "WATCH_SCREEN {seconds} {frames}"
+        case "ANALYZE_SCREEN": return "ANALYZE_SCREEN"
+        case "UNDO_ORGANIZE": return "UNDO_ORGANIZE"
+        case "REMEMBER": return "REMEMBER {scope} {key} {value}"
+        case "FORGET": return "FORGET {key}"
+        case "CHECKLIST": return "CHECKLIST {op} {id}"
         default: break
         }
 
@@ -330,9 +367,27 @@ package enum SkillDistiller {
             case .focusWindow: return "FOCUS_WINDOW {app} {window}"
             case .openURL: return "OPEN_URL {url}"
             case .listTabs: return "LIST_TABS"
+            case .readClipboard: return "READ_CLIPBOARD"
+            case .setClipboard: return "SET_CLIPBOARD {value}"
             case .readTool("finder_selection", _): return "READ_TOOL finder_selection"
             case .readTool(let kind, _): return "READ_TOOL \(kind) {path}"
-            default: return nil
+            case .runCmd: return "RUN_CMD {command}"
+            case .remember: return "REMEMBER {scope} {key} {value}"
+            case .forget: return "FORGET {key}"
+            case .checklist(let op, _, _): return "CHECKLIST \(op) {id}"
+            case .writeFile: return "WRITE_FILE {path} {content}"
+            case .patchFile: return "PATCH_FILE {path} <<< {old} >>> {new}"
+            case .organizeFiles(_, let strategy, let dryRun):
+                return "ORGANIZE_FILES {dir} \(strategy) \(dryRun ? "dry-run" : "apply")"
+            case .undoOrganize: return "UNDO_ORGANIZE"
+            case .webRead: return "WEB_READ {url}"
+            case .webSearch: return "WEB_SEARCH {query}"
+            case .watchScreen: return "WATCH_SCREEN {seconds} {frames}"
+            case .analyzeScreen: return "ANALYZE_SCREEN"
+            case .mailDraft: return "MAIL_DRAFT {recipient} | {subject} | {body}"
+            case .deckBuild(_, let theme, _, _): return "DECK_BUILD {path} | \(theme) | {title} | {slides}"
+            case .videoOp(let op, _, _, _, _): return "VIDEO_OP \(op) {input} {output}"
+            case .blenderPy: return "BLENDER_PY {script}"
             }
         case .wait, .done, .completed, .plan, .note, .ask, .type: return nil
         }
@@ -354,6 +409,17 @@ package enum SkillDistiller {
         guard lower.firstMatch(of: #/(?:^|[^\p{L}\p{N}_+'’])t\s+/#) == nil,
               lower.firstMatch(of: #/password|passwd|passphrase|secret|bearer|token|api[ _-]?key|private[ _-]?key|authorization|cookie[ =:]|\botp\b|\bpin\b/#) == nil
         else { return false }
-        return lower.firstMatch(of: #/\bsk[-_]|gh[pousr]_|github_pat_|xox[baprs]-|akia[0-9a-z]{16}|eyj[\w-]+\.|[a-z0-9_-]{32,}|(?:\d[ -]?){12,}|@|:\/\//#) == nil
+        guard lower.firstMatch(of: #/\bsk-(?:proj-|ant-|live-|test-)?[a-z0-9_-]{16,}|\bsk_(?:live|test)_[a-z0-9]{16,}|gh[pousr]_|github_pat_|xox[baprs]-|akia[0-9a-z]{16}|eyj[\w-]+\.|\b[0-9a-f]{32,}\b|(?:\d[ -]?){12,}|@|:\/\//#) == nil
+        else { return false }
+        // Catch opaque high-entropy secret tokens without rejecting benign 32-char slugs or bundle IDs.
+        let opaqueToken = value.split(whereSeparator: { !$0.isASCII || (!$0.isLetter && !$0.isNumber && $0 != "_") })
+            .contains { token in
+                guard token.count >= 32, token.contains(where: \.isLetter), token.contains(where: \.isNumber) else {
+                    return false
+                }
+                let uniqueCount = Set(token).count
+                return uniqueCount >= 16
+            }
+        return !opaqueToken
     }
 }

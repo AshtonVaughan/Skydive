@@ -410,12 +410,14 @@ package struct ModalFluencyPolicy: Sendable {
 
     package static let securityOwnerNames: Set<String> = [
         "SecurityAgent", "SecurityAgentHelper", "CoreServicesUIAgent", "Keychain Access",
-        "AuthenticationServicesAgent", "loginwindow", "coreautha", "LocalAuthenticationRemoteService"
+        "AuthenticationServicesAgent", "loginwindow", "coreautha", "LocalAuthenticationRemoteService",
+        "authorizationhost"
     ]
     package static let securityBundleIDs: Set<String> = [
-        "com.apple.SecurityAgent", "com.apple.coreservices.uiagent", "com.apple.keychainaccess",
-        "com.apple.AuthenticationServicesCore.AuthenticationServicesAgent", "com.apple.loginwindow",
-        "com.apple.LocalAuthentication.UIAgent"
+        "com.apple.SecurityAgent", "com.apple.SecurityAgentHelper", "com.apple.coreservices.uiagent",
+        "com.apple.keychainaccess", "com.apple.AuthenticationServicesCore.AuthenticationServicesAgent",
+        "com.apple.loginwindow", "com.apple.LocalAuthentication.UIAgent",
+        "com.apple.LocalAuthenticationRemoteService", "com.apple.authorizationhost"
     ]
     package static let subcontextBundleIDs: Set<String> = [
         "com.apple.appkit.xpc.openAndSavePanelService", "com.apple.quicklook.QuickLookUIService",
@@ -424,6 +426,11 @@ package struct ModalFluencyPolicy: Sendable {
     package static let subcontextOwnerNames: Set<String> = [
         "Open and Save Panel Service", "QuickLookUIService", "Quick Look", "com.apple.appkit.xpc.openAndSavePanelService"
     ]
+
+    package static func isSecurityOwner(_ name: String?) -> Bool {
+        guard let name, !name.isEmpty else { return false }
+        return securityOwnerNames.contains(name) || securityBundleIDs.contains(name)
+    }
 
     private let ownerLookup: @Sendable (pid_t) -> Owner?
 
@@ -439,24 +446,25 @@ package struct ModalFluencyPolicy: Sendable {
     }
 
     package func classify(previous: DesktopContext, current: DesktopContext, snapshot: UniversalAppObserver.Snapshot,
-                          occludingPID: pid_t?) -> Disposition {
-        // Security surfaces win over every other rule.
+                          occludingPID: pid_t?, occludingOwner: String? = nil) -> Disposition {
+        // Security surfaces win over every other rule and abort immediately.
         if snapshot.secureFocus || snapshot.focused?.role == CollaborativeTakeoverPolicy.secureRole {
             return .blockForSecurity(reason: "secure text field focused in \(snapshot.appName)")
         }
         let currentOwner = Owner(name: current.appName, bundleID: current.appBundleId)
         let snapshotOwner = Owner(name: snapshot.appName, bundleID: snapshot.bundleID)
         let occluder = occludingPID.flatMap { $0 == previous.appPID || $0 == current.appPID ? nil : ownerLookup($0) }
-        for owner in [currentOwner, snapshotOwner] + (occluder.map { [$0] } ?? []) where Self.isSecurity(owner) {
+        let namedOccluder = occludingOwner.flatMap { $0.isEmpty ? nil : Owner(name: $0, bundleID: "") }
+        let candidates = [currentOwner, snapshotOwner] + [occluder, namedOccluder].compactMap { $0 }
+        for owner in candidates where Self.isSecurity(owner) {
             return .blockForSecurity(reason: "\(owner.name.isEmpty ? owner.bundleID : owner.name) is requesting authentication")
         }
 
-        if let owner = occluder ?? [currentOwner, snapshotOwner].first(where: Self.isSubcontext),
-           Self.isSubcontext(owner) {
+        if let owner = [occluder, namedOccluder, currentOwner, snapshotOwner].compactMap({ $0 }).first(where: Self.isSubcontext) {
             return .continueInSubcontext(reason: "system \(Self.subcontextKind(owner)) opened for \(previous.appName)")
         }
-        if let occludingPID, occludingPID == previous.appPID {
-            return .continueInSubcontext(reason: "\(previous.appName) presented its own sheet or popover")
+        if let occludingPID, occludingPID == previous.appPID || occludingPID == current.appPID {
+            return .continueInSubcontext(reason: "\(current.appName) presented its own sheet, palette, or popover")
         }
         if current.appPID == previous.appPID {
             if current.windowID != previous.windowID {
@@ -470,7 +478,8 @@ package struct ModalFluencyPolicy: Sendable {
             }
         }
         if let occludingPID {
-            let name = occluder.map { $0.name.isEmpty ? $0.bundleID : $0.name } ?? "pid \(occludingPID)"
+            let name = occluder.map { $0.name.isEmpty ? $0.bundleID : $0.name }
+                ?? (occludingOwner?.isEmpty == false ? occludingOwner! : "pid \(occludingPID)")
             return .reobserve(reason: "\(name) is covering \(previous.appName); refresh the observation before acting")
         }
         return .reobserve(reason: "frontmost context moved from \(previous.appName) to \(current.appName)")

@@ -17,6 +17,7 @@ final class GoalObservation {
     private let selection: String?
     private let ownsStream: Bool
     var focusHandle: AXUIElement? { tree.focus?.handle }
+    var focusedNode: UniversalAppObserver.Node? { tree.focus }
 
     private static func selectionOf(_ node: UniversalAppObserver.Node?) -> String? {
         guard let node, !node.secure,
@@ -97,7 +98,20 @@ final class GoalObservation {
               try DesktopStateEngine.frontmostOrDesktop() == context else { throw DesktopStateEngine.Failure.staleWindow }
         switch (tree.focus, live.node) {
         case (nil, nil): return
-        case let (before?, after?) where before.agrees(with: after) && selection == Self.selectionOf(after): return
+        case let (before?, after?):
+            if before.agrees(with: after) && selection == Self.selectionOf(after) { return }
+            // Tolerate autocomplete updating AXSelectedTextRange or AXValue on the same focused editable control.
+            let editableRoles: Set<String> = [
+                kAXTextFieldRole, kAXTextAreaRole, kAXComboBoxRole, kAXSearchFieldSubrole
+            ]
+            if editableRoles.contains(before.item.role),
+               CFEqual(before.handle, after.handle),
+               before.item.role == after.item.role,
+               before.item.frame == after.item.frame,
+               !before.secure, !after.secure, after.enabled {
+                return
+            }
+            throw DesktopStateEngine.Failure.staleWindow
         default: throw DesktopStateEngine.Failure.staleWindow
         }
     }

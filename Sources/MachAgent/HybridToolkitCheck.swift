@@ -52,6 +52,7 @@ package enum HybridToolkitCheck {
             ("FORGET default_browser", .forget(key: "default_browser"), false),
             ("CHECKLIST add m1 Open Safari", .checklist(op: "add", id: "m1", text: "Open Safari"), false),
             ("CHECKLIST done m1", .checklist(op: "done", id: "m1", text: nil), false),
+            ("CHECKLIST done m1 verified on screen", .checklist(op: "done", id: "m1", text: "verified on screen"), false),
             ("CHECKLIST fail m1 no match", .checklist(op: "fail", id: "m1", text: "no match"), false)
         ]
         let verbs = Set(samples.map { String($0.0.prefix { $0 != " " }) })
@@ -69,7 +70,7 @@ package enum HybridToolkitCheck {
         for invalid in ["OPEN_URL file:///tmp", "OPEN_URL https://", "OPEN_URL https://u:p@example.com",
                         "OPEN_URL https://example.com:65536", "OPEN_URL https://example.com/%0a", "OPEN_URL http://bad;host",
                         "OPEN_URL https://example.com\nLIST_TABS", "READ_TOOL exec x", "READ_TOOL read_file",
-                        "ZOOM 0 0 0 2", "ZOOM 1001 0 1 1", "CHECKLIST done m1 extra", "MENU File >",
+                        "ZOOM 0 0 0 2", "ZOOM 1001 0 1 1", "MENU File >",
                         "LIST_TABS extra", "FOCUS_WINDOW Safari", "RUN_CMD", "REMEMBER rule", "FORGET"] {
             do { _ = try HybridCommand.parse(invalid) } catch { continue }
             throw Failure("Malformed hybrid command was accepted.")
@@ -77,9 +78,11 @@ package enum HybridToolkitCheck {
     }
 
     private static func checkReadTools() throws {
-        let sensitive = ["sk-fixture", "ghp_fixture", "AIzaFixture", "bEaReR fixture", "-----BEGIN PRIVATE KEY-----",
+        let sensitive = ["sk-fixture1234567890abcdef", "ghp_fixture1234567890abcdef", "AIzaFixture1234567890abcdef",
+                         "bEaReR fixture123456", "-----BEGIN PRIVATE KEY-----",
                          "password=fixture", "session token " + String(repeating: "A2bc", count: 12)]
-        guard sensitive.allSatisfy(HybridToolkit.containsSecret), !HybridToolkit.containsSecret("normal text"),
+        let benign = ["normal text", "task-1 card", "ask-hn discussion", "disk-usage", "mask-image", "Reset your password"]
+        guard sensitive.allSatisfy(HybridToolkit.containsSecret), !benign.contains(where: HybridToolkit.containsSecret),
               !HybridToolkit.runReadTool(kind: "exec", argument: "pwd").ok else {
             throw Failure("Secret detection or the read tool allowlist failed.")
         }

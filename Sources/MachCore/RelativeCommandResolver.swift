@@ -61,13 +61,29 @@ package enum RelativeCommandResolver {
 
     private static let colors: Set<String> = [
         "red", "orange", "yellow", "green", "mint", "teal", "cyan", "blue", "indigo", "purple", "violet",
-        "pink", "magenta", "brown", "gray", "grey", "black", "white", "gold"
+        "pink", "magenta", "brown", "gray", "grey", "black", "white", "gold", "golden", "amber",
+        "dark", "light", "navy", "lavender", "lime", "turquoise", "aqua", "coral", "crimson",
+        "silver", "beige", "maroon", "olive"
+    ]
+
+    private static let shades: Set<String> = [
+        "dark", "light", "bright", "pale", "deep", "neon", "pastel", "hot", "sky", "royal", "baby"
     ]
 
     private static let overlayNouns: Set<String> = [
         "it", "that", "this", "them", "those", "these", "overlay", "overlays", "highlight", "highlights",
         "box", "boxes", "circle", "circles", "arrow", "arrows", "outline", "outlines", "label", "labels",
-        "annotation", "annotations", "card", "marker", "markers"
+        "annotation", "annotations", "card", "cards", "marker", "markers", "background", "reply", "guide", "guides"
+    ]
+
+    private static let ordinalSelectors: [String: String] = [
+        "first": "first", "1st": "first", "1": "1",
+        "second": "2", "2nd": "2", "2": "2",
+        "third": "3", "3rd": "3", "3": "3",
+        "fourth": "4", "4th": "4", "4": "4",
+        "fifth": "5", "5th": "5", "5": "5",
+        "last": "last", "latest": "last", "newest": "last",
+        "all": "all", "every": "all"
     ]
 
     /// Words that only make sense against a previous turn.
@@ -122,19 +138,43 @@ package enum RelativeCommandResolver {
         return text.trimmingCharacters(in: .whitespaces)
     }
 
-    /// "make it red", "color that blue", "turn the box green", "change the color to #FF8800".
+    /// "make it red", "color that blue", "turn the box green", "change the first annotation card's background color to green".
     private static func recolor(_ phrase: String, words: [String], overlays: [String]) -> RelativeResolution? {
-        guard let verb = words.first, ["make", "turn", "color", "colour", "change", "paint", "recolor", "set"].contains(verb)
+        guard let verb = words.first, ["make", "turn", "color", "colour", "change", "paint", "recolor", "set", "switch"].contains(verb)
         else { return nil }
-        let color = words.last { colors.contains($0) } ?? words.last { isHexColor($0) }
-        guard let color else { return nil }
-        // Only overlay references; "make the text red" belongs to the app.
-        let objects = words.dropFirst().filter {
-            $0 != color && !["the", "to", "a", "an", "color", "colour", "all", "into", "of", "in"].contains($0)
+        let cleaned = words.map { word -> String in
+            if word.hasSuffix("'s"), word.count > 2 { return String(word.dropLast(2)) }
+            return word
         }
+        guard let colorIdx = cleaned.lastIndex(where: { colors.contains($0) || isHexColor($0) }),
+              colorIdx > 0 else { return nil }
+        var colorStart = colorIdx
+        if colorStart > 1, shades.contains(cleaned[colorStart - 1]), !isHexColor(cleaned[colorIdx]) {
+            colorStart -= 1
+        }
+        let rawColor = cleaned[colorStart...colorIdx].joined(separator: " ")
+        let normalizedColor = rawColor.replacingOccurrences(of: "grey", with: "gray")
+        let glue: Set<String> = [
+            "the", "to", "a", "an", "color", "colour", "into", "of", "in", "active", "current", "its", "be"
+        ]
+        // Only overlay references; "make the text red" belongs to the app.
+        let middle = cleaned[1..<colorStart]
+        let trailing = colorIdx + 1 < cleaned.count ? cleaned[(colorIdx + 1)...] : []
+        guard trailing.allSatisfy({ ["color", "colour", "background", "please"].contains($0) }) else { return nil }
+        let objects = middle.filter { !glue.contains($0) && ordinalSelectors[$0] == nil }
         guard objects.allSatisfy({ overlayNouns.contains($0) || overlays.contains($0) }) else { return nil }
-        guard let id = overlays.last(where: { words.contains($0.lowercased()) }) ?? overlays.last else { return nil }
-        return .recolorOverlay(id: id, color: color == "grey" ? "gray" : color)
+        if middle.contains("all") || middle.contains("every") {
+            return .recolorOverlay(id: "all", color: normalizedColor)
+        }
+        if let named = overlays.last(where: { cleaned.contains($0.lowercased()) }) {
+            return .recolorOverlay(id: named, color: normalizedColor)
+        }
+        if let ordinalWord = middle.first(where: { ordinalSelectors[$0] != nil }),
+           let selector = ordinalSelectors[ordinalWord] {
+            return .recolorOverlay(id: selector, color: normalizedColor)
+        }
+        guard let id = overlays.last else { return nil }
+        return .recolorOverlay(id: id, color: normalizedColor)
     }
 
     private static func isHexColor(_ word: String) -> Bool {
@@ -184,7 +224,7 @@ package enum RelativeCommandResolver {
         }
         lines.append("Follow-up (resolve \"it\"/\"that\"/\"same\" against the previous request): "
                      + prompt.trimmingCharacters(in: .whitespacesAndNewlines))
-        return lines.joined(separator: "\n")
+        return lines.joined(separator: " — ")
     }
 
     private static func clip(_ text: String, _ limit: Int) -> String {

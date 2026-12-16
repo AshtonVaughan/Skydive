@@ -49,7 +49,7 @@ func checkCursorOverlay() async throws {
     guard panel.isVisible, !panel.isKeyWindow, !panel.isMainWindow,
           NSWindow.windowNumber(at: cocoa, belowWindowWithWindowNumber: 0) != panel.windowNumber,
           let root = panel.contentView?.layer,
-          let pointer = root.sublayers?.first(where: { $0.name == "Mach pointer" }),
+          let pointer = root.sublayers?.first(where: { $0.name == "Skydive pointer" }),
           let face = pointer.sublayers?.first as? CAShapeLayer, let path = face.path,
           let animation = pointer.animation(forKey: "visibility"),
           let preferred = animation.preferredFrameRateRange.preferred, preferred == Float(min(120, max(1, primary.maximumFramesPerSecond)))
