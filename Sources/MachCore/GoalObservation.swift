@@ -71,8 +71,8 @@ final class GoalObservation {
     /// Dense windows normally skip OCR. Obtain additional visual evidence
     /// only when requested, with the same protected-field exclusions.
     func verificationWords() throws -> [String] {
-        if !words.isEmpty { return words.map(\.text) }
         guard !snapshot.secureFocus else { return [] }
+        if !words.isEmpty { return words.map(\.text) }
         return try UniversalAppObserver.maskedText(capture.frame.pixelBuffer, in: context,
             masking: tree.masked, screenRect: capture.frame.screenRect).map(\.text)
     }

@@ -9,7 +9,7 @@ func checkAppSettings() throws {
     let file = folder.appending(path: "settings.json")
     defer { try? manager.removeItem(at: folder) }
     let store = AppSettingsStore(file: file)
-    guard store.settings.mode == .collaborate, store.settings.modelSpeed == .fast, store.settings.cursorSpeed == .fast,
+    guard store.settings.mode == .collaborate, store.settings.modelSpeed == .fast, store.settings.cursorSpeed == .balanced,
           !store.settings.keepFocus, !store.settings.localOnly, store.settings.customInstructions.isEmpty,
           store.saveError == nil else { throw AgentError("Incorrect desktop settings defaults.") }
 

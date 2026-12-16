@@ -58,7 +58,8 @@ package struct GoalPlan {
 /// after decoding. Local router decisions are already in screen points.
 extension GoalObservation {
     var plannerElements: [StructuredDesktopContext.VisibleElement] {
-        snapshot.elements.map { ($0.id, $0.label, $0.role, $0.frame, true) }
+        snapshot.elements.map { ($0.id, $0.label, $0.role, $0.frame, true) } +
+        snapshot.ocr.map { ($0.id, $0.label, "OCR", $0.frame, true) }
     }
 
     func mapPixels(_ action: DesktopAction) throws -> DesktopAction {
@@ -151,8 +152,8 @@ extension GoalObservation {
                 let live = try verifiedElement(key)
                 let item = live.item
                 guard id != 0, frame.contains(item.activationPoint) else { throw DesktopStateEngine.Failure.staleWindow }
-                if try input.pressAX(live.handle, expectedPID: pid, expectedWindowID: id) { return true }
-                _ = try verifiedElement(key)
+                if (try? input.pressAX(live.handle, expectedPID: pid, expectedWindowID: id)) == true { return true }
+                guard !input.aborted else { throw CancellationError() }
                 return try input.click(at: item.activationPoint, newCommand: true, expectedPID: pid,
                                        expectedWindowID: id, expectedWindowFrame: frame,
                                        targetLabel: item.role == "AXButton" ? String(item.text.prefix(48)) : nil)

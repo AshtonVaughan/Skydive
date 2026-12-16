@@ -553,7 +553,12 @@ private final class FloatingHUD: NSObject, NSApplicationDelegate {
                         let refocus = self.preferences.keepFocus && !input.yielded && mode != .observe
                         self.reset()
                         Self.log("finish error=\(isError) status=\(final)")
-                        self.feedback(final, holdSeconds: isError ? 6.5 : 4.5)
+                        if !isError && final.count > 42 {
+                            self.overlay.displayCard(id: "reply", text: final, at: self.cardOrigin(), width: 420)
+                            self.feedback("Done", holdSeconds: 3.0)
+                        } else {
+                            self.feedback(final, holdSeconds: isError ? 6.5 : 4.5)
+                        }
                         if refocus && self.hud.visible { self.hud.expand() }
                     }
                 }

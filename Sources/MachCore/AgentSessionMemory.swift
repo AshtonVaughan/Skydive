@@ -75,6 +75,7 @@ package struct AgentStep: Encodable, Sendable {
     package let app: String
     package let window: String
     package let action: String
+    package let intent: String?
     package let tier: String
     package let model: String?
     package let thinking: Bool
@@ -253,7 +254,9 @@ package struct AgentSessionMemory: Encodable, Sendable {
     package mutating func observe(_ action: DesktopAction, pid: pid_t, window: CGWindowID,
                                   verification: PostActionVerification, point: CGPoint? = nil) {
         unchanged = verification.meaningful ? 0 : unchanged + 1
-        stuck = unchanged >= 2 || repeats(action, pid: pid, window: window, point: point)
+        let desc = action.safeDescription
+        let oscillating = ledger.suffix(3).contains { $0.executed && $0.action == desc }
+        stuck = unchanged >= 2 || repeats(action, pid: pid, window: window, point: point) || oscillating
         prior = (action, point ?? action.primaryPoint, pid, window)
     }
 

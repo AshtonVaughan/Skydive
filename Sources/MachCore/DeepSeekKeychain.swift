@@ -1,11 +1,13 @@
 import Foundation
 import LocalAuthentication
 import Security
+import Synchronization
 
 /// The settings window and the request builder address the same local
 /// generic password. Never put a credential in preferences or telemetry.
 package enum DeepSeekKeychain {
     static let account = "DEEPSEEK_API_KEY"
+    private static let cache = Mutex<[String: String]>([:])
 
     private static func match(_ account: String) -> [CFString: Any] {
         [kSecClass: kSecClassGenericPassword, kSecAttrService: "ProjectMach", kSecAttrAccount: account]
@@ -34,8 +36,11 @@ package enum DeepSeekKeychain {
     }
 
     static func read(account: String) -> String? {
-        guard let data = lookup(account, returning: kSecReturnData) as? Data else { return nil }
-        return sanitized(String(data: data, encoding: .utf8))
+        if let cached = cache.withLock({ $0[account] }) { return cached }
+        guard let data = lookup(account, returning: kSecReturnData) as? Data,
+              let key = sanitized(String(data: data, encoding: .utf8)) else { return nil }
+        cache.withLock { $0[account] = key }
+        return key
     }
 
     static func sanitized(_ input: String?) -> String? {
@@ -61,6 +66,7 @@ package enum DeepSeekKeychain {
             }
         }
         guard status == errSecSuccess else { throw SaveError.failure(status) }
+        cache.withLock { $0[account] = token }
     }
 
     private enum SaveError: LocalizedError {

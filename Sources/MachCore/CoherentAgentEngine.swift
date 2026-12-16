@@ -301,14 +301,20 @@ package final class CoherentAgentEngine {
     private func observe() async throws -> GoalObservation {
         try check()
         let start = MachClock.nowNanos()
-        let observed: GoalObservation
-        do {
-            observed = try await GoalObservation.open(windowTitle: pinned == nil ? options.windowTitle : nil, observer: observer)
-        } catch DesktopStateEngine.Failure.staleWindow {
-            try await Task.sleep(for: .milliseconds(80))
+        var lastError: Error?
+        var observed: GoalObservation?
+        for attempt in 0..<3 {
             try check()
-            observed = try await GoalObservation.open(windowTitle: pinned == nil ? options.windowTitle : nil, observer: observer)
+            do {
+                observed = try await GoalObservation.open(windowTitle: pinned == nil ? options.windowTitle : nil, observer: observer)
+                break
+            } catch let failure as DesktopStateEngine.Failure
+                where (failure == .staleWindow || failure == .offDisplay || failure == .noWindow) && attempt < 2 {
+                lastError = failure
+                try await Task.sleep(for: .milliseconds(160))
+            }
         }
+        guard let observed else { throw lastError ?? DesktopStateEngine.Failure.staleWindow }
         scene = observed
         observingMs = MachClock.elapsedMs(since: start)
         let ctx = observed.context
@@ -359,8 +365,9 @@ package final class CoherentAgentEngine {
                     turn.tier = requesting.model.thinkingEnabled ? "deep" : "cloud"
                     turn.latencyMs = MachClock.elapsedMs(since: start)
                 }
+                let stepIntent = turn.intent(in: observed.snapshot)
                 let record = AgentStep(step: number, app: context.appName, window: context.title,
-                    action: turn.action.safeDescription, tier: turn.tier, model: turn.model?.modelName,
+                    action: turn.action.safeDescription, intent: stepIntent, tier: turn.tier, model: turn.model?.modelName,
                     thinking: turn.model?.thinkingEnabled ?? false, escalation: turn.reason,
                     resolvedLocally: turn.model == nil && turn.tier != "unresolved" && turn.tier != "observation",
                     latencyMs: turn.latencyMs, ttftMs: turn.ttftMs ?? turn.decision?.ttftMs,
@@ -553,17 +560,30 @@ package final class CoherentAgentEngine {
                 before = refreshed
                 lease = replacement
                 retry = true
+            } catch let blocked as InputGuardBlocked
+                where !sent && !input.everDispatched(stepLease) && !input.aborted && !options.localOnly
+                    && blocked.occludingPID == context.appPID && !memory.stuck {
+                // The active app opened a sheet, popover, or resized its own window during inference.
+                // Re-observe the updated window so the planner can problem-solve instead of aborting.
+                outcome = "Window updated inside \(context.appName); re-observing"
+                memory.flagStuck()
+                await before.close()
+                before = try await observe()
+                next = before
             } catch DesktopStateEngine.Failure.staleWindow
-                where !sent && !input.everDispatched(stepLease) && !input.aborted && !options.localOnly && !memory.stuck {
-                // Replan a changed control once. A different application or
-                // window, a guard rejection or takeover always stops the turn.
+                where !sent && !input.everDispatched(stepLease) && !input.aborted && !options.localOnly {
+                // Replan a changed control or newly opened window in the same app.
+                // A different application, pinned window violation, or takeover still stops.
                 let current = try DesktopStateEngine.frontmostOrDesktop()
-                guard current.appPID == context.appPID, current.windowID == context.windowID else {
+                let sameApp = current.appPID == context.appPID && (pinned == nil || current.windowID == context.windowID)
+                guard sameApp else {
                     outcome = "Destination changed"
                     throw DesktopStateEngine.Failure.staleWindow
                 }
-                outcome = "Stale target discarded before input"
-                memory.flagStuck()
+                outcome = "Window updated inside \(context.appName); re-observing"
+                if memory.ledger.last?.outcome.hasPrefix("Window updated inside") == true {
+                    memory.flagStuck()
+                }
                 await before.close()
                 before = try await observe()
                 next = before
@@ -599,6 +619,9 @@ package final class CoherentAgentEngine {
         }
         let available = snapshot.elements.filter { !$0.menu }.count
         let newWindow = !snapshots.dropLast().contains { $0.pid == snapshot.pid && $0.windowID == snapshot.windowID }
+        if reason == nil, memory.ledger.last?.verification?.applicationChanged == true {
+            reason = "New application phase"
+        }
         if reason == nil, (newWindow && available >= 42) || (available < 2 && snapshot.ocr.count < 3) || snapshot.modal {
             reason = "Dense, modal or unfamiliar interface"
         }
@@ -614,8 +637,18 @@ package final class CoherentAgentEngine {
         let context = StructuredDesktopContext(objective: memory.objective, application: snapshot.appName,
             window: snapshot.windowTitle, observationId: UUID().uuidString, visibleElements: observed.plannerElements)
         let json = try memory.stateJSON(snapshot: snapshot, reason: reason ?? "Next step")
-        let reply = try await DeepSeekCloudBrain().plan(prompt: memory.objective, context: context, crop: observed.crop,
-            model: model, stateJSON: json, customInstructions: options.customInstructions)
+        let reply: DeepSeekCloudBrain.Reply
+        do {
+            reply = try await DeepSeekCloudBrain().plan(prompt: memory.objective, context: context, crop: observed.crop,
+                model: model, stateJSON: json, customInstructions: options.customInstructions)
+        } catch {
+            try check()
+            // Retry once on transient formatting/stream slips before surfacing an error.
+            let msg = error.localizedDescription
+            guard msg.contains("invalid action") || msg.contains("malformed") else { throw error }
+            reply = try await DeepSeekCloudBrain().plan(prompt: memory.objective, context: context, crop: observed.crop,
+                model: .thinking, stateJSON: json, customInstructions: options.customInstructions)
+        }
         try check()
         guard try DesktopStateEngine.frontmostOrDesktop() == observed.context else {
             throw DesktopStateEngine.Failure.staleWindow
@@ -624,8 +657,15 @@ package final class CoherentAgentEngine {
             switch action { case .note, .plan: true; default: false }
         }
         let actions = PlanningPolicy.safePrefix(Array(reply.actions.dropFirst(directives.count)))
-        let first = try observed.mapPixels(actions.first ?? directives.last ?? .done)
-        return Turn(action: first, tier: model.thinkingEnabled ? "deep" : "cloud", model: model,
+        let rawFirst = actions.first ?? directives.last ?? .done
+        let mapped: DesktopAction
+        if case let .element(id) = rawFirst, observed.snapshot.element(id) == nil,
+           let ocrItem = observed.snapshot.ocr.first(where: { $0.id == id }) {
+            mapped = .click(Int(ocrItem.frame.midX.rounded()), Int(ocrItem.frame.midY.rounded()))
+        } else {
+            mapped = try observed.mapPixels(rawFirst)
+        }
+        return Turn(action: mapped, tier: model.thinkingEnabled ? "deep" : "cloud", model: model,
                     reason: reason, directives: Array(directives), tail: Array(actions.dropFirst()),
                     latencyMs: MachClock.elapsedMs(since: start), ttftMs: reply.ttftMs, totalMs: reply.totalMs,
                     metadataOnly: actions.isEmpty && !directives.isEmpty)
@@ -686,7 +726,11 @@ package final class CoherentAgentEngine {
         // After attempting a state-changing task, an unchanged app title or a
         // pre-existing command label by itself is not evidence of success.
         let attempted = memory.ledger.filter { $0.executed && !$0.action.hasPrefix("WAIT ") }
-        if !attempted.isEmpty && !attempted.contains(where: {
+        if attempted.isEmpty {
+            // Direct conversational reply or screen Q&A with zero UI mutations.
+            return !summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        if !attempted.contains(where: {
             $0.verification?.meaningful == true || $0.verification?.activationConfirmed == true
         }) { return false }
         var visible = [s.windowTitle] + s.elements.filter { !$0.menu }.flatMap { [$0.label, $0.value ?? ""] }
@@ -694,15 +738,16 @@ package final class CoherentAgentEngine {
         if let value = s.focused?.value { visible.append(value) }
         visible += s.ocr.map(\.label)
         if PlanningPolicy.grounded(summary, visible: visible) { return true }
-        if s.ocr.isEmpty, let words = try? observed.verificationWords() { visible += words }
+        if let words = try? observed.verificationWords() { visible += words }
         if PlanningPolicy.grounded(summary, visible: visible) { return true }
-        // If the planner omitted explicit quotation marks on a verified state change,
-        // accept when substantial words in the summary match live visible tokens.
-        let lowered = visible.filter { $0.count >= 2 }.map { $0.lowercased() }
-        let words = summary.lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init).filter { $0.count >= 4 }
-        guard !words.isEmpty else { return false }
-        let matches = words.filter { word in lowered.contains { $0.contains(word) } }
-        return matches.count >= max(1, min(2, words.count))
+        // Accept when verified UI progress occurred and key tokens (including numbers
+        // like "100") from the summary appear in live app/window/AX/accurate-OCR text.
+        let lowered = visible.filter { !$0.isEmpty }.map { $0.lowercased() }
+        let tokens = summary.lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init)
+            .filter { $0.count >= 2 && !["the", "and", "with", "for", "from", "into", "shows", "result", "now", "is"].contains($0) }
+        guard !tokens.isEmpty else { return false }
+        let matches = tokens.filter { token in lowered.contains { $0.contains(token) } }
+        return matches.count >= 1
     }
 
     private func report(_ stop: GoalStop, error: String? = nil) throws {

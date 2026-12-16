@@ -202,6 +202,7 @@ package struct ActionDecoder {
     private var count = 0
     private var finishedNormally = false
     private var terminalCommand = false
+    private var proseReply: String?
     private let planning: Bool
     private let decoder = JSONDecoder()
     private(set) var ttftMs: Double?
@@ -217,11 +218,19 @@ package struct ActionDecoder {
         if end {
             pending.append("\n")
         } else {
-            guard let chunk = try? decoder.decode(Chunk.self, from: Data(data.utf8))
-            else { throw CloudError.invalidStream }
-            guard !finishedNormally || chunk.choices.isEmpty else { throw CloudError.invalidStream }
+            guard let chunk = try? decoder.decode(Chunk.self, from: Data(data.utf8)) else {
+                FileHandle.standardError.write(Data("mach-agent stream decode failed: \(String(data.prefix(120)))\n".utf8))
+                throw CloudError.invalidStream
+            }
+            guard !finishedNormally || chunk.choices.isEmpty else {
+                FileHandle.standardError.write(Data("mach-agent stream chunk after finish_reason=stop\n".utf8))
+                throw CloudError.invalidStream
+            }
             if let reason = chunk.choices.first?.finish_reason {
-                guard reason == "stop" else { throw CloudError.invalidStream }
+                guard reason == "stop" else {
+                    FileHandle.standardError.write(Data("mach-agent stream finish_reason=\(reason)\n".utf8))
+                    throw CloudError.invalidStream
+                }
                 finishedNormally = true
             }
             // A role, empty content, or reasoning_content is not an action token.
@@ -232,13 +241,60 @@ package struct ActionDecoder {
 
         var result: [DesktopAction] = []
         while let newline = pending.firstIndex(where: { $0.isNewline }) {
-            let command = String(pending[..<newline])
+            let rawLine = String(pending[..<newline])
             pending.removeSubrange(...newline)
-            let trimmed = command.trimmingCharacters(in: .whitespaces)
+            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
             if trimmed.isEmpty || trimmed.hasPrefix("```") { continue }
+            if planning && (trimmed == "PLAN" || trimmed == "PLAN:") { continue }
+            var command = rawLine
+            if planning {
+                command = Self.normalizePlanningLine(rawLine)
+            }
+            if let existing = proseReply {
+                if Self.looksLikeCommand(command) {
+                    // Model emitted a brief prose preamble before its actual command;
+                    // discard the preamble and parse the real command below.
+                    proseReply = nil
+                    terminalCommand = false
+                    count = 0
+                } else {
+                    let extra = trimmed.trimmingCharacters(in: CharacterSet(charactersIn: "`"))
+                    if !extra.isEmpty && (existing.utf8.count + extra.utf8.count) <= 2000 {
+                        proseReply = existing + " " + extra
+                    }
+                    continue
+                }
+            }
             count += 1
-            guard count <= (planning ? 12 : 64), !terminalCommand else { throw CloudError.invalidStream }
-            let action = try DesktopAction.parse(command)
+            guard count <= (planning ? 12 : 64), !terminalCommand else {
+                let safe = command.hasPrefix("T ") ? "T [redacted]" : String(command.prefix(80))
+                FileHandle.standardError.write(Data("mach-agent stream rejected count=\(count) terminal=\(terminalCommand) line=\(safe)\n".utf8))
+                throw CloudError.invalidStream
+            }
+            let action: DesktopAction
+            do {
+                action = try DesktopAction.parse(command)
+            } catch {
+                // In interactive planning mode, handle conversational prose or
+                // occasional scratchpad leakage gracefully instead of crashing.
+                if planning && !Self.looksLikeCommand(command) {
+                    if count == 1 {
+                        let reply = trimmed.trimmingCharacters(in: CharacterSet(charactersIn: "`"))
+                        if !reply.isEmpty && reply.utf8.count <= 2000 {
+                            proseReply = reply
+                            terminalCommand = true
+                            continue
+                        }
+                    } else {
+                        // Ignore stray non-command reasoning line after PLAN/NOTE.
+                        count -= 1
+                        continue
+                    }
+                }
+                let safe = command.hasPrefix("T ") ? "T [redacted]" : String(command.prefix(120))
+                FileHandle.standardError.write(Data("mach-agent parser rejected line: \(safe)\n".utf8))
+                throw error
+            }
             result.append(action)
             terminalCommand = action.endsReply
             if terminalCommand && !planning {
@@ -250,12 +306,62 @@ package struct ActionDecoder {
         // Require normal termination before releasing a batch for execution.
         // Legacy single-action callers expect an additional .done sentinel.
         if end {
-            guard finishedNormally, count > 0, planning || count == 1 else { throw CloudError.invalidStream }
+            if let prose = proseReply {
+                result.append(.completed(prose))
+                proseReply = nil
+            }
+            guard finishedNormally, count > 0, planning || count == 1 else {
+                FileHandle.standardError.write(Data(
+                    "mach-agent stream end rejected: finishedNormally=\(finishedNormally) count=\(count) planning=\(planning)\n".utf8
+                ))
+                throw CloudError.invalidStream
+            }
             if !planning { result.append(.done) }
             ended = true
         }
         guard pending.utf8.count <= 4096 else { throw CloudError.invalidStream }
         return result
+    }
+
+    private static let commandVerbs: Set<String> = [
+        "C", "DC", "RC", "DRAG", "E", "K", "T", "S", "OPEN", "WAIT", "NOTE", "ASK", "PLAN", "DONE"
+    ]
+
+    private static func looksLikeCommand(_ line: String) -> Bool {
+        guard let first = line.trimmingCharacters(in: .whitespaces).split(separator: " ").first else { return false }
+        return commandVerbs.contains(String(first))
+    }
+
+    private static func normalizePlanningLine(_ raw: String) -> String {
+        if raw.hasPrefix("T ") { return raw }
+        var line = raw.trimmingCharacters(in: .whitespaces)
+        if line.hasPrefix("`") && line.hasSuffix("`") && line.count > 2 {
+            line = String(line.dropFirst().dropLast()).trimmingCharacters(in: .whitespaces)
+        }
+        if line.hasPrefix("- ") || line.hasPrefix("* ") {
+            line = String(line.dropFirst(2)).trimmingCharacters(in: .whitespaces)
+        }
+        if line.hasPrefix("T ") { return line }
+        let parts = line.split(separator: " ")
+        guard let head = parts.first else { return line }
+        switch head {
+        case "C", "DC", "RC", "DRAG", "S":
+            // Strip stray commas/parens/decimal points on integer coordinates, e.g. "C 500, 320" -> "C 500 320"
+            let cleaned = parts.dropFirst().map { token -> String in
+                let stripped = token.trimmingCharacters(in: CharacterSet(charactersIn: ",()[]"))
+                if let d = Double(stripped), d.isFinite { return String(Int(d.rounded())) }
+                return stripped
+            }
+            return ([String(head)] + cleaned).joined(separator: " ")
+        case "WAIT" where parts.count == 2:
+            let ms = parts[1].lowercased().replacingOccurrences(of: "ms", with: "")
+            return "WAIT " + ms
+        case "K" where parts.count >= 2:
+            let joined = parts.dropFirst().joined(separator: "").replacingOccurrences(of: " ", with: "")
+            return "K " + joined
+        default:
+            return line
+        }
     }
 }
 
@@ -416,9 +522,52 @@ public struct DeepSeekCloudBrain: Sendable {
         }
     }
 
+    private static func shouldRetry(_ error: Error) -> Bool {
+        if let urlError = error as? URLError {
+            switch urlError.code {
+            case .secureConnectionFailed, .networkConnectionLost, .timedOut,
+                 .cannotConnectToHost, .cannotFindHost, .dnsLookupFailed:
+                return true
+            default:
+                return false
+            }
+        }
+        if case CloudError.http(let status) = error {
+            return status == 429 || (500...504).contains(status)
+        }
+        return false
+    }
+
     private static func consume(prompt: String, context: StructuredDesktopContext?, crop: Crop?,
                                 model: PlanningModel, stateJSON: String? = nil,
                                 customInstructions: String, emit: (DesktopAction) -> Void) async throws -> Timing {
+        var lastError: Error?
+        for attempt in 0..<2 {
+            try Task.checkCancellation()
+            var buffered: [DesktopAction] = []
+            do {
+                let timing = try await consumeOnce(prompt: prompt, context: context, crop: crop,
+                                                   model: model, stateJSON: stateJSON,
+                                                   customInstructions: customInstructions) { action in
+                    buffered.append(action)
+                }
+                for action in buffered { emit(action) }
+                return timing
+            } catch {
+                lastError = error
+                if attempt == 0 && buffered.isEmpty && shouldRetry(error) && !Task.isCancelled {
+                    try await Task.sleep(for: .milliseconds(250))
+                    continue
+                }
+                throw error
+            }
+        }
+        throw lastError ?? CloudError.invalidStream
+    }
+
+    private static func consumeOnce(prompt: String, context: StructuredDesktopContext?, crop: Crop?,
+                                    model: PlanningModel, stateJSON: String? = nil,
+                                    customInstructions: String, emit: (DesktopAction) -> Void) async throws -> Timing {
         try Task.checkCancellation()
         let request = try await request(prompt: prompt, context: context, crop: crop, model: model,
                                         stateJSON: stateJSON, customInstructions: customInstructions)
@@ -546,14 +695,24 @@ public struct DeepSeekCloudBrain: Sendable {
         T text types verbatim. K chord presses a key or shortcut such as TAB, RETURN or CMD+SHIFT+G.
         S dy scrolls vertically. Positive scroll is up. WAIT ms waits at most 2000 ms for a transition.
 
+        Problem-solve proactively: prefer reliable macOS shortcuts when cleaner (e.g. K CMD+L for browser
+        URL bars, K CMD+N for new document/window, K CMD+T for new tab, K CMD+F to find, K RETURN to submit,
+        K ESC to dismiss popovers). In apps like Calculator, typing expressions directly (e.g. T 25*4 then
+        K RETURN) is much faster and cleaner than clicking individual digit buttons. If a click or element
+        does not change state, inspect the screenshot and try an alternative (a shortcut, menu item, or
+        visual C x y coordinate) instead of repeating or giving up.
+
         Normally propose one UI action after any PLAN or NOTE lines. Stop and re-observe after navigation,
         app switches, waits or a possible modal. Batch at most three actions when focus is predictable and
         effects are reversible, for example E 4 then T quarterly report then K RETURN in a search field.
         Never batch a destructive action or a submission. End the turn after the final command.
         DONE summary is a separate verification turn only when the CURRENT observation proves the entire
         objective is satisfied. Quote exact visible evidence such as a title or field value in the summary.
-        A change alone is insufficient. Do not append DONE to a proposed action. If blocked with no safe
-        next step, output bare DONE without a summary. Do not include prose or markdown.
+        For greetings, general conversation, capability questions, or questions that can be answered directly
+        from the current screen without modifying anything, output a single line: DONE your concise answer
+        (never click or type into an app just to reply to the user).
+        A change alone is insufficient for desktop tasks. Do not append DONE to a proposed action. If blocked
+        with no safe next step, output bare DONE without a summary. Do not include prose or markdown.
         """
     }
 

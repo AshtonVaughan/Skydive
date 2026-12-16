@@ -19,7 +19,7 @@ package enum ModelSpeed: String, CaseIterable, Codable, Sendable {
 package struct AppSettings: Codable, Equatable, Sendable {
     package var mode = OperatingMode.collaborate
     package var modelSpeed = ModelSpeed.fast
-    package var cursorSpeed = CursorSpeed.fast
+    package var cursorSpeed = CursorSpeed.balanced
     package var localOnly = false
     package var keepFocus = false
     package var customInstructions = ""

@@ -56,6 +56,24 @@ public enum TopmostWindowGuard {
                      expectedWindowID: expectedWindowID, expectedWindowFrame: expectedWindowFrame)
     }
 
+    /// Verify no protected macOS authentication or permission dialog is visible
+    /// before launching another application via Launch Services.
+    public static func verifyNoSystemDialog() throws {
+        let windows = try snapshot()
+        let ownPID = getpid()
+        for row in windows {
+            guard let layer = row[kCGWindowLayer] as? Int, let pid = row[kCGWindowOwnerPID] as? pid_t else { continue }
+            guard layer >= 0, pid != ownPID, (row[kCGWindowAlpha] as? Double ?? 1) > 0.01 else { continue }
+            guard let owner = row[kCGWindowOwnerName] as? String, !owner.isEmpty else { continue }
+            if owner == "SystemUIServer", (24...25).contains(layer),
+               let rect = row[kCGWindowBounds] as? NSDictionary,
+               let bounds = CGRect(dictionaryRepresentation: rect), bounds.height <= 60 { continue }
+            if protectedOwners.contains(owner) && layer > 0 {
+                throw InputGuardBlocked(reason: "A system dialog may own input.", occludingOwner: owner, occludingPID: pid)
+            }
+        }
+    }
+
     public static func verifyKeyboard(expectedPID: pid_t? = nil, expectedWindowID: CGWindowID? = nil) throws {
         guard let app = NSWorkspace.shared.frontmostApplication else {
             throw InputGuardBlocked(reason: "Keyboard focus is unknown.")
@@ -103,6 +121,18 @@ public enum TopmostWindowGuard {
                                  expectedPID: pid_t?, expectedWindowID: CGWindowID?,
                                  expectedWindowFrame: CGRect? = nil) throws {
         let ownPID = getpid()
+        var expectedBounds: CGRect?
+        if point == nil, let expectedPID, let expectedWindowID {
+            for row in windows {
+                if row[kCGWindowOwnerPID] as? pid_t == expectedPID,
+                   row[kCGWindowNumber] as? CGWindowID == expectedWindowID,
+                   let dict = row[kCGWindowBounds] as? NSDictionary,
+                   let rect = CGRect(dictionaryRepresentation: dict) {
+                    expectedBounds = rect
+                    break
+                }
+            }
+        }
         var recipient: (pid: pid_t, id: CGWindowID, owner: String, bounds: CGRect)?
         var floating: (pid: pid_t, owner: String)?
         for row in windows {
@@ -144,6 +174,16 @@ public enum TopmostWindowGuard {
                   let dictionary = row[kCGWindowBounds] as? NSDictionary,
                   let bounds = CGRect(dictionaryRepresentation: dictionary) else {
                 throw InputGuardBlocked(reason: "Window geometry is unknown.", occludingOwner: owner, occludingPID: pid)
+            }
+            // Skip same-app untitled child overlays (macOS 27's ~66x20 traffic-light chrome
+            // and in-window popovers like Safari/Chrome URL autocomplete dropdowns) when
+            // verifying keyboard focus for the parent window.
+            if point == nil, pid == expectedPID, id != expectedWindowID, (0...7).contains(layer) {
+                let title = row[kCGWindowName] as? String ?? ""
+                if bounds.width <= 90 && bounds.height <= 32 { continue }
+                if title.isEmpty, let parent = expectedBounds,
+                   bounds.width * bounds.height < parent.width * parent.height * 0.65,
+                   parent.insetBy(dx: -8, dy: -8).intersects(bounds) { continue }
             }
             if let point, !bounds.contains(point) { continue }
             guard !protected else {
@@ -391,12 +431,20 @@ public final class NativeInputController: Sendable {
         try withWriter { lease in
             guard let source = origin.source else { throw InputError.sessionEnded }
             let destination = expectedPID ?? NSWorkspace.shared.frontmostApplication?.processIdentifier
+            try authorize {
+                try TopmostWindowGuard.verifyKeyboard(expectedPID: destination, expectedWindowID: expectedWindowID)
+            }
             var first = true
+            var index = 0
             for scalar in text.unicodeScalars {
-                try authorize {
-                    try TopmostWindowGuard.verifyKeyboard(expectedPID: destination, expectedWindowID: expectedWindowID)
-                }
                 guard takeover.canPost else { throw InputError.sessionEnded }
+                if let destination, NSWorkspace.shared.frontmostApplication?.processIdentifier != destination {
+                    throw InputGuardBlocked(reason: "The active application changed during typing.")
+                }
+                if index > 0 && index % 8 == 0 {
+                    try authorize { try TopmostWindowGuard.verifyNoSystemDialog() }
+                }
+                index += 1
                 let ch = Character(scalar)
                 if let (vk, shifted) = Self.usKeyboardMapping(for: ch) {
                     guard let down = CGEvent(keyboardEventSource: source, virtualKey: vk, keyDown: true),
@@ -677,15 +725,9 @@ extension NativeInputController {
             do {
                 try withWriter(proposal) { lease in
                     try authorize {
-                        // Launching an app via NSWorkspace does not send keyboard events
-                        // to the current window; only ensure no protected system dialog is blocking.
-                        if expectedWindowID != nil {
-                            try TopmostWindowGuard.verifyKeyboard(expectedPID: expectedPID,
-                                                                  expectedWindowID: expectedWindowID)
-                        } else if let app = NSWorkspace.shared.frontmostApplication {
-                            try TopmostWindowGuard.validateFocus(pid: app.processIdentifier, owner: app.localizedName,
-                                                                 expectedPID: nil)
-                        }
+                        // Launching an app via NSWorkspace does not send keyboard or click
+                        // events to the previous window; only ensure no system/auth dialog is active.
+                        try TopmostWindowGuard.verifyNoSystemDialog()
                     }
                     try Task.checkCancellation()
                     guard takeover.canPost else { throw InputError.sessionEnded }
