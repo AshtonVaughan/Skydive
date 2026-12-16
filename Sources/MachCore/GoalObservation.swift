@@ -120,8 +120,9 @@ final class GoalObservation {
             guard (frame.windowID ?? kCGNullWindowID) == context.windowID, frame.screenFrame == context.frame else {
                 throw DesktopStateEngine.Failure.staleWindow
             }
-            let words = try UniversalAppObserver.ocr(frame.pixelBuffer, in: context,
-                controlCount: discovery.controls.count, masking: discovery.masked, screenRect: frame.screenRect)
+            let words = try UniversalAppObserver.hybridOCR(frame.pixelBuffer, in: context,
+                controlCount: discovery.controls.count, bundleID: context.appBundleId, appName: context.appName,
+                masking: discovery.masked, screenRect: frame.screenRect)
             let crop = try ObservationImage.crop(frame, masking: discovery.masked)
             let details = try observer.summarize(discovery, context: context, words: words,
                                                   fingerprint: ObservationImage.fingerprint(frame))

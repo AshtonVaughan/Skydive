@@ -1,0 +1,552 @@
+import Foundation
+import MachShared
+import Synchronization
+
+/// What a spoken utterance asks of a running (or idle) agent.
+public enum VoiceSteeringIntent: Sendable, Equatable {
+    /// Abort the current action immediately.
+    case hardStop
+    /// Yield control to the user without discarding the plan.
+    case pause
+    /// Resume after a pause or a clarification gate.
+    case resume
+    /// Revert the most recent change.
+    case undo
+    /// Recolor the overlay. The payload is a lowercase color phrase such as "green" or "dark blue".
+    case recolorOverlay(String)
+    /// A short answer to a pending question. Numbers are canonical digits ("130", "2.5", "50%"),
+    /// yes/no answers are "yes" or "no", anything else is the cleaned short phrase.
+    case clarificationValue(String)
+    /// A relative correction to the previous action ("zoom in more", "the other one").
+    case relativeAdjustment(String)
+    /// A complete spoken command.
+    case instruction(String)
+
+    /// Control intents interrupt the agent and must never be delivered twice for one utterance.
+    public var isControl: Bool {
+        switch self {
+        case .hardStop, .pause, .resume, .undo: return true
+        default: return false
+        }
+    }
+}
+
+/// Deterministic, allocation-light classifier for live transcripts. Every call
+/// is a single pass over at most a few dozen tokens; no regular expressions,
+/// no model calls, no I/O.
+///
+/// Copies share deduplication state, so one classifier can be captured by the
+/// partial and final transcript callbacks of the same voice session.
+public struct VoiceSteeringClassifier: Sendable {
+    /// Suppress repeats of the same control intent or identical final phrase inside this window.
+    public let dedupWindowMs: Double
+    private let state: DedupState
+
+    public init(dedupWindowMs: Double = 1500) {
+        self.dedupWindowMs = max(0, dedupWindowMs)
+        state = DedupState()
+    }
+
+    // MARK: Public API
+
+    /// Fires on a hard stop, pause or undo as soon as the phrase appears in a
+    /// partial transcript, even mid-sentence. Each spoken occurrence fires at
+    /// most once, however many times the recognizer revises the partial.
+    public func classifyPartial(_ text: String, expectingClarification: Bool) -> VoiceSteeringIntent? {
+        let tokens = Self.tokenize(text)
+        state.notePartial()
+        guard !tokens.isEmpty else { return nil }
+        // While a question is pending, a bare "no" or "wait" is still steering,
+        // but short numeric answers must not be mistaken for anything else.
+        var best: (intent: VoiceSteeringIntent, count: Int)?
+        for (intent, count) in Self.partialControls(tokens) where count > 0 {
+            if best == nil || Self.priority(intent) > Self.priority(best!.intent) { best = (intent, count) }
+        }
+        guard let best else { return nil }
+        return state.firePartial(best.intent, occurrences: best.count, windowMs: dedupWindowMs) ? best.intent : nil
+    }
+
+    /// Parses a final utterance. Pure apart from closing the current utterance
+    /// for partial deduplication; it always returns an intent.
+    public func classifyFinal(_ text: String, expectingClarification: Bool) -> VoiceSteeringIntent {
+        state.closeUtterance()
+        return Self.parseFinal(text, expectingClarification: expectingClarification)
+    }
+
+    /// Like `classifyFinal`, but returns nil when this utterance's control
+    /// intent was already delivered from a partial, or when the identical
+    /// phrase was delivered inside the deduplication window.
+    public func fireFinal(_ text: String, expectingClarification: Bool) -> VoiceSteeringIntent? {
+        let intent = Self.parseFinal(text, expectingClarification: expectingClarification)
+        let key = Self.tokenize(text).joined(separator: " ")
+        return state.fireFinal(intent, key: key, windowMs: dedupWindowMs) ? intent : nil
+    }
+
+    /// Forgets all deduplication history, e.g. when voice mode restarts.
+    public func reset() { state.reset() }
+
+    // MARK: Final parsing
+
+    static func parseFinal(_ text: String, expectingClarification: Bool) -> VoiceSteeringIntent {
+        let raw = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let all = tokenize(raw)
+        let tokens = stripFillers(all)
+        guard !tokens.isEmpty else {
+            // "Okay." is an answer when a question is pending.
+            if expectingClarification, let value = clarification(all) { return .clarificationValue(value) }
+            return .instruction(raw)
+        }
+
+        // "Never mind, open Mail instead" → the remainder is the real command.
+        if let remainder = commandAfterLeadingControl(raw) {
+            return parseFinal(remainder, expectingClarification: expectingClarification)
+        }
+
+        if let control = wholeUtteranceControl(tokens) { return control }
+
+        if expectingClarification, let value = clarification(tokens) { return .clarificationValue(value) }
+        if let color = recolor(tokens) { return .recolorOverlay(color) }
+        if let relative = relative(tokens) { return .relativeAdjustment(relative) }
+        // A bare number has no other meaning, even without a pending question.
+        if let number = number(stripPoliteness(tokens)) { return .clarificationValue(number) }
+        return .instruction(raw)
+    }
+
+    // MARK: Vocabulary
+
+    private static let fillers: Set<String> = [
+        "um", "uh", "uhm", "erm", "er", "hmm", "mm", "ah", "hey", "okay", "ok", "so", "well",
+        "like", "actually", "alright", "right", "now", "just", "and",
+    ]
+    private static let politeness: Set<String> = ["please", "thanks", "thank", "you", "pls"]
+    /// Words that may follow a control verb without turning it into an instruction.
+    private static let complements: Set<String> = [
+        "it", "that", "this", "now", "please", "everything", "all", "there", "right", "a", "sec",
+        "second", "moment", "minute", "for", "me", "the", "last", "one", "change", "step", "thing",
+        "action", "up", "then", "again", "immediately", "quick", "bit", "no", "oh", "wait",
+        "ok", "okay", "yeah", "yes", "already", "on", "here", "you", "thanks",
+    ]
+    private static let negators: Set<String> = ["dont", "don't", "never", "not", "no", "cant", "can't", "wont", "won't"]
+
+    /// Single-word partial triggers. Exact token match only, so "stopwatch",
+    /// "waiting" and "cancellation" never fire.
+    private static let stopWords: Set<String> = ["stop", "abort", "cancel", "freeze", "halt"]
+    private static let pauseWords: Set<String> = ["wait", "pause"]
+    private static let undoWords: Set<String> = ["undo", "revert"]
+    private static let resumeWords: Set<String> = ["continue", "resume", "proceed"]
+    /// Nouns that turn a stop word into an ordinary phrase ("bus stop", "stop sign").
+    private static let compoundAfter: Set<String> = ["sign", "signs", "button", "buttons", "watch", "time", "list"]
+    private static let compoundBefore: Set<String> = ["bus", "full", "pit", "truck", "the", "a"]
+
+    // MARK: Tokenizing
+
+    static func tokenize(_ text: String) -> [String] {
+        var out: [String] = []
+        out.reserveCapacity(16)
+        var word = ""
+        func flush() { if !word.isEmpty { out.append(word); word = "" } }
+        let scalars = Array(text.lowercased().unicodeScalars)
+        for (i, scalar) in scalars.enumerated() {
+            let c = Character(scalar)
+            if c.isLetter || c.isNumber || c == "%" {
+                word.append(c)
+            } else if c == "'" || c == "’", !word.isEmpty {
+                word.append("'")
+            } else if (c == "." || c == ":"), !word.isEmpty, word.last?.isNumber == true,
+                      i + 1 < scalars.count, Character(scalars[i + 1]).isNumber {
+                word.append(c) // keep 2.5 and 1:30 whole
+            } else {
+                flush()
+            }
+        }
+        flush()
+        return out
+    }
+
+    private static func stripFillers(_ tokens: [String]) -> [String] {
+        var start = 0
+        while start < tokens.count, fillers.contains(tokens[start]) || politeness.contains(tokens[start]) { start += 1 }
+        return Array(tokens[start...])
+    }
+
+    private static func stripPoliteness(_ tokens: [String]) -> [String] {
+        tokens.filter { !politeness.contains($0) && !fillers.contains($0) }
+    }
+
+    // MARK: Partial controls
+
+    private static func priority(_ intent: VoiceSteeringIntent) -> Int {
+        switch intent {
+        case .hardStop: return 3
+        case .undo: return 2
+        case .pause: return 1
+        default: return 0
+        }
+    }
+
+    /// Counts unnegated occurrences of each partial-fireable control.
+    private static func partialControls(_ t: [String]) -> [(VoiceSteeringIntent, Int)] {
+        var stop = 0, pause = 0, undo = 0
+        for i in t.indices {
+            let w = t[i]
+            let prev = i > 0 ? t[i - 1] : ""
+            let next = i + 1 < t.count ? t[i + 1] : ""
+            let negated = negators.contains(prev) || (prev == "to" && i > 1 && ["want", "need", "have"].contains(t[i - 2]))
+            if stopWords.contains(w) {
+                if negated || compoundAfter.contains(next) || (w == "stop" && compoundBefore.contains(prev)) { continue }
+                stop += 1
+            } else if pauseWords.contains(w) {
+                if negated || compoundAfter.contains(next) { continue }
+                pause += 1
+            } else if w == "hold" && next == "on" {
+                if !negated { pause += 1 }
+            } else if w == "let", next == "me", i + 3 < t.count, t[i + 2] == "do",
+                      ["this", "that", "it"].contains(t[i + 3]) {
+                pause += 1
+            } else if undoWords.contains(w) {
+                if !negated { undo += 1 }
+            } else if w == "never" && next == "mind" {
+                undo += 1
+            } else if w == "bring", next == "that" || next == "it", i + 2 < t.count, t[i + 2] == "back" {
+                undo += 1
+            }
+        }
+        return [(.hardStop, stop), (.undo, undo), (.pause, pause)]
+    }
+
+    // MARK: Whole-utterance controls
+
+    /// Returns a control intent when the utterance consists only of control
+    /// phrases plus fillers and complements ("okay stop", "undo that please",
+    /// "hold on a sec", "you can keep going").
+    private static func wholeUtteranceControl(_ t: [String]) -> VoiceSteeringIntent? {
+        var found: VoiceSteeringIntent?
+        var i = 0
+        func take(_ intent: VoiceSteeringIntent, _ width: Int) {
+            if found == nil || priority(intent) > priority(found!) { found = intent }
+            i += width
+        }
+        while i < t.count {
+            let w = t[i]
+            let next = i + 1 < t.count ? t[i + 1] : ""
+            let third = i + 2 < t.count ? t[i + 2] : ""
+            if stopWords.contains(w) { take(.hardStop, 1) }
+            else if pauseWords.contains(w) { take(.pause, 1) }
+            else if w == "hold" && next == "on" { take(.pause, 2) }
+            else if w == "let" && next == "me" && third == "do" { take(.pause, 3) }
+            else if w == "let" && next == "me" && (third == "handle" || third == "take") { take(.pause, 3) }
+            else if undoWords.contains(w) { take(.undo, 1) }
+            else if w == "never" && next == "mind" { take(.undo, 2) }
+            else if (w == "go" || w == "step") && next == "back" { take(.undo, 2) }
+            else if ["bring", "put", "change", "set", "switch"].contains(w), ["that", "it", "this"].contains(next), third == "back" { take(.undo, 3) }
+            else if resumeWords.contains(w) { take(.resume, 1) }
+            else if (w == "keep" || w == "carry") && (next == "going" || next == "on") { take(.resume, 2) }
+            else if w == "go" && (next == "ahead" || next == "on") { take(.resume, 2) }
+            else if w == "you" && (next == "can" || next == "may") { i += 2 }
+            else if (w == "i'm" || w == "im") && next == "done" { take(.resume, 2) }
+            else if w == "done" && found == nil && t.count <= 2 { take(.resume, 1) }
+            else if complements.contains(w) || fillers.contains(w) || politeness.contains(w) { i += 1 }
+            else { return nil }
+        }
+        // "no" alone is an answer, not a control.
+        return found
+    }
+
+    /// "Never mind, open Mail instead" / "Stop. Click Save." → the text after
+    /// the leading control phrase, when it is separated by punctuation and long
+    /// enough to be a command of its own.
+    private static func commandAfterLeadingControl(_ raw: String) -> String? {
+        guard let cut = raw.firstIndex(where: { ",.;!?—".contains($0) }) else { return nil }
+        let head = tokenize(String(raw[..<cut]))
+        guard !head.isEmpty, wholeUtteranceControl(head) != nil else { return nil }
+        let tail = raw[raw.index(after: cut)...].trimmingCharacters(in: CharacterSet(charactersIn: " ,.;!?—"))
+        let tailTokens = stripFillers(tokenize(tail))
+        guard tailTokens.count >= 2, wholeUtteranceControl(tailTokens) == nil else { return nil }
+        return tail
+    }
+
+    // MARK: Clarification
+
+    private static let yes: Set<String> = ["yes", "yeah", "yep", "yup", "sure", "correct", "affirmative", "ok", "okay", "right", "exactly", "definitely"]
+    private static let no: Set<String> = ["no", "nope", "nah", "negative", "incorrect"]
+
+    private static func clarification(_ tokens: [String]) -> String? {
+        let t = stripPoliteness(tokens)
+        let all = tokens.filter { !politeness.contains($0) }
+        if let n = number(t) { return n }
+        if !all.isEmpty, all.count <= 3 {
+            if all.allSatisfy({ yes.contains($0) || $0 == "do" || $0 == "it" || $0 == "that" || $0 == "is" }),
+               all.contains(where: yes.contains) { return "yes" }
+            if all.allSatisfy({ no.contains($0) || $0 == "thanks" || $0 == "not" || $0 == "dont" || $0 == "don't" }),
+               all.contains(where: no.contains) { return "no" }
+        }
+        guard !t.isEmpty, t.count <= 4 else { return nil }
+        // Short answers like "the second one" or "Safari": hand them back verbatim.
+        return t.joined(separator: " ")
+    }
+
+    // MARK: Spoken numbers
+
+    private static let units: [String: Int] = [
+        "zero": 0, "oh": 0, "o": 0, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
+        "six": 6, "seven": 7, "eight": 8, "nine": 9,
+    ]
+    private static let teens: [String: Int] = [
+        "ten": 10, "eleven": 11, "twelve": 12, "thirteen": 13, "fourteen": 14, "fifteen": 15,
+        "sixteen": 16, "seventeen": 17, "eighteen": 18, "nineteen": 19,
+    ]
+    private static let tens: [String: Int] = [
+        "twenty": 20, "thirty": 30, "forty": 40, "fourty": 40, "fifty": 50, "sixty": 60,
+        "seventy": 70, "eighty": 80, "ninety": 90,
+    ]
+    private static let scales: [String: Int] = ["thousand": 1000, "million": 1_000_000]
+
+    /// Parses a token run that is entirely a number ("one thirty" → "130",
+    /// "hundred and thirty" → "130", "two point five" → "2.5", "fifty percent"
+    /// → "50%", "130" → "130", "1:30" → "130"). Returns nil if any token is
+    /// not part of a number.
+    static func number(_ input: [String]) -> String? {
+        var t = input
+        guard !t.isEmpty, t.count <= 12 else { return nil }
+        var suffix = ""
+        var sign = ""
+        if t.last == "percent" { suffix = "%"; t.removeLast() }
+        else if t.count >= 2, t[t.count - 2] == "per", t.last == "cent" { suffix = "%"; t.removeLast(2) }
+        if t.first == "minus" || t.first == "negative" { sign = "-"; t.removeFirst() }
+        guard !t.isEmpty else { return nil }
+
+        // Recognizer-formatted digits: "130", "130%", "2.5", "1:30".
+        if t.count == 1 {
+            var w = t[0]
+            if w.hasSuffix("%") { suffix = "%"; w.removeLast() }
+            if !w.isEmpty, w.allSatisfy({ $0.isNumber || $0 == "." || $0 == ":" }),
+               w.first?.isNumber == true, w.last?.isNumber == true,
+               w.filter({ $0 == "." }).count <= 1 {
+                return sign + w.replacingOccurrences(of: ":", with: "") + suffix
+            }
+        }
+
+        enum Last { case none, unit, teen, tens, hundred, scale }
+        var groups: [String] = []
+        var total = 0, current = 0
+        var last = Last.none
+        var any = false
+        var decimals = ""
+        var inDecimal = false
+
+        func flush() {
+            if any { groups.append(String(total + current)) }
+            total = 0; current = 0; last = .none; any = false
+        }
+
+        for (index, w) in t.enumerated() {
+            if inDecimal {
+                if let u = units[w] { decimals += String(u); continue }
+                if w.allSatisfy(\.isNumber) { decimals += w; continue }
+                return nil
+            }
+            if w == "and" && last == .hundred { continue }
+            if (w == "a" || w == "an") && index + 1 < t.count && (t[index + 1] == "hundred" || scales[t[index + 1]] != nil) {
+                current = 1; last = .unit; any = true; continue
+            }
+            if w == "point" || w == "dot" {
+                guard any || groups.isEmpty else { return nil }
+                inDecimal = true; continue
+            }
+            if let u = units[w] {
+                switch last {
+                case .tens, .hundred, .scale: current += u
+                case .none: current = u
+                case .unit, .teen: flush(); current = u
+                }
+                last = .unit; any = true
+            } else if let v = teens[w] {
+                switch last {
+                case .hundred, .scale: current += v
+                case .none: current = v
+                case .unit, .teen, .tens: flush(); current = v
+                }
+                last = .teen; any = true
+            } else if let v = tens[w] {
+                switch last {
+                case .hundred, .scale: current += v
+                case .none: current = v
+                case .unit, .teen, .tens: flush(); current = v
+                }
+                last = .tens; any = true
+            } else if w == "hundred" {
+                // "twelve hundred" → 1200; "hundred thirty" → 130.
+                current = (current == 0 ? 1 : current) * 100
+                last = .hundred; any = true
+            } else if let s = scales[w] {
+                total += (current == 0 ? 1 : current) * s
+                current = 0; last = .scale; any = true
+            } else if w.allSatisfy(\.isNumber) {
+                // Mixed forms like "1 thirty" are rare; treat digit tokens as their own group.
+                flush(); groups.append(w)
+            } else {
+                return nil
+            }
+        }
+        flush()
+        guard !groups.isEmpty else { return nil }
+        var value = groups.joined()
+        if inDecimal {
+            guard !decimals.isEmpty else { return nil }
+            value += "." + decimals
+        }
+        return sign + value + suffix
+    }
+
+    // MARK: Overlay recolor
+
+    private static let colors: Set<String> = [
+        "red", "orange", "yellow", "green", "blue", "purple", "violet", "pink", "white", "black",
+        "gray", "grey", "teal", "cyan", "magenta", "indigo", "brown", "gold", "golden", "silver",
+        "mint", "navy", "lavender", "lime", "turquoise", "aqua", "coral", "crimson", "amber",
+        "beige", "maroon", "olive", "transparent", "clear", "rainbow",
+    ]
+    private static let shades: Set<String> = ["dark", "light", "bright", "pale", "deep", "neon", "pastel", "hot", "sky", "royal", "baby"]
+    private static let recolorVerbs: Set<String> = ["make", "change", "turn", "set", "color", "colour", "paint", "switch", "use"]
+    private static let recolorTargets: Set<String> = [
+        "it", "background", "overlay", "glow", "highlight", "cursor", "orb", "border", "outline",
+        "theme", "color", "colour", "this", "that", "backdrop", "hud", "bubble",
+    ]
+
+    private static func recolor(_ t: [String]) -> String? {
+        guard t.count <= 9, let verbIndex = t.firstIndex(where: recolorVerbs.contains),
+              let colorIndex = t.lastIndex(where: colors.contains), colorIndex > verbIndex
+        else { return nil }
+        let between = t[(verbIndex + 1)..<colorIndex]
+        guard between.contains(where: recolorTargets.contains) || t[verbIndex] == "color" || t[verbIndex] == "colour"
+                || t[verbIndex] == "paint" else { return nil }
+        // Every word between the verb and the color must be a target, article or preposition.
+        let glue: Set<String> = ["the", "a", "to", "into", "in", "back", "its", "it's", "your", "overlay's", "of", "more", "be"]
+        guard between.allSatisfy({ recolorTargets.contains($0) || glue.contains($0) || shades.contains($0) || colors.contains($0) })
+        else { return nil }
+        var start = colorIndex
+        while start > verbIndex + 1, shades.contains(t[start - 1]) { start -= 1 }
+        return t[start...colorIndex].joined(separator: " ")
+    }
+
+    // MARK: Relative adjustments
+
+    private static let comparatives: Set<String> = [
+        "bigger", "smaller", "larger", "higher", "lower", "wider", "narrower", "taller", "shorter",
+        "faster", "slower", "louder", "quieter", "softer", "brighter", "dimmer", "darker", "lighter",
+        "further", "farther", "closer", "harder", "longer", "thicker", "thinner",
+    ]
+    private static let referential: [[String]] = [
+        ["other", "one"], ["next", "one"], ["previous", "one"], ["last", "one"], ["that", "one"],
+        ["one", "below"], ["one", "above"], ["one", "before"], ["one", "after"], ["first", "one"],
+        ["second", "one"], ["third", "one"], ["left", "one"], ["right", "one"], ["top", "one"],
+        ["bottom", "one"], ["one", "more", "time"], ["do", "it", "again"], ["same", "again"],
+    ]
+
+    private static func relative(_ t: [String]) -> String? {
+        let words = stripPoliteness(t)
+        guard !words.isEmpty, words.count <= 6 else { return nil }
+        let phrase = words.joined(separator: " ")
+        if words.contains(where: comparatives.contains) && words.count <= 5 { return phrase }
+        // "more"/"less"/"again" only count at the end ("zoom in more", not "open more tools").
+        if let lastWord = words.last, ["more", "less", "again", "further", "slightly"].contains(lastWord) { return phrase }
+        if words.count >= 2, words[words.count - 2] == "a", ["bit", "little", "touch", "tad"].contains(words[words.count - 1]) {
+            return phrase
+        }
+        if words.count <= 4, words.contains("too") { return phrase }
+        for pattern in referential where contains(words, pattern) { return phrase }
+        return nil
+    }
+
+    private static func contains(_ words: [String], _ pattern: [String]) -> Bool {
+        guard pattern.count <= words.count else { return false }
+        for i in 0...(words.count - pattern.count) where Array(words[i..<(i + pattern.count)]) == pattern { return true }
+        return false
+    }
+}
+
+/// Shared deduplication state. Copies of a classifier share one instance.
+private final class DedupState: Sendable {
+    private struct State {
+        /// Occurrences of each control already delivered in the open utterance.
+        var utterance: [Int: Int] = [:]
+        /// Controls delivered from partials since the last final.
+        var firedFromPartial: Set<Int> = []
+        /// Last delivery time of each control, across utterances.
+        var lastFiredNs: [Int: UInt64] = [:]
+        var lastFinalKey = ""
+        var lastFinalNs: UInt64 = 0
+        var lastPartialNs: UInt64 = 0
+    }
+    private let state = Mutex(State())
+
+    private static func kind(_ intent: VoiceSteeringIntent) -> Int? {
+        switch intent {
+        case .hardStop: return 0
+        case .pause: return 1
+        case .resume: return 2
+        case .undo: return 3
+        default: return nil
+        }
+    }
+
+    func firePartial(_ intent: VoiceSteeringIntent, occurrences: Int, windowMs: Double) -> Bool {
+        guard let kind = Self.kind(intent) else { return false }
+        let now = MachClock.nowNanos()
+        return state.withLock { s in
+            // The recognizer re-sends and revises partials. Only a new spoken
+            // occurrence, outside the window, fires again.
+            let seen = s.utterance[kind, default: 0]
+            guard occurrences > seen else {
+                s.utterance[kind] = occurrences // follow downward revisions
+                return false
+            }
+            s.utterance[kind] = occurrences
+            if let last = s.lastFiredNs[kind], Double(now &- last) / 1_000_000 < windowMs { return false }
+            s.lastFiredNs[kind] = now
+            s.firedFromPartial.insert(kind)
+            return true
+        }
+    }
+
+    /// Every partial refreshes the open utterance. A long gap means the
+    /// previous utterance ended without a final, so its counts are dropped.
+    func notePartial() {
+        let now = MachClock.nowNanos()
+        state.withLock { s in
+            if s.lastPartialNs != 0, Double(now &- s.lastPartialNs) / 1_000_000 > 2000 {
+                s.utterance.removeAll(keepingCapacity: true)
+                s.firedFromPartial.removeAll(keepingCapacity: true)
+            }
+            s.lastPartialNs = now
+        }
+    }
+
+    func closeUtterance() {
+        state.withLock { s in
+            s.utterance.removeAll(keepingCapacity: true)
+            s.firedFromPartial.removeAll(keepingCapacity: true)
+        }
+    }
+
+    func fireFinal(_ intent: VoiceSteeringIntent, key: String, windowMs: Double) -> Bool {
+        let now = MachClock.nowNanos()
+        return state.withLock { s in
+            defer {
+                s.utterance.removeAll(keepingCapacity: true)
+                s.firedFromPartial.removeAll(keepingCapacity: true)
+            }
+            if let kind = Self.kind(intent) {
+                if s.firedFromPartial.contains(kind) { return false }
+                if let last = s.lastFiredNs[kind], Double(now &- last) / 1_000_000 < windowMs { return false }
+                s.lastFiredNs[kind] = now
+            }
+            if !key.isEmpty, key == s.lastFinalKey, Double(now &- s.lastFinalNs) / 1_000_000 < windowMs { return false }
+            s.lastFinalKey = key
+            s.lastFinalNs = now
+            return true
+        }
+    }
+
+    func reset() { state.withLock { $0 = State() } }
+}

@@ -156,13 +156,40 @@ public actor AdaptiveRouter {
     private static let shortcuts: [String: String] = [
         "save": "CMD+S", "copy": "CMD+C", "paste": "CMD+V", "undo": "CMD+Z",
         "redo": "CMD+SHIFT+Z", "select all": "CMD+A", "find": "CMD+F", "new tab": "CMD+T",
-        "close": "CMD+W", "close tab": "CMD+W", "print": "CMD+P", "spotlight": "CMD+SPACE"
+        "close": "CMD+W", "close tab": "CMD+W", "print": "CMD+P", "spotlight": "CMD+SPACE",
+        "new window": "CMD+N", "new document": "CMD+N", "refresh": "CMD+R", "reload": "CMD+R",
+        "reload page": "CMD+R", "refresh page": "CMD+R", "address bar": "CMD+L", "url bar": "CMD+L",
+        "zoom in": "CMD+=", "zoom out": "CMD+-", "actual size": "CMD+0", "reset zoom": "CMD+0",
+        "screenshot": "CMD+SHIFT+4", "take a screenshot": "CMD+SHIFT+4", "minimize": "CMD+M",
+        "minimise": "CMD+M", "next tab": "CTRL+TAB", "previous tab": "CTRL+SHIFT+TAB",
+        "back": "CMD+[", "go back": "CMD+[", "forward": "CMD+]", "go forward": "CMD+]",
+        "page down": "PAGEDOWN", "page up": "PAGEUP",
+        // No horizontal wheel action exists; arrow keys scroll focused scroll views.
+        "scroll left": "LEFT", "scroll right": "RIGHT"
     ]
+
+    /// Quitting discards unsaved state in some apps. Never resolve it to an
+    /// instant chord; it must be confirmed through the planner instead.
+    nonisolated static func isQuit(_ prompt: String) -> Bool {
+        let text = prompt.lowercased().trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters))
+        return ["quit", "quit app", "quit the app", "quit application", "quit this app"].contains(text)
+    }
+
+    /// Prompts that ask to show a target rather than act on it.
+    private static let visualVerbs = ["highlight ", "point to ", "point at ", "where is ", "where's ",
+                                      "find the ", "find button ", "show me ", "locate "]
+
+    nonisolated static func visualTarget(_ prompt: String) -> Bool {
+        let text = prompt.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        return visualVerbs.contains(where: text.hasPrefix) ||
+            (text.hasPrefix("find ") && (text.hasSuffix(" button") || text.hasSuffix(" icon") || text.hasSuffix(" link")))
+    }
 
     public nonisolated static func shortcut(for prompt: String) -> DesktopAction? {
         let text = prompt.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
         if text == "scroll up" { return .scroll(540) }
         if text == "scroll down" { return .scroll(-540) }
+        if isQuit(text) { return nil }
         if let chord = shortcuts[text] { return .shortcut(chord) }
         let explicit = text.hasPrefix("press ")
         let chord = explicit ? String(text.dropFirst(6)) : text
@@ -176,7 +203,8 @@ public actor AdaptiveRouter {
     /// after a targeting verb, so "Close" and "Click Close" are distinct.
     private static func labels(for prompt: String) -> [String] {
         var label = prompt
-        for prefix in ["click on ", "click ", "press ", "tap ", "select ", "choose ", "open "] {
+        let visual = visualTarget(prompt) ? visualVerbs + ["find "] : []
+        for prefix in ["click on ", "click ", "press ", "tap ", "select ", "choose ", "open "] + visual {
             if label.lowercased().hasPrefix(prefix) {
                 label.removeFirst(prefix.count)
                 break
@@ -216,6 +244,11 @@ public actor AdaptiveRouter {
         let selected: Proposal
         if input.isEmpty {
             selected = .unresolved("Empty instruction")
+        } else if Self.isQuit(input) {
+            selected = .unresolved("Quitting requires confirmation")
+        } else if turn != nil, Self.visualTarget(input) {
+            // A goal turn executes its decision. Showing a target is not a click.
+            selected = .unresolved("Visual target query has no action")
         } else if let action = Self.shortcut(for: input) {
             selected = Proposal(tier: .shortcut, action: action, confidence: 1, detail: "Known macOS command",
                                 context: turn?.observation.context)
@@ -402,7 +435,8 @@ public actor AdaptiveRouter {
             // Holo always returns a point. Never coerce typing, multi-step
             // instructions or general reasoning into an arbitrary mouse click.
             let verb = prompt.lowercased().split(separator: " ").first ?? ""
-            let pointing = ["click", "tap", "press", "select", "open", "choose", "locate"].contains(verb)
+            let pointing = ["click", "tap", "press", "select", "open", "choose", "locate"].contains(verb) ||
+                (turn == nil && Self.visualTarget(prompt))
             if pointing && turn?.compound != true && !prompt.lowercased().contains(" then ") {
                 let client = LocalGroundingClient(localOnly: localOnly || !share)
                 if await client.health() {

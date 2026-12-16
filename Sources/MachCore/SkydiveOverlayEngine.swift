@@ -1,4 +1,5 @@
 import AppKit
+import ImageIO
 import QuartzCore
 
 @MainActor
@@ -9,7 +10,7 @@ private final class GuidePanel: NSPanel {
 
     init(frame: CGRect, interactive: Bool = false) {
         super.init(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
-        title = interactive ? "Dismiss guide" : "Mach guidance"
+        title = interactive ? "Dismiss guide" : "Skydive guidance"
         // Leave the command capsule and Stop above even a full-width guide.
         level = NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue - (interactive ? 1 : 2))
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
@@ -28,15 +29,82 @@ private final class GuidePanel: NSPanel {
         setFrame(frame, display: false)
     }
 
-    func show(_ visible: Bool) {
-        guard visible != isVisible else { return }
-        if visible { orderFrontRegardless() } else { orderOut(nil) }
+    func show(_ visible: Bool, bringToFront: Bool = false) {
+        if visible == isVisible {
+            if visible && bringToFront { orderFrontRegardless() }
+            return
+        }
+        // The filter discovers offscreen windows too. Invalidate pending
+        // frames before any pixels from a new panel can reach the display.
+        if !visible { orderOut(nil) }
         ScreenCapturePipeline.overlayWindowsDidChange()
+        if visible { orderFrontRegardless() }
     }
 }
 
 private final class GuideCloseButton: NSButton {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+}
+
+@MainActor
+private struct GuideMark {
+    enum Kind { case outline, shaft, head, region }
+
+    let kind: Kind
+    let layer = CAShapeLayer()
+
+    init(_ kind: Kind, path: CGPath, color: NSColor, scale: CGFloat) {
+        self.kind = kind
+        layer.contentsScale = scale
+        layer.path = path
+        layer.lineWidth = kind == .region ? 2 : (kind == .shaft ? 3.5 : 4)
+        layer.lineCap = .round
+        layer.lineJoin = .round
+        layer.zPosition = kind == .region ? -2 : -1
+        setColor(color, animated: false)
+        guard kind != .region else { return }
+        layer.shadowColor = NSColor.black.cgColor
+        layer.shadowOpacity = 0.35
+        layer.shadowRadius = 3
+        layer.shadowOffset = CGSize(width: 0, height: -1)
+        guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
+        let draw = CABasicAnimation(keyPath: kind == .head ? "opacity" : "strokeEnd")
+        draw.duration = kind == .head ? 0.09 : 0.25
+        if kind == .head {
+            draw.beginTime = CACurrentMediaTime() + 0.18
+            draw.fillMode = .backwards
+        }
+        draw.fromValue = 0
+        draw.toValue = 1
+        draw.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        layer.add(draw, forKey: "reveal")
+    }
+
+    func setColor(_ color: NSColor, animated: Bool) {
+        let opaque = color.withAlphaComponent(1).cgColor
+        let stroke = kind == .head ? nil : opaque
+        let fill = kind == .region ? color.withAlphaComponent(0.18).cgColor : (kind == .head ? opaque : nil)
+        let animate = animated && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        func transition(_ key: String, from: CGColor?, to: CGColor?) {
+            guard animate, let from, let to, from != to else {
+                layer.removeAnimation(forKey: key)
+                return
+            }
+            let change = CABasicAnimation(keyPath: key)
+            change.fromValue = from
+            change.toValue = to
+            change.duration = 0.16
+            change.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            layer.add(change, forKey: key)
+        }
+        if animated {
+            let current = layer.presentation() ?? layer
+            transition("strokeColor", from: current.strokeColor, to: stroke)
+            transition("fillColor", from: current.fillColor, to: fill)
+        }
+        layer.strokeColor = stroke
+        layer.fillColor = fill
+    }
 }
 
 /// Session-local scene in top-left Quartz points. The scene owns the only
@@ -46,21 +114,51 @@ public final class SkydiveOverlayEngine: NSObject {
     public static let green = NSColor(srgbRed: 52/255, green: 198/255, blue: 88/255, alpha: 1)
     public var onDismiss: ((String) -> Void)?
 
+    private static func color(named name: String) -> NSColor? {
+        switch name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "white": .white
+        case "green": green
+        case "blue": .systemBlue
+        case "cyan": .systemCyan
+        case "yellow": .systemYellow
+        case "amber": NSColor(srgbRed: 1, green: 0.72, blue: 0.13, alpha: 1)
+        case "red": .systemRed
+        case "pink": .systemPink
+        case "purple": .systemPurple
+        case "dark": NSColor(srgbRed: 0.10, green: 0.12, blue: 0.16, alpha: 1)
+        case "black": .black
+        default: nil
+        }
+    }
+
+    @MainActor
     private struct Annotation {
         let id: String
         let anchor: CGPoint
         var owner: String?
         var card: OverlayCard?
-        var shapes: [CAShapeLayer] = []
+        var target: CGRect?
+        var label: OverlayCard?
+        var shapes: [GuideMark] = []
+        var dismiss: GuidePanel?
+        var reference: GuidePanel?
         var width: CGFloat = 0
-        var isFill = false
-        var text: String = ""
-        var color: NSColor
         var revision: UInt64 = 0
+
+        func detach() {
+            card?.removeFromSuperview()
+            label?.removeFromSuperview()
+            shapes.forEach { $0.layer.removeFromSuperlayer() }
+            for panel in [dismiss, reference].compactMap({ $0 }) {
+                panel.show(false)
+                panel.close()
+            }
+        }
     }
 
     private var scene: [String: Annotation] = [:]
     private var order: [String] = []
+    private var imageLoads: [String: Task<Void, Never>] = [:]
     private var revision: UInt64 = 0
     private var sheets: [GuidePanel] = []
     private var primaryHeight: CGFloat = 0
@@ -72,8 +170,13 @@ public final class SkydiveOverlayEngine: NSObject {
     private let hoverDismissal: Bool
 
     package var panels: [NSPanel] { sheets }
-    package var closeControl: NSPanel? { closePanel }
+    package var closeControl: NSPanel? {
+        if let hovered { return scene[hovered]?.dismiss ?? closePanel }
+        return order.reversed().lazy.compactMap { self.scene[$0]?.dismiss }.first ?? closePanel
+    }
     public var isEmpty: Bool { scene.isEmpty }
+    /// Presentation order, oldest first. A pending image is not yet visible.
+    public func activeAnnotationIDs() -> [String] { order }
     public func revision(of id: String) -> UInt64? { scene[id]?.revision }
     public func anchor(of id: String) -> CGPoint? { scene[id]?.anchor }
     public func cardFrame(id: String) -> CGRect? {
@@ -138,71 +241,236 @@ public final class SkydiveOverlayEngine: NSObject {
         card(.progress, id: id, text: text, at: point, width: 310, color: .white, fraction: fraction)
     }
 
+    /// Center the numbered callout on the target.
+    public func showStepBadge(id: String, number: Int, at point: CGPoint, owner: String? = nil) {
+        card(.badge, id: id, text: String(number), at: point, width: 224, color: .systemBlue, owner: owner)
+    }
+
+    public func showInlinePrompt(id: String, text: String, near rect: CGRect) {
+        guard valid(rect), let sheet = sheet(intersecting: rect) else { return }
+        let visible = rect.intersection(quartzFrame(of: sheet))
+        card(.prompt, id: id, text: text, at: CGPoint(x: visible.midX, y: visible.midY),
+             width: 286, color: .white, target: rect)
+    }
+
+    /// Decode off the main actor. Leave an existing reference visible until
+    /// its replacement is ready, and never install a canceled request.
+    public func displayReferenceImage(id: String, imageURL: URL, at origin: CGPoint, maxWidth: CGFloat = 320) {
+        guard canInsert(id), maxWidth.isFinite, maxWidth >= 1,
+              let sheet = sheets.first(where: { quartzFrame(of: $0).contains(origin) }) else { return }
+        let safe = safeArea(in: sheet)
+        let width = min(maxWidth, safe.width)
+        let pixels = min(4096, max(width, safe.height) * sheet.backingScaleFactor)
+        imageLoads[id]?.cancel()
+        imageLoads[id] = Task { [weak self, weak sheet] in
+            let image = await Self.thumbnail(from: imageURL, maxPixels: pixels)
+            guard !Task.isCancelled, let self else { return }
+            self.imageLoads[id] = nil
+            guard let image, let sheet, self.canInsert(id) else { return }
+            self.presentReference(image, id: id, at: origin, width: width, in: sheet)
+        }
+    }
+
+    @concurrent
+    private static func thumbnail(from url: URL, maxPixels: CGFloat) async -> CGImage? {
+        func decode(_ file: URL) -> CGImage? {
+            guard !Task.isCancelled, let source = CGImageSourceCreateWithURL(file as CFURL, nil) else { return nil }
+            let options: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceShouldCacheImmediately: true,
+                kCGImageSourceThumbnailMaxPixelSize: maxPixels
+            ]
+            return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+        }
+        if url.isFileURL { return decode(url) }
+        guard !Task.isCancelled, ["https", "http"].contains(url.scheme?.lowercased()) else { return nil }
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.finishTasksAndInvalidate() }
+        guard let (file, response) = try? await session.download(from: url) else { return nil }
+        defer { try? FileManager.default.removeItem(at: file) }
+        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else { return nil }
+        return decode(file)
+    }
+
+    private func presentReference(_ image: CGImage, id: String, at point: CGPoint, width: CGFloat, in sheet: GuidePanel) {
+        let safe = safeArea(in: sheet)
+        let inset = min(6, width / 8)
+        let ratio = min(1, (width - 2 * inset) / CGFloat(image.width),
+                        (safe.height - 2 * inset) / CGFloat(image.height))
+        let size = CGSize(width: CGFloat(image.width) * ratio + 2 * inset,
+                          height: CGFloat(image.height) * ratio + 2 * inset)
+        let local = CursorGeometry(frame: sheet.frame, primaryHeight: primaryHeight).local(point)
+        let origin = clamped(CGPoint(x: local.x, y: local.y - size.height), size: size, in: safe)
+        let panel = GuidePanel(frame: sheet.convertToScreen(CGRect(origin: origin, size: size)), interactive: true)
+        panel.title = "Reference image"
+        panel.hasShadow = true
+        let button = dismissButton(for: id, in: panel)
+        button.setAccessibilityLabel("Dismiss reference image")
+        button.layer?.backgroundColor = NSColor(white: 0.11, alpha: 0.84).cgColor
+        button.layer?.cornerRadius = 14
+        button.layer?.cornerCurve = .continuous
+        button.layer?.borderWidth = 1 / sheet.backingScaleFactor
+        button.layer?.borderColor = NSColor.white.withAlphaComponent(0.4).cgColor
+        let photo = CALayer()
+        photo.frame = button.bounds.insetBy(dx: inset, dy: inset)
+        photo.contents = image
+        photo.contentsScale = sheet.backingScaleFactor
+        photo.contentsGravity = .resizeAspect
+        photo.cornerRadius = 8
+        photo.cornerCurve = .continuous
+        photo.masksToBounds = true
+        button.layer?.addSublayer(photo)
+        removeAnnotation(id: id)
+        store(Annotation(id: id, anchor: point, reference: panel))
+        panel.show(true)
+    }
+
+    private func quartzFrame(of sheet: NSWindow) -> CGRect {
+        CGRect(x: sheet.frame.minX, y: primaryHeight - sheet.frame.maxY,
+               width: sheet.frame.width, height: sheet.frame.height)
+    }
+
+    private func sheet(intersecting rect: CGRect) -> GuidePanel? {
+        func area(_ sheet: GuidePanel) -> CGFloat {
+            let overlap = rect.intersection(quartzFrame(of: sheet))
+            return overlap.width * overlap.height
+        }
+        guard let best = sheets.max(by: { area($0) < area($1) }), area(best) > 0 else { return nil }
+        return best
+    }
+
+    private func safeArea(in sheet: NSWindow) -> CGRect {
+        sheet.convertFromScreen(sheet.screen?.visibleFrame ?? sheet.frame).insetBy(dx: 16, dy: 16)
+    }
+
     private func card(_ style: OverlayCard.Style, id: String, text: String, at point: CGPoint, width: CGFloat,
-                      color: NSColor, duration: TimeInterval = 0, fraction: Double = 0) {
-        guard canInsert(id), width.isFinite, !text.isEmpty,
-              let sheet = sheets.first(where: {
-                  CGRect(x: $0.frame.minX, y: primaryHeight - $0.frame.maxY,
-                         width: $0.frame.width, height: $0.frame.height).contains(point)
-              }),
+                      color: NSColor, duration: TimeInterval = 0, fraction: Double = 0,
+                      owner: String? = nil, target: CGRect? = nil) {
+        guard canInsert(id, owner: owner), width.isFinite, !text.isEmpty,
+              let sheet = sheets.first(where: { quartzFrame(of: $0).contains(point) }),
               let root = sheet.contentView else { return }
+
         let view: OverlayCard
-        if let previous = scene[id], let existing = previous.card, existing.window === sheet, existing.style == style {
+        let raise: Bool
+        if let existing = scene[id]?.card, existing.window === sheet, existing.style == style {
             view = existing
+            raise = root.subviews.last !== view
+            if raise { root.addSubview(view, positioned: .above, relativeTo: nil) }
         } else {
             removeAnnotation(id: id)
             view = OverlayCard(style: style)
             root.addSubview(view)
+            raise = false
         }
-        let message = String(text.prefix(2048))
-        let limit = min(max(width, 96), root.bounds.width - 32)
-        view.setColor(color)
-        view.update(text: message, width: limit, height: root.bounds.height - 32, fraction: fraction, duration: duration)
-        place(view, at: point, in: sheet)
-        let item = Annotation(id: id, anchor: point, card: view, width: limit, text: message, color: color)
+        let safe = safeArea(in: sheet)
+        let limit = min(max(width, 96), safe.width)
+        view.setColor(color, animated: scene[id] != nil)
+        view.update(text: String(text.prefix(2048)), width: limit, height: safe.height,
+                    fraction: fraction, duration: duration)
+        var item = Annotation(id: id, anchor: point, owner: owner, card: view, target: target, width: limit)
+        if style == .card && hoverDismissal {
+            item.dismiss = scene[id]?.dismiss ?? makeClosePanel(for: id, scale: sheet.backingScaleFactor)
+        }
+        place(item, in: sheet)
         store(item)
         sheet.show(true)
+        item.dismiss?.show(true, bringToFront: raise)
     }
 
-    private func place(_ view: OverlayCard, at point: CGPoint, in panel: NSWindow) {
-        let local = CursorGeometry(frame: panel.frame, primaryHeight: primaryHeight).local(point)
-        let safe = panel.convertFromScreen(panel.screen?.visibleFrame ?? panel.frame).insetBy(dx: 16, dy: 16)
-        let x = max(safe.minX, min(local.x, safe.maxX - view.frame.width))
-        let y = min(safe.maxY, max(local.y, safe.minY + view.frame.height))
-        view.setFrameOrigin(CGPoint(x: x.rounded(), y: (y - view.frame.height).rounded()))
+    private func place(_ item: Annotation, in sheet: NSWindow) {
+        guard let view = item.card else { return }
+        let geometry = CursorGeometry(frame: sheet.frame, primaryHeight: primaryHeight)
+        let safe = safeArea(in: sheet)
+        let size = view.frame.size
+        let local = geometry.local(item.anchor)
+        var origin = CGPoint(x: local.x, y: local.y - size.height)
+        if let target = item.target {
+            let rect = geometry.local(target).intersection(sheet.contentView?.bounds ?? safe)
+            let x = rect.midX - size.width / 2
+            let y = rect.midY - size.height / 2
+            let gap: CGFloat = 12
+            // Try either side first, then below and above. Clamp only after
+            // choosing a side, so an edge prompt doesn't cover its control.
+            let choices = [
+                CGPoint(x: rect.maxX + gap, y: y), CGPoint(x: rect.minX - size.width - gap, y: y),
+                CGPoint(x: x, y: rect.minY - size.height - gap), CGPoint(x: x, y: rect.maxY + gap)
+            ].map { clamped($0, size: size, in: safe) }
+            origin = choices.first { !CGRect(origin: $0, size: size).intersects(rect) } ?? choices[0]
+        } else if view.style == .badge {
+            origin = CGPoint(x: local.x - size.width / 2, y: local.y - size.height / 2)
+        }
+        view.setFrameOrigin(clamped(origin, size: size, in: safe))
+        if let panel = item.dismiss {
+            positionClose(panel, on: sheet, bounds: view.frame)
+        } else if hovered == item.id, let closePanel {
+            positionClose(closePanel, on: sheet, bounds: view.frame)
+        }
+    }
+
+    private func clamped(_ point: CGPoint, size: CGSize, in area: CGRect) -> CGPoint {
+        CGPoint(x: max(area.minX, min(point.x.rounded(), area.maxX - size.width)),
+                y: max(area.minY, min(point.y.rounded(), area.maxY - size.height)))
     }
 
     public func drawArrow(id: String, from a: CGPoint, to b: CGPoint, color: NSColor = .white, owner: String? = nil) {
-        let angle = atan2(b.y - a.y, b.x - a.x)
-        let length = hypot(b.y - a.y, b.x - a.x)
+        let dx = b.x - a.x, dy = b.y - a.y
+        let length = hypot(dx, dy)
         guard length.isFinite, length >= 4 else { return }
-        let tip = CGPoint(x: b.x - cos(angle) * min(6, length * 0.1), y: b.y - sin(angle) * min(6, length * 0.1))
-        let head = min(19, 0.32 * length)
-        let path = CGMutablePath()
-        path.move(to: a)
-        path.addLine(to: tip)
-        for offset in [-0.56, 0.56] {
-            path.move(to: tip)
-            path.addLine(to: CGPoint(x: tip.x - head * cos(angle + offset), y: tip.y - head * sin(angle + offset)))
-        }
-        shape(id: id, anchor: b, path: path, color: color, owner: owner)
+        let ux = dx / length, uy = dy / length
+        let gap = min(6, length * 0.1)
+        let tip = CGPoint(x: b.x - ux * gap, y: b.y - uy * gap)
+        let bend = min(42, length * 0.14)
+        let control = CGPoint(x: a.x + dx * 0.5 - uy * bend, y: a.y + dy * 0.5 + ux * bend)
+
+        // Orient the head along the terminal tangent, with the rounded
+        // shaft ending inside the notch so it never pokes through the tip.
+        let tangent = hypot(tip.x - control.x, tip.y - control.y)
+        let tx = (tip.x - control.x) / tangent, ty = (tip.y - control.y) / tangent
+        let head = min(18, length * 0.38)
+        let neck = CGPoint(x: tip.x - tx * head * 0.72, y: tip.y - ty * head * 0.72)
+        let base = CGPoint(x: tip.x - tx * head, y: tip.y - ty * head)
+        let wing = head * 0.49
+        let shaft = CGMutablePath()
+        shaft.move(to: a)
+        shaft.addQuadCurve(to: neck, control: control)
+        let pointer = CGMutablePath()
+        pointer.move(to: tip)
+        pointer.addLine(to: CGPoint(x: base.x - ty * wing, y: base.y + tx * wing))
+        pointer.addLine(to: neck)
+        pointer.addLine(to: CGPoint(x: base.x + ty * wing, y: base.y - tx * wing))
+        pointer.closeSubpath()
+        shape(id: id, anchor: b, marks: [(.shaft, shaft), (.head, pointer)], color: color, owner: owner)
     }
 
     public func drawCircle(id: String, rect: CGRect, color: NSColor = .systemBlue, owner: String? = nil) {
         guard valid(rect) else { return }
-        shape(id: id, anchor: rect.origin, path: CGPath(ellipseIn: rect, transform: nil), color: color, owner: owner)
+        let path = CGPath(ellipseIn: rect, transform: nil)
+        shape(id: id, anchor: rect.origin, marks: [(.outline, path)], color: color, owner: owner)
     }
 
     public func drawRectangle(id: String, rect: CGRect, color: NSColor = .systemBlue) {
         guard valid(rect) else { return }
         let radius = min(10, rect.width/2, rect.height/2)
         let path = CGPath(roundedRect: rect, cornerWidth: radius, cornerHeight: radius, transform: nil)
-        shape(id: id, anchor: rect.origin, path: path, color: color)
+        shape(id: id, anchor: rect.origin, marks: [(.outline, path)], color: color)
     }
 
-    public func highlightRegion(id: String, rect: CGRect, color: NSColor = .systemBlue) {
+    public func highlightRegion(id: String, rect: CGRect, color: NSColor) {
+        highlightRegion(id: id, rect: rect, color: color, label: nil, owner: nil)
+    }
+
+    public func highlightRegion(id: String, rect: CGRect, colorName: String = "cyan",
+                                label: String? = nil, owner: String? = nil) {
+        guard let color = Self.color(named: colorName) else { return }
+        highlightRegion(id: id, rect: rect, color: color, label: label, owner: owner)
+    }
+
+    private func highlightRegion(id: String, rect: CGRect, color: NSColor, label: String?, owner: String?) {
         guard valid(rect) else { return }
-        shape(id: id, anchor: rect.origin, path: CGPath(rect: rect, transform: nil), color: color, fill: true)
+        let radius = min(12, rect.width / 2, rect.height / 2)
+        let path = CGPath(roundedRect: rect, cornerWidth: radius, cornerHeight: radius, transform: nil)
+        shape(id: id, anchor: rect.origin, marks: [(.region, path)], color: color, owner: owner, label: label)
     }
 
     private func valid(_ rect: CGRect) -> Bool {
@@ -210,57 +478,84 @@ public final class SkydiveOverlayEngine: NSObject {
             rect.minY.isFinite && rect.maxY.isFinite
     }
 
-    private func shape(id: String, anchor: CGPoint, path: CGPath, color: NSColor, owner: String? = nil, fill: Bool = false) {
-        guard canInsert(id) else { return }
-        if let owner, (owner == id || scene[owner]?.card == nil) { return }
-        var item = Annotation(id: id, anchor: anchor, owner: owner, isFill: fill, color: color)
+    private func shape(id: String, anchor: CGPoint, marks: [(GuideMark.Kind, CGPath)],
+                       color: NSColor, owner: String? = nil, label: String? = nil) {
+        guard canInsert(id, owner: owner) else { return }
+        var item = Annotation(id: id, anchor: anchor, owner: owner)
         for sheet in sheets {
+            guard let root = sheet.contentView, let layer = root.layer else { continue }
             var transform = CGAffineTransform(a: 1, b: 0, c: 0, d: -1,
                                               tx: -sheet.frame.minX, ty: primaryHeight - sheet.frame.minY)
-            guard let local = path.copy(using: &transform), let root = sheet.contentView?.layer,
-                  root.bounds.intersects(local.boundingBoxOfPath.insetBy(dx: -4, dy: -4)) else { continue }
-            let ink = CAShapeLayer()
-            ink.contentsScale = sheet.backingScaleFactor
-            ink.path = local
-            ink.lineWidth = fill ? 1 : 4
-            ink.lineCap = .round
-            ink.lineJoin = .round
-            ink.zPosition = fill ? -2 : -1
-            ink.strokeColor = color.withAlphaComponent(fill ? 0.4 : 1).cgColor
-            ink.fillColor = fill ? color.withAlphaComponent(0.24).cgColor : nil
-            if !fill {
-                ink.shadowColor = NSColor.black.cgColor
-                ink.shadowOpacity = 0.35
-                ink.shadowRadius = 3
-                ink.shadowOffset = CGSize(width: 0, height: -1)
-                if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-                    let draw = CABasicAnimation(keyPath: "strokeEnd")
-                    draw.duration = 0.28
-                    draw.fromValue = 0
-                    draw.toValue = 1
-                    draw.timingFunction = CAMediaTimingFunction(name: .easeOut)
-                    ink.add(draw, forKey: "reveal")
+            for (kind, path) in marks {
+                guard let local = path.copy(using: &transform),
+                      root.bounds.intersects(local.boundingBoxOfPath.insetBy(dx: -4, dy: -4)) else { continue }
+                let mark = GuideMark(kind, path: local, color: color, scale: sheet.backingScaleFactor)
+                item.shapes.append(mark)
+                layer.addSublayer(mark.layer)
+                if let label, !label.isEmpty, item.label == nil,
+                   sheet === self.sheet(intersecting: path.boundingBoxOfPath) {
+                    let bounds = local.boundingBoxOfPath.intersection(root.bounds)
+                    let safe = safeArea(in: sheet)
+                    let badge = OverlayCard(style: .label)
+                    badge.setColor(color)
+                    badge.update(text: String(label.prefix(128)), width: min(240, safe.width),
+                                 height: safe.height, fraction: 0, duration: 0)
+                    let corner = CGPoint(x: bounds.minX + 8, y: bounds.maxY - badge.frame.height / 2)
+                    badge.setFrameOrigin(clamped(corner, size: badge.frame.size, in: safe))
+                    root.addSubview(badge)
+                    item.label = badge
                 }
+                sheet.show(true)
             }
-            item.shapes.append(ink)
-            root.addSublayer(ink)
-            sheet.show(true)
         }
         guard !item.shapes.isEmpty else { return }
         removeAnnotation(id: id)
         store(item)
     }
 
-    private func canInsert(_ id: String) -> Bool {
-        !closed && !id.isEmpty && id.utf8.count <= 256 && (scene[id] != nil || scene.count < 128)
+    private func canInsert(_ id: String, owner: String? = nil) -> Bool {
+        guard !closed, !id.isEmpty, id.utf8.count <= 256 else { return false }
+        if scene[id] == nil && imageLoads[id] == nil && scene.count + imageLoads.count >= 128,
+           Set(scene.keys).union(imageLoads.keys).count >= 128 { return false }
+        // A badge can itself own a leader. Reject dangling links and cycles
+        // before replacing anything in the scene.
+        var ancestor = owner
+        while let parent = ancestor {
+            guard parent != id, let item = scene[parent], item.card != nil else { return false }
+            ancestor = item.owner
+        }
+        return true
     }
 
-    private func store(_ item: Annotation) {
-        if scene[item.id] == nil { order.append(item.id) }
+    private func store(_ item: Annotation, presenting: Bool = true) {
+        imageLoads.removeValue(forKey: item.id)?.cancel()
+        if presenting {
+            order.removeAll { $0 == item.id }
+            order.append(item.id)
+        }
         revision &+= 1
         scene[item.id] = item
         scene[item.id]?.revision = revision
         if hoverDismissal && localMonitor == nil { startHover() }
+    }
+
+    /// Group edits start at cards, so each linked mark is updated exactly once.
+    @discardableResult
+    public func recolor(id: String, colorName: String) -> Bool {
+        guard let color = Self.color(named: colorName) else { return false }
+        switch id {
+        case "last", "all":
+            let cards = order.filter {
+                guard let style = scene[$0]?.card?.style else { return false }
+                return style != .badge && style != .step
+            }
+            guard let last = cards.last else { return false }
+            if id == "last" { return updateAnnotation(id: last, color: color) }
+            for card in cards { updateAnnotation(id: card, color: color) }
+            return true
+        default:
+            return updateAnnotation(id: id, color: color)
+        }
     }
 
     /// Revision checks prevent a delayed edit from resurrecting or replacing
@@ -268,39 +563,36 @@ public final class SkydiveOverlayEngine: NSObject {
     @discardableResult
     public func updateAnnotation(id: String, text: String? = nil, color: NSColor? = nil,
                                  streamDuration: TimeInterval = 0, expectedRevision: UInt64? = nil) -> Bool {
-        guard var item = scene[id], expectedRevision == nil || expectedRevision == item.revision,
+        guard let item = scene[id], item.reference == nil,
+              expectedRevision == nil || expectedRevision == item.revision,
               text != nil || color != nil else { return false }
         if let text, (text.isEmpty || item.card == nil) { return false }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }
         if let color {
-            item.color = color
-            item.card?.setColor(color)
-            for line in item.shapes {
-                line.strokeColor = color.withAlphaComponent(item.isFill ? 0.4 : 1).cgColor
-                if item.isFill { line.fillColor = color.withAlphaComponent(0.24).cgColor }
-            }
+            item.card?.setColor(color, animated: true)
+            item.label?.setColor(color, animated: true)
+            item.shapes.forEach { $0.setColor(color, animated: true) }
             for child in order where scene[child]?.owner == id {
                 updateAnnotation(id: child, color: color)
             }
         }
         if let text, let card = item.card, let sheet = card.window {
-            item.text = String(text.prefix(2048))
-            card.update(text: item.text, width: item.width, height: sheet.frame.height - 32,
+            card.update(text: String(text.prefix(2048)), width: item.width, height: safeArea(in: sheet).height,
                         fraction: card.completion, duration: streamDuration)
-            place(card, at: item.anchor, in: sheet)
+            place(item, in: sheet)
         }
-        store(item)
+        store(item, presenting: false)
         return true
     }
 
     public func removeAnnotation(id: String, expectedRevision: UInt64? = nil) {
-        guard expectedRevision == nil || scene[id]?.revision == expectedRevision,
-              let item = scene.removeValue(forKey: id) else { return }
+        guard expectedRevision == nil || scene[id]?.revision == expectedRevision else { return }
+        imageLoads.removeValue(forKey: id)?.cancel()
+        guard let item = scene.removeValue(forKey: id) else { return }
         if hovered == id { hideClose() }
-        item.card?.removeFromSuperview()
-        item.shapes.forEach { $0.removeFromSuperlayer() }
+        item.detach()
         order.removeAll { $0 == id }
         for child in order where scene[child]?.owner == id { removeAnnotation(id: child) }
         for panel in sheets where panel.contentView?.layer?.sublayers?.isEmpty != false { panel.show(false) }
@@ -309,10 +601,9 @@ public final class SkydiveOverlayEngine: NSObject {
 
     public func clearAnnotations() {
         stopHover()
-        for item in scene.values {
-            item.card?.removeFromSuperview()
-            item.shapes.forEach { $0.removeFromSuperlayer() }
-        }
+        imageLoads.values.forEach { $0.cancel() }
+        imageLoads.removeAll()
+        scene.values.forEach { $0.detach() }
         order.removeAll()
         scene.removeAll()
         sheets.forEach { $0.show(false) }
@@ -322,7 +613,7 @@ public final class SkydiveOverlayEngine: NSObject {
     /// General instructions still go to the command router.
     @discardableResult
     public func handleCommand(_ command: String) -> Bool {
-        guard !isEmpty else { return false }
+        guard !isEmpty || !imageLoads.isEmpty else { return false }
         let words = command.lowercased().split { !$0.isLetter }.map(String.init)
         let normalized = words.joined(separator: " ")
         if ["clear", "clear annotations", "clear guides", "clear the screen"].contains(normalized) {
@@ -331,18 +622,22 @@ public final class SkydiveOverlayEngine: NSObject {
             dismissed.forEach { onDismiss?($0) }
             return true
         }
-        guard let id = order.last(where: { scene[$0]?.card?.style == .card || scene[$0]?.card?.style == .text }),
-              let name = words.last,
-              ["make the background", "make the card", "make it", "change the background to",
-               "change the card to"].contains(words.dropLast().joined(separator: " ")) else { return false }
-        let colors: [String: NSColor] = ["green": Self.green, "white": .white, "black": .black,
-            "yellow": .systemYellow, "blue": .systemBlue, "purple": .systemPurple, "red": .systemRed]
-        guard let color = colors[name] else { return false }
-        return updateAnnotation(id: id, color: color)
+        guard let name = words.last else { return false }
+        switch words.dropLast().joined(separator: " ") {
+        case "make the background", "make the card", "make it", "change the background to",
+             "change the card to", "recolor the card":
+            // Questions can be waiting for a literal color instruction.
+            guard let id = order.last(where: { scene[$0]?.card?.style == .card || scene[$0]?.card?.style == .text }),
+                  let color = Self.color(named: name) else { return false }
+            return updateAnnotation(id: id, color: color)
+        case "make all cards", "change all cards to", "recolor all cards":
+            return recolor(id: "all", colorName: name)
+        default: return false
+        }
     }
 
-    // Only the 22 pt close affordance can receive clicks. The display-wide
-    // panels stay passive even while the pointer is over an instruction.
+    // The display-wide panels stay passive. Only the small dismiss buttons
+    // and the reference image itself receive clicks.
     private func startHover() {
         guard localMonitor == nil else { return }
         globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: .mouseMoved) { [weak self] _ in
@@ -376,18 +671,18 @@ public final class SkydiveOverlayEngine: NSObject {
         }
         let local = sheet.convertPoint(fromScreen: point)
         for id in order.reversed() {
-            if let card = scene[id]?.card, card.window === sheet, card.frame.insetBy(dx: -3, dy: -3).contains(local) {
-                showClose(id, on: sheet, bounds: card.frame)
-                return
-            }
+            guard let item = scene[id], let view = item.card ?? item.label, view.window === sheet,
+                  view.frame.insetBy(dx: -3, dy: -3).contains(local) else { continue }
+            showClose(id, on: sheet, bounds: view.frame)
+            return
         }
         for id in order.reversed() {
             guard let item = scene[id] else { continue }
-            for shape in item.shapes where shape.superlayer === sheet.contentView?.layer {
-                guard let path = shape.path else { continue }
+            for mark in item.shapes where mark.layer.superlayer === sheet.contentView?.layer {
+                guard let path = mark.layer.path else { continue }
                 let bounds = path.boundingBoxOfPath
                 guard bounds.insetBy(dx: -5, dy: -5).contains(local) else { continue }
-                if !item.isFill, hovered != id,
+                if mark.kind != .region, hovered != id,
                    !path.copy(strokingWithWidth: 12, lineCap: .round, lineJoin: .round, miterLimit: 1).contains(local) {
                     continue
                 }
@@ -401,42 +696,64 @@ public final class SkydiveOverlayEngine: NSObject {
     private func showClose(_ id: String, on sheet: NSPanel, bounds: CGRect) {
         guard hovered != id else { return }
         hovered = id
-        if closePanel == nil {
-            let panel = GuidePanel(frame: CGRect(x: 0, y: 0, width: 22, height: 22), interactive: true)
-            let button = GuideCloseButton(frame: CGRect(origin: .zero, size: panel.frame.size))
-            button.isBordered = false
-            button.title = ""
-            button.setAccessibilityLabel("Dismiss guide")
-            button.wantsLayer = true
-            button.layer?.cornerRadius = 11
-            button.layer?.backgroundColor = NSColor(white: 0.1, alpha: 0.95).cgColor
-            let path = CGMutablePath()
-            path.move(to: CGPoint(x: 7.5, y: 7.5))
-            path.addLine(to: CGPoint(x: 14.5, y: 14.5))
-            path.move(to: CGPoint(x: 14.5, y: 7.5))
-            path.addLine(to: CGPoint(x: 7.5, y: 14.5))
-            let cross = CAShapeLayer()
-            cross.frame = button.bounds
-            cross.path = path
-            cross.lineCap = .round
-            cross.lineWidth = 1.7
-            cross.strokeColor = NSColor.white.cgColor
-            cross.contentsScale = sheet.backingScaleFactor
-            button.layer?.addSublayer(cross)
-            button.target = self
-            button.action = #selector(dismissHovered)
-            panel.contentView = button
-            closePanel = panel
+        if scene[id]?.dismiss != nil {
+            closePanel?.show(false)
+            return
         }
-        let x = max(2, min(bounds.minX - 8, sheet.frame.width - 24))
-        let y = min(sheet.frame.height - 24, max(2, bounds.maxY - 14))
-        closePanel?.setFrameOrigin(sheet.convertPoint(toScreen: CGPoint(x: x, y: y)))
-        closePanel?.show(true)
+        let panel = closePanel ?? makeClosePanel(for: id, scale: sheet.backingScaleFactor)
+        closePanel = panel
+        panel.contentView?.identifier = NSUserInterfaceItemIdentifier(id)
+        positionClose(panel, on: sheet, bounds: bounds)
+        panel.show(true)
     }
 
-    @objc private func dismissHovered() {
-        guard let hovered else { return }
-        removeAnnotation(id: hovered)
-        onDismiss?(hovered)
+    private func positionClose(_ panel: GuidePanel, on sheet: NSWindow, bounds: CGRect) {
+        let area = sheet.convertFromScreen(sheet.screen?.visibleFrame ?? sheet.frame)
+        let origin = CGPoint(x: bounds.minX - 8, y: bounds.maxY - 14)
+        panel.setFrameOrigin(sheet.convertPoint(toScreen: clamped(origin, size: panel.frame.size, in: area)))
+    }
+
+    private func dismissButton(for id: String, in panel: GuidePanel) -> GuideCloseButton {
+        let button = GuideCloseButton(frame: CGRect(origin: .zero, size: panel.frame.size))
+        button.isBordered = false
+        button.title = ""
+        button.identifier = NSUserInterfaceItemIdentifier(id)
+        button.setAccessibilityLabel("Dismiss guide")
+        button.wantsLayer = true
+        button.target = self
+        button.action = #selector(dismissClicked(_:))
+        panel.contentView = button
+        return button
+    }
+
+    private func makeClosePanel(for id: String, scale: CGFloat) -> GuidePanel {
+        let panel = GuidePanel(frame: CGRect(x: 0, y: 0, width: 22, height: 22), interactive: true)
+        let button = dismissButton(for: id, in: panel)
+        button.layer?.cornerRadius = 11
+        button.layer?.backgroundColor = NSColor(white: 0.1, alpha: 0.95).cgColor
+        button.layer?.borderWidth = 1 / scale
+        button.layer?.borderColor = NSColor.white.withAlphaComponent(0.55).cgColor
+        let path = CGMutablePath()
+        path.move(to: CGPoint(x: 7.5, y: 7.5))
+        path.addLine(to: CGPoint(x: 14.5, y: 14.5))
+        path.move(to: CGPoint(x: 14.5, y: 7.5))
+        path.addLine(to: CGPoint(x: 7.5, y: 14.5))
+        let cross = CAShapeLayer()
+        cross.frame = button.bounds
+        cross.path = path
+        cross.lineCap = .round
+        cross.lineWidth = 1.7
+        cross.strokeColor = NSColor.white.cgColor
+        cross.contentsScale = scale
+        button.layer?.addSublayer(cross)
+        return panel
+    }
+
+    @objc private func dismissClicked(_ button: GuideCloseButton) {
+        guard let id = button.identifier?.rawValue, let item = scene[id], let panel = button.window,
+              panel === item.dismiss || panel === item.reference || (panel === closePanel && id == hovered)
+        else { return }
+        removeAnnotation(id: id)
+        onDismiss?(id)
     }
 }

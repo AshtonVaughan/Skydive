@@ -5,13 +5,14 @@ import QuartzCore
 /// layout keeps words from jumping to another line while the user reads.
 @MainActor
 final class OverlayCard: NSView {
-    enum Style { case card, text, question, step, progress }
+    enum Style { case card, text, question, step, progress, prompt, badge, label }
 
     let style: Style
     private let storage = NSTextStorage()
     private let layout = NSLayoutManager()
     private let container = NSTextContainer()
     private var reveal: Task<Void, Never>?
+    private var lastReveal: ContinuousClock.Instant?
     private var glyphCount = 0
     private var glyphLimit = 0
     private var textOrigin = CGPoint.zero
@@ -42,7 +43,13 @@ final class OverlayCard: NSView {
     required init?(coder: NSCoder) { nil }
     isolated deinit { reveal?.cancel() }
 
-    func setColor(_ color: NSColor) {
+    override func viewWillMove(toSuperview newSuperview: NSView?) {
+        if newSuperview == nil { reveal?.cancel() }
+        super.viewWillMove(toSuperview: newSuperview)
+    }
+
+    func setColor(_ color: NSColor, animated: Bool = false) {
+        guard color != background else { return }
         let rgb = color.usingColorSpace(.sRGB) ?? NSColor(srgbRed: 1, green: 1, blue: 1, alpha: 1)
         func linear(_ value: CGFloat) -> CGFloat {
             value <= 0.04045 ? value / 12.92 : pow((value + 0.055) / 1.055, 2.4)
@@ -55,21 +62,48 @@ final class OverlayCard: NSView {
             storage.addAttribute(.foregroundColor, value: ink, range: NSRange(location: 0, length: storage.length))
         }
         background = color
+        // Transition the rendered contents together. The backing store and
+        // accessibility state always reflect the new colors immediately.
+        if animated && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            let fade = CATransition()
+            fade.type = .fade
+            fade.duration = 0.16
+            fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            layer?.add(fade, forKey: "color")
+        } else {
+            layer?.removeAnimation(forKey: "color")
+        }
         needsDisplay = true
     }
 
     func update(text: String, width: CGFloat, height: CGFloat, fraction: Double, duration: TimeInterval) {
         reveal?.cancel()
+        let visible = layout.characterRange(forGlyphRange: NSRange(location: 0, length: glyphLimit),
+                                            actualGlyphRange: nil)
+        let retained = min(NSMaxRange(visible), text.commonPrefix(with: storage.string).utf16.count)
+        // A producer may append text faster than one word per tick. Keep
+        // the deadline as well as the visible prefix across those updates.
+        let resume = retained > 0 ? lastReveal : nil
+        lastReveal = nil
         completion = min(1, max(0, fraction))
         let large = style == .card
-        let padX: CGFloat = large ? 20 : 14
-        let padY: CGFloat = large ? 16 : 10
+        let compact = style == .prompt || style == .label
+        let numbered = style == .badge || style == .step
+        let padX: CGFloat = large ? 20 : (compact ? 10 : 14)
+        let padY: CGFloat = large ? 16 : (style == .label ? 4 : (compact ? 7 : 10))
         let progressHeight: CGFloat = style == .progress ? 14 : 0
-        let font = NSFont.systemFont(ofSize: large ? 17 : 14.5, weight: large ? .medium : .semibold)
+        let font: NSFont
+        switch style {
+        case .card: font = .systemFont(ofSize: 17, weight: .medium)
+        case .label: font = .systemFont(ofSize: 12, weight: .semibold)
+        case .prompt: font = .systemFont(ofSize: 13, weight: .medium)
+        case .badge, .step: font = .monospacedDigitSystemFont(ofSize: 15, weight: .bold)
+        default: font = .systemFont(ofSize: 14.5, weight: .semibold)
+        }
         let paragraph = NSMutableParagraphStyle()
         paragraph.lineSpacing = large ? 3 : 2
-        let textSize = CGSize(width: max(40, width - padX * 2 - 12), height: max(20, height - padY * 2 - progressHeight))
-        container.size = textSize
+        container.maximumNumberOfLines = style == .label || numbered ? 1 : (style == .prompt ? 3 : 0)
+        container.size = CGSize(width: max(1, width - padX * 2), height: max(1, height - padY * 2 - progressHeight))
         storage.setAttributedString(NSAttributedString(string: text, attributes: [
             .font: font, .foregroundColor: foreground, .paragraphStyle: paragraph
         ]))
@@ -77,34 +111,51 @@ final class OverlayCard: NSView {
         glyphCount = range.length
         glyphLimit = glyphCount
         let used = layout.usedRect(for: container).integral
-        var size = CGSize(width: min(width, max(used.width + padX * 2 + 8, style == .progress ? 200 : 0)),
+        var size = CGSize(width: min(width, max(used.width + padX * 2, style == .progress ? 200 : 0)),
                           height: min(height, used.height + padY * 2 + progressHeight))
-        textOrigin = CGPoint(x: padX, y: padY)
-        if style == .step {
-            size = CGSize(width: max(32, used.width + 14), height: 32)
-            textOrigin = CGPoint(x: (size.width - used.width) / 2, y: (size.height - used.height) / 2)
+        textOrigin = CGPoint(x: padX - used.minX, y: padY - used.minY)
+        if numbered {
+            let diameter = min(width, height, max(32, used.width + 14))
+            size = CGSize(width: diameter, height: style == .badge ? diameter : 32)
+            textOrigin = CGPoint(x: size.width / 2 - used.midX, y: size.height / 2 - used.midY)
         }
         setFrameSize(size)
-        setAccessibilityLabel(style == .step ? "Step \(text)" : text)
+        setAccessibilityLabel(numbered ? "Step \(text)" : text)
         if style == .progress { setAccessibilityValue("\(Int((completion * 100).rounded()))%") }
         needsDisplay = true
 
         guard duration.isFinite, duration > 0, glyphCount > 1,
               !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
-        let started = CACurrentMediaTime()
-        let interval = min(duration, 12)
-        glyphLimit = 1
+
+        // Convert word boundaries through TextKit. A UTF-16 offset is not a
+        // glyph index (ligatures, combining marks and emoji can all differ).
+        var stops: [Int] = []
+        var first = 0
+        for word in text.split(whereSeparator: \.isWhitespace) {
+            let characters = NSRange(word.startIndex..<word.endIndex, in: text)
+            let glyphs = layout.glyphRange(forCharacterRange: characters, actualCharacterRange: nil)
+            let end = min(glyphCount, NSMaxRange(glyphs))
+            if end > (stops.last ?? 0) { stops.append(end) }
+            if characters.location < retained { first = max(0, stops.count - 1) }
+            if end == glyphCount { break }
+        }
+        guard first + 1 < stops.count else { return }
+        glyphLimit = stops[first]
+        // A supplied duration is an upper bound. Use absolute deadlines so
+        // an interrupted main run loop catches up instead of accumulating lag.
+        let interval = min(0.018, duration / Double(stops.count - first - 1))
+        let start = resume ?? ContinuousClock.now
+        lastReveal = start
         reveal = Task { [weak self] in
-            while !Task.isCancelled {
-                do { try await Task.sleep(for: .milliseconds(16)) } catch { return }
-                guard let self else { return }
-                let fraction = min(1, (CACurrentMediaTime() - started) / interval)
-                let limit = max(1, Int(ceil(Double(self.glyphCount) * fraction)))
-                if limit != self.glyphLimit {
-                    self.glyphLimit = limit
-                    self.needsDisplay = true
-                }
-                if limit >= self.glyphCount { return }
+            for index in (first + 1)..<stops.count {
+                let deadline = start.advanced(by: .seconds(interval * Double(index - first)))
+                do { try await ContinuousClock().sleep(until: deadline) } catch { return }
+                guard let self, !Task.isCancelled else { return }
+                let finish = index == stops.count - 1 || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+                self.lastReveal = finish ? nil : deadline
+                self.glyphLimit = finish ? self.glyphCount : stops[index]
+                self.needsDisplay = true
+                if finish { return }
             }
         }
     }
@@ -112,17 +163,25 @@ final class OverlayCard: NSView {
     override func draw(_ dirtyRect: NSRect) {
         // Draw the contour in the backing store so a shadow does not alias
         // rounded edges on a non-Retina display.
-        let radius: CGFloat = style == .step ? 16 : (style == .card ? 18 : 13)
+        let radius: CGFloat
+        switch style {
+        case .step, .badge: radius = bounds.height / 2
+        case .card: radius = 18
+        case .label: radius = 7
+        case .prompt: radius = 10
+        default: radius = 13
+        }
         background.setFill()
         NSBezierPath(roundedRect: bounds, xRadius: radius, yRadius: radius).fill()
+        if style == .badge {
+            let rim = bounds.insetBy(dx: 1, dy: 1)
+            NSColor.white.withAlphaComponent(0.78).setStroke()
+            let border = NSBezierPath(ovalIn: rim)
+            border.lineWidth = 1.5
+            border.stroke()
+        }
         guard glyphLimit > 0 else { return }
         layout.drawGlyphs(forGlyphRange: NSRange(location: 0, length: glyphLimit), at: textOrigin)
-        if glyphLimit < glyphCount {
-            let last = layout.boundingRect(forGlyphRange: NSRange(location: glyphLimit - 1, length: 1), in: container)
-            foreground.setFill()
-            NSBezierPath(ovalIn: CGRect(x: min(bounds.width - 11, textOrigin.x + last.maxX + 4),
-                                        y: textOrigin.y + last.midY - 3.5, width: 7, height: 7)).fill()
-        }
         if style == .progress {
             var track = CGRect(x: 14, y: bounds.height - 14, width: bounds.width - 28, height: 4)
             foreground.withAlphaComponent(0.13).setFill()

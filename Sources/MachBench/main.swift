@@ -367,6 +367,16 @@ case "ux-guard":
     MainActor.assumeIsolated { runHeadlessAppTask { await runner.run() } }
 case "speech-e":
     runSpeechBenchmark(parseSpeech(rest))
+case "skydive-real":
+    MainActor.assumeIsolated {
+        runHeadlessAppTask {
+            do { try await runSkydiveRealSuite(ArraySlice(rest)); return 0 }
+            catch {
+                FileHandle.standardError.write(Data("mach-bench: \(error.localizedDescription)\n".utf8))
+                return 1
+            }
+        }
+    }
 case "-h", "--help", "help": print(helpText); exit(0)
 default: fail("unknown command '\(command)'")
 }

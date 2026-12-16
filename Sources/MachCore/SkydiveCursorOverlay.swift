@@ -90,17 +90,38 @@ public final class SkydiveCursorOverlay: NSObject {
         move(to: Self.mouseLocation(), status: text)
     }
 
+    /// Pick the bend once in Quartz space so two displays draw the same arc
+    /// across their seam. A quadratic reaches half the control offset at t=½.
+    private func controlPoint(from start: CGPoint, to end: CGPoint, distance: CGFloat) -> CGPoint {
+        guard distance > 0 else { return end }
+        let dx = end.x - start.x, dy = end.y - start.y
+        let mid = CGPoint(x: start.x + dx / 2, y: start.y + dy / 2)
+        let bend = min(96, distance * 0.14)
+        let offset = CGPoint(x: -dy / distance * bend, y: dx / distance * bend)
+        let control = CGPoint(x: mid.x + offset.x, y: mid.y + offset.y)
+        // Along a screen edge, bend inward so the pointer stays in sight.
+        if let screen = canvases.first(where: { $0.globalBounds.contains(start) && $0.globalBounds.contains(end) }),
+           !screen.globalBounds.contains(control) {
+            return CGPoint(x: mid.x - offset.x, y: mid.y - offset.y)
+        }
+        return control
+    }
+
     private func present(to point: CGPoint, status: String?, click: Bool, hold: TimeInterval = 1.15) {
         guard !closed, point.x.isFinite, point.y.isFinite, hold.isFinite, hold > 0 else { return }
         let reduced = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-        let glide = reduced ? 0 : cursorSpeed.glideDuration
         // On interruption start from the visible arrow, even mid-flight.
         let start = canvases.lazy.compactMap { $0.presentedTip }.first ?? lastTip
+        let distance = hypot(point.x - start.x, point.y - start.y)
+        guard distance.isFinite else { return }
+        let glide = reduced || distance == 0 ? 0 : cursorSpeed.glideDuration
+        let control = glide > 0 ? controlPoint(from: start, to: point, distance: distance) : point
         let lifetime = glide + max(click ? 0.32 : 0, hold)
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         for canvas in canvases {
-            canvas.move(from: start, to: point, text: status, glide: glide, lifetime: lifetime)
+            canvas.move(from: glide > 0 ? start : point, via: control, to: point,
+                        text: status, glide: glide, lifetime: lifetime)
             if click { canvas.ripple(at: point, delay: glide, reduced: reduced) }
         }
         CATransaction.commit()

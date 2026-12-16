@@ -19,9 +19,16 @@ final class CursorCanvas {
     private let pointer = CALayer()
     private let rate: CAFrameRateRange
     private let scale: CGFloat
-    private var pill: NSVisualEffectView?
+    private var pill: (text: String, view: NSView)?
+    private weak var trail: CAShapeLayer?
     private let sky = NSColor(srgbRed: 56/255, green: 189/255, blue: 248/255, alpha: 1)
     private let blue = NSColor(srgbRed: 37/255, green: 99/255, blue: 235/255, alpha: 1)
+
+    var globalBounds: CGRect {
+        let frame = geometry.frame
+        return CGRect(x: frame.minX, y: geometry.primaryHeight - frame.maxY,
+                      width: frame.width, height: frame.height)
+    }
 
     init(screen: NSScreen, primaryHeight: CGFloat) {
         geometry = CursorGeometry(frame: screen.frame, primaryHeight: primaryHeight)
@@ -73,6 +80,13 @@ final class CursorCanvas {
         path.addLine(to: CGPoint(x: 4.2, y: 5.1))
         path.addQuadCurve(to: CGPoint(x: 2.7, y: 5.8), control: CGPoint(x: 2.8, y: 3.9))
         path.closeSubpath()
+        // The wide cyan aura and tighter blue contact shadow share a fixed
+        // silhouette, avoiding an alpha pass over the moving sublayers.
+        pointer.shadowPath = path
+        pointer.shadowColor = sky.cgColor
+        pointer.shadowRadius = 11
+        pointer.shadowOpacity = 0.68
+        pointer.shadowOffset = .zero
         let face = CAShapeLayer()
         face.frame = pointer.bounds
         face.path = path
@@ -80,13 +94,14 @@ final class CursorCanvas {
         face.fillColor = NSColor.white.cgColor
         face.shadowPath = path
         face.shadowColor = blue.cgColor
-        face.shadowRadius = 6
-        face.shadowOpacity = 0.88
+        face.shadowRadius = 3.5
+        face.shadowOpacity = 0.9
         face.shadowOffset = CGSize(width: 0, height: -1)
         pointer.addSublayer(face)
         let edge = CAGradientLayer()
         edge.frame = pointer.bounds
-        edge.colors = [blue.cgColor, sky.cgColor]
+        edge.colors = [blue.cgColor, sky.cgColor, NSColor(srgbRed: 0.39, green: 0.95, blue: 1, alpha: 1).cgColor]
+        edge.locations = [0, 0.65, 1]
         edge.startPoint = CGPoint(x: 0.7, y: 0)
         edge.endPoint = CGPoint(x: 0.3, y: 1)
         let mask = CAShapeLayer()
@@ -133,75 +148,110 @@ final class CursorCanvas {
     }
 
     private func tween(_ key: String, from: Any, to: Any, duration: TimeInterval,
-                       delay: TimeInterval = 0, on layer: CALayer) {
+                       delay: TimeInterval = 0, timing: CAMediaTimingFunctionName = .easeOut, on layer: CALayer) {
         guard duration > 0 else { return }
         let anim = CABasicAnimation(keyPath: key)
         anim.fromValue = from
         anim.toValue = to
         anim.duration = duration
         anim.preferredFrameRateRange = rate
-        anim.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        anim.timingFunction = CAMediaTimingFunction(name: timing)
         if delay > 0 {
-            anim.beginTime = layer.convertTime(CACurrentMediaTime(), from: nil) + delay
-            anim.fillMode = .backwards
+            // Relative delay starts at transaction commit, just like the
+            // flight, even if drawing the first label takes several frames.
+            let group = CAAnimationGroup()
+            anim.beginTime = delay
+            group.animations = [anim]
+            group.duration = delay + duration
+            group.preferredFrameRateRange = rate
+            layer.add(group, forKey: key)
+        } else {
+            layer.add(anim, forKey: key)
         }
-        layer.add(anim, forKey: key)
     }
 
     /// The model is always invisible at rest. Replacing an animation cannot
     /// flash a stale label, even when the annotation outlives the pointer.
-    private func fade(_ layer: CALayer, duration: TimeInterval, entering: Bool = true) {
+    private func fade(_ layer: CALayer, duration: TimeInterval, from opacity: Float = 0) {
         layer.opacity = 0
         let fade = CAKeyframeAnimation(keyPath: "opacity")
         fade.keyTimes = [0, NSNumber(value: min(0.18, 0.08 / duration)),
                          NSNumber(value: max(0.70, 1 - 0.18 / duration)), 1]
-        fade.values = [entering ? 0 : 1, 1, 1, 0]
+        fade.values = [opacity, 1, 1, 0]
         fade.duration = duration
         fade.preferredFrameRateRange = rate
         layer.add(fade, forKey: "visibility")
     }
 
-    func move(from start: CGPoint, to end: CGPoint, text: String?, glide: TimeInterval, lifetime: TimeInterval) {
+    private func fly(_ layer: CALayer, along path: CGPath, duration: TimeInterval) {
+        guard duration > 0 else { return }
+        // Keep the label at its final offset from the tip throughout the
+        // curve. The arrow remains upright, even when the tangent turns.
+        let end = path.currentPoint
+        var offset = CGAffineTransform(translationX: layer.position.x - end.x, y: layer.position.y - end.y)
+        let flight = CAKeyframeAnimation(keyPath: "position")
+        flight.path = path.copy(using: &offset)
+        flight.duration = duration
+        flight.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        flight.preferredFrameRateRange = rate
+        layer.add(flight, forKey: "position")
+    }
+
+    private func drawTrail(along path: CGPath, distance: CGFloat, glide: TimeInterval) {
+        // A short time offset with a distance cap avoids drawing a streak
+        // across the entire desktop on a fast, long flight.
+        let lag = glide * min(0.16, 72 / distance)
+        let tail = stroke(path, width: 2.2)
+        trail = tail
+        tail.shadowColor = sky.cgColor
+        tail.shadowRadius = 3
+        tail.opacity = 0
+        tween("strokeEnd", from: 0, to: 1, duration: glide, timing: .easeInEaseOut, on: tail)
+        tween("strokeStart", from: 0, to: 1, duration: glide, delay: lag, timing: .easeInEaseOut, on: tail)
+        let light = CAKeyframeAnimation(keyPath: "opacity")
+        light.values = [0, 0.56, 0.44, 0]
+        light.keyTimes = [0, 0.18, 0.72, 1]
+        light.duration = glide + lag
+        light.preferredFrameRateRange = rate
+        tail.add(light, forKey: "light")
+        removeAfterAnimation(tail, after: light.duration)
+    }
+
+    func move(from start: CGPoint, via control: CGPoint, to end: CGPoint, text: String?,
+              glide: TimeInterval, lifetime: TimeInterval) {
         let a = geometry.local(start), b = geometry.local(end)
-        let oldPill = pill?.layer?.presentation()?.frame
-        pill?.removeFromSuperview()
-        pill = nil
-        let wasVisible = (pointer.presentation()?.opacity ?? 0) > 0
+        let path = CGMutablePath()
+        path.move(to: a)
+        if glide > 0 { path.addQuadCurve(to: b, control: geometry.local(control)) }
+        let span = glide > 0 ? path.boundingBoxOfPath : CGRect(origin: b, size: .zero)
+        let opacity = pointer.presentation()?.opacity ?? 0
+        trail?.removeFromSuperlayer()
         pointer.removeAllAnimations()
-        let span = CGRect(origin: a, size: .zero).union(CGRect(origin: b, size: .zero))
-        guard root.bounds.intersects(span.insetBy(dx: -36, dy: -36)) else { return }
+        if pill?.text != text || !globalBounds.contains(end) {
+            pill?.view.removeFromSuperview()
+            pill = nil
+        }
+        guard root.bounds.intersects(span.insetBy(dx: -48, dy: -48)) else { return }
         show()
-        if glide > 0, hypot(b.x - a.x, b.y - a.y) > 12 {
-            let path = CGMutablePath()
-            path.move(to: a)
-            path.addLine(to: b)
-            let tail = stroke(path, width: 2.6)
-            tail.strokeColor = sky.withAlphaComponent(0.65).cgColor
-            tail.opacity = 0
-            tween("strokeEnd", from: 0, to: 1, duration: glide, on: tail)
-            tween("strokeStart", from: 0, to: 1, duration: glide, delay: min(glide * 0.35, 0.04), on: tail)
-            tween("opacity", from: 0.85, to: 0, duration: glide + 0.07, on: tail)
-            removeAfterAnimation(tail, after: glide + 0.07)
-        }
+        let distance = hypot(b.x - a.x, b.y - a.y)
+        if glide > 0, distance > 12 { drawTrail(along: path, distance: distance, glide: glide) }
         pointer.position = b
-        tween("position", from: a, to: b, duration: glide, on: pointer)
-        fade(pointer, duration: lifetime, entering: !wasVisible)
-        guard let text, !text.isEmpty, root.bounds.contains(b) else { return }
-        let view = badge(text, symbol: "bolt.horizontal.fill")
+        fly(pointer, along: path, duration: glide)
+        fade(pointer, duration: lifetime, from: opacity)
+
+        guard let text, !text.isEmpty, globalBounds.contains(end) else { return }
+        let previousOpacity = pill?.view.layer?.presentation()?.opacity ?? 0
+        let view = pill?.view ?? badge(text, symbol: "cursorarrow.rays")
+        pill = (text, view)
         let size = view.frame.size
-        func placement(_ tip: CGPoint) -> CGPoint {
-            let x = tip.x + 18 + size.width < root.bounds.maxX - 6 ? tip.x + 18 : tip.x - size.width - 18
-            let y = tip.y - 22 - size.height > 6 ? tip.y - 22 - size.height : tip.y + 22
-            return CGPoint(x: x.rounded(), y: y.rounded())
-        }
-        view.setFrameOrigin(placement(b))
-        pill = view
+        let x = b.x + 26 + size.width <= root.bounds.maxX - 8 ? b.x + 26 : b.x - size.width - 18
+        let y = b.y - 20 - size.height >= 8 ? b.y - 20 - size.height : b.y + 18
+        let origin = CGPoint(x: max(8, x.rounded()), y: y.rounded())
+        view.setFrameOrigin(origin)
         if let layer = view.layer {
-            let initial = oldPill?.origin ?? placement(a)
-            let p = CGPoint(x: layer.position.x + initial.x - view.frame.minX,
-                            y: layer.position.y + initial.y - view.frame.minY)
-            tween("position", from: p, to: layer.position, duration: glide, on: layer)
-            fade(layer, duration: lifetime, entering: oldPill == nil)
+            layer.removeAnimation(forKey: "position")
+            fly(layer, along: path, duration: glide)
+            fade(layer, duration: lifetime, from: previousOpacity)
         }
     }
 
@@ -235,21 +285,19 @@ final class CursorCanvas {
         let center = geometry.local(point)
         guard root.bounds.insetBy(dx: -46, dy: -46).contains(center) else { return }
         show()
-        let ring = stroke(CGPath(ellipseIn: CGRect(x: -21, y: -21, width: 42, height: 42), transform: nil), width: 2)
+        func circle(_ r: CGFloat) -> CGPath {
+            CGPath(ellipseIn: CGRect(x: -r, y: -r, width: 2*r, height: 2*r), transform: nil)
+        }
+        // Animate the path, keeping the stroke sharp as the radius grows.
+        let outline = circle(reduced ? 19 : 37)
+        let ring = stroke(outline, width: 1.75)
         ring.position = center
-        ring.strokeColor = NSColor(srgbRed: 0.82, green: 0.96, blue: 1, alpha: 1).cgColor
-        ring.shadowColor = sky.cgColor
-        ring.fillColor = sky.withAlphaComponent(0.17).cgColor
+        ring.strokeColor = NSColor(srgbRed: 0.66, green: 0.95, blue: 1, alpha: 1).cgColor
+        ring.shadowRadius = 3
+        ring.fillColor = sky.withAlphaComponent(0.15).cgColor
         ring.opacity = 0
-        if !reduced { tween("transform.scale", from: 0.3, to: 1.8, duration: 0.32, delay: delay, on: ring) }
-        let opacity = CABasicAnimation(keyPath: "opacity")
-        opacity.fromValue = 0.9
-        opacity.toValue = 0
-        opacity.duration = 0.32
-        opacity.timingFunction = CAMediaTimingFunction(name: .easeOut)
-        opacity.beginTime = ring.convertTime(CACurrentMediaTime(), from: nil) + delay
-        opacity.preferredFrameRateRange = rate
-        ring.add(opacity, forKey: "ripple")
+        if !reduced { tween("path", from: circle(5), to: outline, duration: 0.32, delay: delay, on: ring) }
+        tween("opacity", from: 1, to: 0, duration: 0.32, delay: delay, timing: .easeIn, on: ring)
         removeAfterAnimation(ring, after: delay + 0.32)
     }
 
@@ -301,36 +349,56 @@ final class CursorCanvas {
         removeAfterAnimation(outline, badge: callout, after: duration)
     }
 
-    private func badge(_ text: String, symbol: String) -> NSVisualEffectView {
+    private func badge(_ text: String, symbol: String) -> NSView {
         let label = NSTextField(labelWithString: text)
-        label.font = .systemFont(ofSize: 13, weight: .semibold)
+        label.font = .systemFont(ofSize: 13, weight: .medium)
         label.textColor = .white
         label.usesSingleLineMode = true
         label.lineBreakMode = .byTruncatingTail
         label.sizeToFit()
-        let width = min(280, label.frame.width.rounded(.up))
-        let glass = NSVisualEffectView(frame: NSRect(x: 0, y: 0, width: width + 47, height: 30))
+        let width = min(280, label.frame.width.rounded(.up), max(1, root.bounds.width - 64))
+        let surface = NSView(frame: NSRect(x: 0, y: 0, width: width + 48, height: 32))
+        surface.wantsLayer = true
+        surface.layer?.shadowPath = CGPath(roundedRect: surface.bounds, cornerWidth: 16, cornerHeight: 16, transform: nil)
+        surface.layer?.shadowOffset = CGSize(width: 0, height: -3)
+        surface.layer?.shadowRadius = 7
+        surface.layer?.shadowOpacity = 0.26
+
+        // Mask the actual behind-window blur. The text sits above the glass
+        // so that vibrancy cannot wash it out against bright desktops.
+        let glass = NSVisualEffectView(frame: surface.bounds)
         glass.material = .hudWindow
         glass.blendingMode = .behindWindow
         glass.state = .active
         glass.wantsLayer = true
-        glass.layer?.cornerRadius = 15
-        glass.layer?.masksToBounds = true
-        glass.layer?.borderWidth = 1
-        glass.layer?.borderColor = sky.withAlphaComponent(0.48).cgColor
+        glass.maskImage = NSImage(size: glass.bounds.size, flipped: false) { rect in
+            NSColor.black.setFill()
+            NSBezierPath(roundedRect: rect, xRadius: 16, yRadius: 16).fill()
+            return true
+        }
+        surface.addSubview(glass)
+        let solid = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
         let tint = CAGradientLayer()
         tint.frame = glass.bounds
-        tint.colors = [NSColor(srgbRed: 0.02, green: 0.06, blue: 0.14, alpha: 0.8).cgColor,
-                       NSColor(srgbRed: 0.08, green: 0.15, blue: 0.24, alpha: 0.62).cgColor]
+        tint.cornerRadius = 16
+        tint.borderWidth = 1 / scale
+        tint.borderColor = NSColor.white.withAlphaComponent(0.46).cgColor
+        tint.locations = [0, 0.55, 0.9, 1]
+        tint.colors = [
+            NSColor(srgbRed: 0.02, green: 0.08, blue: 0.19, alpha: solid ? 1 : 0.68).cgColor,
+            NSColor(srgbRed: 0.03, green: 0.13, blue: 0.22, alpha: solid ? 1 : 0.55).cgColor,
+            NSColor(srgbRed: 0.13, green: 0.28, blue: 0.38, alpha: solid ? 1 : 0.42).cgColor,
+            NSColor(srgbRed: 0.29, green: 0.48, blue: 0.61, alpha: solid ? 1 : 0.47).cgColor
+        ]
         glass.layer?.addSublayer(tint)
-        let icon = NSImageView(frame: NSRect(x: 11, y: 7, width: 16, height: 16))
+        let icon = NSImageView(frame: NSRect(x: 11, y: 8, width: 16, height: 16))
         icon.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
         icon.contentTintColor = sky
-        label.frame = NSRect(x: 32, y: round((30 - label.frame.height) / 2), width: width, height: label.frame.height)
-        glass.addSubview(icon)
-        glass.addSubview(label)
-        glass.setAccessibilityElement(false)
-        root.addSubview(glass)
-        return glass
+        label.frame = NSRect(x: 34, y: round((32 - label.frame.height) / 2), width: width, height: label.frame.height)
+        surface.addSubview(icon)
+        surface.addSubview(label)
+        surface.setAccessibilityElement(false)
+        root.addSubview(surface)
+        return surface
     }
 }

@@ -16,9 +16,12 @@ package struct GoalConfiguration: Sendable {
     package var cursorSpeed = CursorSpeed.fast
     package var quietMs = 1500
     package var onStatus: (@MainActor @Sendable (String) -> Void)?
+    package var onPhase: (@MainActor @Sendable (String) -> Void)?
     package var onQuestion: (@MainActor @Sendable (String) async -> String?)?
     package var onApproval: (@MainActor @Sendable (String) async -> Bool)?
     package var initialOwner: pid_t?
+    package var session: ConversationSession?
+    package var overlay: SkydiveOverlayEngine?
     package init() {}
 }
 
@@ -164,6 +167,16 @@ private struct Turn {
         case .shortcut(let keys): return "Pressing " + keys
         case .drag: return "Dragging " + target
         case .scroll, .scrollAt: return "Scrolling…"
+        case .card: return "Showing note…"
+        case .arrow: return "Pointing…"
+        case .circle: return "Circling control…"
+        case .highlight: return "Highlighting region…"
+        case .recolor(_, let color): return "Recoloring \(color)…"
+        case .clearOverlay: return "Clearing overlays…"
+        case .tile(let app, let layout): return "Tiling \(app) \(layout)"
+        case .screenshot: return "Capturing screenshot…"
+        case .pasteClipboard: return "Pasting…"
+        case .undo: return "Undoing…"
         case .wait: return "Waiting…"
         case .ask: return "Checking value…"
         default: return "Working"
@@ -200,7 +213,12 @@ package final class CoherentAgentEngine {
         self.input = input
         self.onStep = onStep
         self.uncover = uncover
-        memory = AgentSessionMemory(objective: goal)
+        let priorNotes = options.session?.notes ?? [:]
+        let priorHistory = (options.session?.turns ?? []).suffix(6).map { turn in
+            let app = turn.appName.map { " [\($0)]" } ?? ""
+            return "User: \(turn.userPrompt)\(app) -> \(turn.outcome)"
+        }
+        memory = AgentSessionMemory(objective: goal, priorNotes: priorNotes, priorHistory: priorHistory)
     }
 
     package static func run(goal: String, options: GoalConfiguration, router: AdaptiveRouter,
@@ -223,6 +241,13 @@ package final class CoherentAgentEngine {
         }
         await session.scene?.close()
         let result = input.aborted ? GoalStop.takeover : stop
+        if let conv = options.session {
+            for (k, v) in session.memory.notes { conv.setNote(k, value: v) }
+            let executedActions = session.memory.ledger.filter(\.executed).map(\.action)
+            let lastStep = session.memory.ledger.last
+            conv.recordTurn(prompt: goal, outcome: lastStep?.outcome ?? result.rawValue,
+                            app: lastStep?.app, actions: executedActions)
+        }
         try session.report(result)
         return result
     }
@@ -422,13 +447,18 @@ package final class CoherentAgentEngine {
                     let live = try await observe()
                     next = live
                     try validateScope(live)
-                    if live.context == context, corroborated(summary, in: live) {
-                        outcome = summary
-                        if !options.execute { return .preview }
-                        memory.verified()
-                        return .done
+                    if live.context == context {
+                        let assessment = critique(summary, in: live)
+                        if assessment.accepted {
+                            outcome = summary
+                            if !options.execute { return .preview }
+                            memory.verified()
+                            return .done
+                        }
+                        outcome = assessment.suggestedAction ?? "Completion claim lacks current evidence"
+                    } else {
+                        outcome = "Completion claim lacks current evidence"
                     }
-                    outcome = "Completion claim lacks current evidence"
                     if memory.stuck || !options.execute { return .unresolved }
                     memory.flagStuck()
                     before = live
@@ -446,6 +476,7 @@ package final class CoherentAgentEngine {
                     return .noProgress
                 }
                 let intent = turn.intent(in: before.snapshot)
+                await options.onPhase?("acting")
                 await options.onStatus?(intent)
                 try check()
                 var answer: String?
@@ -501,15 +532,17 @@ package final class CoherentAgentEngine {
                     if let decision = turn.decision {
                         return try await router.execute(decision, using: input, expectedContext: context)
                     }
-                    return try await observed.dispatch(turn.action, input: input, answer: answer)
+                    return try await observed.dispatch(turn.action, input: input, answer: answer,
+                                                       overlay: options.overlay, session: options.session)
                 }
                 try check()
                 guard sent else { outcome = "Input refused"; return .noProgress }
                 let waiting = MachClock.nowNanos()
                 let event: Bool
-                if case .wait = turn.action {
-                    event = false
-                } else {
+                switch turn.action {
+                case .wait, .card, .arrow, .circle, .highlight, .recolor, .clearOverlay, .screenshot:
+                    event = true
+                default:
                     event = try await before.waitForChange(after: input.lastDispatchNs ?? dispatchStart, timeoutMs: 800)
                 }
                 if case .wait = turn.action { waitMs = MachClock.elapsedMs(since: dispatchStart) }
@@ -545,8 +578,9 @@ package final class CoherentAgentEngine {
                 if !planning && !memory.stuck && memory.subgoal.isEmpty { return .dispatched }
                 if memory.stuck && options.localOnly { return .noProgress }
                 if !memory.stuck, let nextAction = turn.tail.first,
-                   PlanningPolicy.canContinue(after: turn.action, with: nextAction,
-                                              before: before.snapshot, after: after.snapshot) {
+                   PipelinedBatchPolicy.shouldContinueBatch(after: turn.action, with: nextAction,
+                                                            before: before.snapshot, after: after.snapshot,
+                                                            leaseValid: input.valid(stepLease)) {
                     pending = Turn(action: nextAction, tier: turn.tier, model: turn.model, reason: turn.reason,
                                    tail: Array(turn.tail.dropFirst()))
                 }
@@ -632,22 +666,26 @@ package final class CoherentAgentEngine {
         try check()
         let status = memory.stuck ? "Replanning…" : (model.thinkingEnabled ? "Planning…" : "Checking progress…")
         input.showIntent(status, under: proposal)
+        await options.onPhase?("thinking")
         await options.onStatus?(status)
         try check()
         let context = StructuredDesktopContext(objective: memory.objective, application: snapshot.appName,
             window: snapshot.windowTitle, observationId: UUID().uuidString, visibleElements: observed.plannerElements)
         let json = try memory.stateJSON(snapshot: snapshot, reason: reason ?? "Next step")
+        let sessionJSON = options.session?.promptContextJSON()
         let reply: DeepSeekCloudBrain.Reply
         do {
             reply = try await DeepSeekCloudBrain().plan(prompt: memory.objective, context: context, crop: observed.crop,
-                model: model, stateJSON: json, customInstructions: options.customInstructions)
+                model: model, stateJSON: json, sessionJSON: sessionJSON,
+                customInstructions: options.customInstructions)
         } catch {
             try check()
             // Retry once on transient formatting/stream slips before surfacing an error.
             let msg = error.localizedDescription
             guard msg.contains("invalid action") || msg.contains("malformed") else { throw error }
             reply = try await DeepSeekCloudBrain().plan(prompt: memory.objective, context: context, crop: observed.crop,
-                model: .thinking, stateJSON: json, customInstructions: options.customInstructions)
+                model: .thinking, stateJSON: json, sessionJSON: sessionJSON,
+                customInstructions: options.customInstructions)
         }
         try check()
         guard try DesktopStateEngine.frontmostOrDesktop() == observed.context else {
@@ -656,7 +694,7 @@ package final class CoherentAgentEngine {
         let directives = reply.actions.prefix { action in
             switch action { case .note, .plan: true; default: false }
         }
-        let actions = PlanningPolicy.safePrefix(Array(reply.actions.dropFirst(directives.count)))
+        let actions = PipelinedBatchPolicy.selectBatch(Array(reply.actions.dropFirst(directives.count)))
         let rawFirst = actions.first ?? directives.last ?? .done
         let mapped: DesktopAction
         if case let .element(id) = rawFirst, observed.snapshot.element(id) == nil,
@@ -665,8 +703,9 @@ package final class CoherentAgentEngine {
         } else {
             mapped = try observed.mapPixels(rawFirst)
         }
+        let mappedTail = try actions.dropFirst().map { try observed.mapPixels($0) }
         return Turn(action: mapped, tier: model.thinkingEnabled ? "deep" : "cloud", model: model,
-                    reason: reason, directives: Array(directives), tail: Array(actions.dropFirst()),
+                    reason: reason, directives: Array(directives), tail: mappedTail,
                     latencyMs: MachClock.elapsedMs(since: start), ttftMs: reply.ttftMs, totalMs: reply.totalMs,
                     metadataOnly: actions.isEmpty && !directives.isEmpty)
     }
@@ -721,33 +760,13 @@ package final class CoherentAgentEngine {
         return Turn(action: decision.action, tier: decision.tier.rawValue, decision: decision)
     }
 
-    private func corroborated(_ summary: String, in observed: GoalObservation) -> Bool {
+    private func critique(_ summary: String, in observed: GoalObservation) -> CritiqueAssessment {
         let s = observed.snapshot
-        // After attempting a state-changing task, an unchanged app title or a
-        // pre-existing command label by itself is not evidence of success.
-        let attempted = memory.ledger.filter { $0.executed && !$0.action.hasPrefix("WAIT ") }
-        if attempted.isEmpty {
-            // Direct conversational reply or screen Q&A with zero UI mutations.
-            return !summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        }
-        if !attempted.contains(where: {
-            $0.verification?.meaningful == true || $0.verification?.activationConfirmed == true
-        }) { return false }
-        var visible = [s.windowTitle] + s.elements.filter { !$0.menu }.flatMap { [$0.label, $0.value ?? ""] }
-        if attempted.isEmpty || attempted.last?.verification?.activationConfirmed == true { visible.append(s.appName) }
-        if let value = s.focused?.value { visible.append(value) }
-        visible += s.ocr.map(\.label)
-        if PlanningPolicy.grounded(summary, visible: visible) { return true }
-        if let words = try? observed.verificationWords() { visible += words }
-        if PlanningPolicy.grounded(summary, visible: visible) { return true }
-        // Accept when verified UI progress occurred and key tokens (including numbers
-        // like "100") from the summary appear in live app/window/AX/accurate-OCR text.
-        let lowered = visible.filter { !$0.isEmpty }.map { $0.lowercased() }
-        let tokens = summary.lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init)
-            .filter { $0.count >= 2 && !["the", "and", "with", "for", "from", "into", "shows", "result", "now", "is"].contains($0) }
-        guard !tokens.isEmpty else { return false }
-        let matches = tokens.filter { token in lowered.contains { $0.contains(token) } }
-        return matches.count >= 1
+        let frameNums = "\(Int(s.windowFrame.minX.rounded())) \(Int(s.windowFrame.minY.rounded())) \(Int(s.windowFrame.width.rounded())) \(Int(s.windowFrame.height.rounded()))"
+        let overlayInfo = options.session?.activeOverlayIDs ?? []
+        let extra = s.readouts + s.visibleWindows + [frameNums] + overlayInfo + ((try? observed.verificationWords()) ?? [])
+        let evidence = CritiqueEvidence(snapshot: s, ledger: memory.ledger, extraWords: extra)
+        return SelfCritiqueVerifier.assess(claim: summary, evidence: evidence)
     }
 
     private func report(_ stop: GoalStop, error: String? = nil) throws {

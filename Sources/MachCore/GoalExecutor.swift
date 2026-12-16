@@ -73,6 +73,14 @@ extension GoalObservation {
             guard context.frame.contains(CGPoint(x: px, y: py)) else { throw DesktopStateEngine.Failure.staleWindow }
             return (px, py)
         }
+        func size(_ w: Int, _ h: Int) throws -> (Int, Int) {
+            guard context.windowID != 0, capture.frame.contentPixels.width > 0, capture.frame.contentPixels.height > 0 else {
+                throw DesktopStateEngine.Failure.staleWindow
+            }
+            let sw = max(1, Int((CGFloat(w) / capture.frame.contentPixels.width * context.frame.width).rounded()))
+            let sh = max(1, Int((CGFloat(h) / capture.frame.contentPixels.height * context.frame.height).rounded()))
+            return (sw, sh)
+        }
         switch action {
         case let .click(x, y):
             let (x, y) = try point(x, y)
@@ -89,6 +97,20 @@ extension GoalObservation {
         case let .scrollAt(x, y, dy):
             let (x, y) = try point(x, y)
             return .scrollAt(x, y, dy)
+        case let .card(id, x, y, text):
+            let (px, py) = try point(x, y)
+            return .card(id, px, py, text)
+        case let .arrow(id, x1, y1, x2, y2):
+            let start = try point(x1, y1), end = try point(x2, y2)
+            return .arrow(id, start.0, start.1, end.0, end.1)
+        case let .circle(id, x, y, w, h):
+            let (px, py) = try point(x, y)
+            let (sw, sh) = try size(w, h)
+            return .circle(id, px, py, sw, sh)
+        case let .highlight(id, x, y, w, h, color):
+            let (px, py) = try point(x, y)
+            let (sw, sh) = try size(w, h)
+            return .highlight(id, px, py, sw, sh, color)
         default: return action
         }
     }
@@ -136,7 +158,8 @@ extension GoalObservation {
         return action.primaryPoint
     }
 
-    func dispatch(_ action: DesktopAction, input: NativeInputController, answer: String? = nil) async throws -> Bool {
+    func dispatch(_ action: DesktopAction, input: NativeInputController, answer: String? = nil,
+                  overlay: SkydiveOverlayEngine? = nil, session: ConversationSession? = nil) async throws -> Bool {
         try Task.checkCancellation()
         guard !input.aborted, try DesktopStateEngine.frontmostOrDesktop() == context else {
             throw DesktopStateEngine.Failure.staleWindow
@@ -220,6 +243,59 @@ extension GoalObservation {
             try await input.openApplication(named: name, expectedPID: pid, expectedWindowID: window)
         case .wait(let ms):
             try await Task.sleep(for: .milliseconds(min(2_000, max(0, ms))))
+        case let .card(cardID, x, y, text):
+            guard let overlay else { return true }
+            await MainActor.run {
+                overlay.displayCard(id: cardID, text: text, at: CGPoint(x: x, y: y))
+                session?.setActiveOverlays(overlay.activeAnnotationIDs())
+            }
+        case let .arrow(arrowID, x1, y1, x2, y2):
+            guard let overlay else { return true }
+            await MainActor.run {
+                overlay.drawArrow(id: arrowID, from: CGPoint(x: x1, y: y1), to: CGPoint(x: x2, y: y2))
+                session?.setActiveOverlays(overlay.activeAnnotationIDs())
+            }
+        case let .circle(circleID, x, y, w, h):
+            guard let overlay else { return true }
+            await MainActor.run {
+                overlay.drawCircle(id: circleID, rect: CGRect(x: x, y: y, width: max(12, w), height: max(12, h)))
+                session?.setActiveOverlays(overlay.activeAnnotationIDs())
+            }
+        case let .highlight(hlID, x, y, w, h, color):
+            guard let overlay else { return true }
+            await MainActor.run {
+                overlay.highlightRegion(id: hlID, rect: CGRect(x: x, y: y, width: max(12, w), height: max(12, h)),
+                                        colorName: color)
+                session?.setActiveOverlays(overlay.activeAnnotationIDs())
+            }
+        case let .recolor(targetID, color):
+            guard let overlay else { return true }
+            _ = await MainActor.run { overlay.recolor(id: targetID, colorName: color) }
+        case .clearOverlay:
+            guard let overlay else { return true }
+            await MainActor.run {
+                overlay.clearAnnotations()
+                session?.setActiveOverlays([])
+            }
+        case let .tile(app, layoutName):
+            let appFilter = app.caseInsensitiveCompare("current") == .orderedSame || app == "." ? nil : app
+            if layoutName.lowercased() == "grid" {
+                _ = try await MainActor.run { try WindowManager.tileGrid(appName: appFilter) }
+            } else if let layout = WindowLayout(rawValue: layoutName.lowercased()) {
+                _ = try await MainActor.run { try WindowManager.tile(appName: appFilter, layout: layout) }
+            } else {
+                return false
+            }
+        case let .screenshot(noteKey):
+            let url = try await MediaTools.captureWindowToFileAndClipboard(context: context)
+            session?.setLastScreenshot(url.path)
+            session?.setNote(noteKey, value: url.path)
+        case .pasteClipboard:
+            try verifyFocus()
+            try input.shortcut("CMD+V", expectedPID: pid, expectedWindowID: window)
+        case .undo:
+            try verifyFocus()
+            try input.shortcut("CMD+Z", expectedPID: pid, expectedWindowID: window)
         default: return false
         }
         return true

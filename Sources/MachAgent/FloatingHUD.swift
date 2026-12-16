@@ -61,6 +61,8 @@ private final class FloatingHUD: NSObject, NSApplicationDelegate {
     private var localOnly: Bool { options.localOnly || preferences.localOnly || mode == .observe }
     private let automaticThinking: Bool
     private var router = AdaptiveRouter()
+    private let conversation = ConversationSession()
+    private var voiceClassifier = VoiceSteeringClassifier()
     private var gate: NativeInputController?
     private var command: Task<Void, Never>?
     private var watcher: Task<Void, Never>?
@@ -346,6 +348,8 @@ private final class FloatingHUD: NSObject, NSApplicationDelegate {
         await active?.value
         try await previous.resetMemory()
         try ExperienceCache.clearStoredRecords()
+        conversation.reset()
+        voiceClassifier.reset()
         if !hud.visible { hud.show() }
         feedback("Memory cleared ✓")
     }
@@ -451,6 +455,8 @@ private final class FloatingHUD: NSObject, NSApplicationDelegate {
         let old = speech
         speech = nil
         old?.stop()
+        hud.setAudioLevel(0)
+        if gate == nil { hud.setPhase(.idle) }
     }
 
     @objc private func toggleVoice() {
@@ -465,14 +471,21 @@ private final class FloatingHUD: NSObject, NSApplicationDelegate {
         }
         let session = UUID()
         voiceGate.withLock { $0.0 = session }
+        voiceClassifier.reset()
         let token = SpeechEngine(locale: options.locale, onAbort: { [weak self] in
             self?.voiceGate.withLock { $0.0 == session ? $0.1 : nil }?.abort()
             Task { @MainActor in
                 guard let self, self.voiceGate.withLock({ $0.0 == session }) else { return }
                 self.stop()
             }
+        }, onAudioLevel: { [weak self] level in
+            Task { @MainActor in
+                guard let self, self.speech != nil else { return }
+                self.hud.setAudioLevel(level)
+            }
         })
         speech = token
+        hud.setPhase(.listening)
         updateMenu()
         feedback("Starting voice")
         voiceTask = Task { [weak self, token] in
@@ -488,29 +501,71 @@ private final class FloatingHUD: NSObject, NSApplicationDelegate {
                 try await token.start(onPartial: { [weak self, weak token] words in
                     Task { @MainActor in
                         guard let self, let token, self.speech === token, self.gate?.yielded != true else { return }
+                        if let partialIntent = self.voiceClassifier.classifyPartial(words, expectingClarification: self.pending != nil) {
+                            switch partialIntent {
+                            case .hardStop:
+                                self.stop()
+                                return
+                            case .pause:
+                                self.gate?.pause()
+                                self.hud.setPhase(.paused)
+                                self.feedback("Paused")
+                                return
+                            case .undo:
+                                self.submit("undo")
+                                return
+                            default: break
+                            }
+                        }
                         self.feedback(words, fold: self.pending == nil)
                     }
                 }, onFinal: { [weak self, weak token] words in
                     Task { @MainActor in
-                        guard let self, let token, self.speech === token, !SpeechEngine.isInterruption(words) else { return }
-                        self.submit(words)
+                        guard let self, let token, self.speech === token else { return }
+                        guard let intent = self.voiceClassifier.fireFinal(words, expectingClarification: self.pending != nil) else { return }
+                        switch intent {
+                        case .hardStop: self.stop()
+                        case .pause:
+                            self.gate?.pause()
+                            self.hud.setPhase(.paused)
+                            self.feedback("Paused")
+                        case .resume:
+                            self.gate?.requestContinue()
+                            self.hud.setPhase(.acting)
+                            self.feedback("Continuing")
+                        case .undo: self.submit("undo")
+                        case .recolorOverlay(let color):
+                            if self.overlay.recolor(id: "last", colorName: color) {
+                                self.feedback("Recolored \(color)")
+                            } else {
+                                self.submit(words)
+                            }
+                        case .clarificationValue(let val):
+                            self.submit(val)
+                        case .relativeAdjustment(let text), .instruction(let text):
+                            self.submit(text)
+                        }
                     }
                 }, onError: handler)
                 guard let self, self.speech === token else { token.stop(); return }
+                self.hud.setPhase(.listening)
                 self.feedback("Listening")
             } catch { handler(error) }
         }
     }
 
     private func submit(_ raw: String) {
-        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        let verb = text.lowercased().trimmingCharacters(in: .punctuationCharacters)
-        guard !text.isEmpty, !resettingMemory, demo == nil else { return }
+        let initialText = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let verb = initialText.lowercased().trimmingCharacters(in: .punctuationCharacters)
+        guard !initialText.isEmpty, !resettingMemory, demo == nil else { return }
         if ["stop", "cancel", "abort"].contains(verb) { stop(); return }
-        if overlay.handleCommand(text) { return }
+        if overlay.handleCommand(initialText) {
+            conversation.setActiveOverlays(overlay.activeAnnotationIDs())
+            return
+        }
         if let pending {
             hud.releaseEditor(clearDraft: true)
-            pending.yield(text)
+            pending.yield(initialText)
             pending.finish()
             self.pending = nil
             return
@@ -520,13 +575,47 @@ private final class FloatingHUD: NSObject, NSApplicationDelegate {
             gate.requestContinue()
             return
         }
+        if ["new session", "reset session"].contains(verb) {
+            conversation.reset()
+            overlay.clearAnnotations()
+            feedback("New session started")
+            return
+        }
+        let historySummaries = conversation.turns.map { turn in
+            TurnSummary(prompt: turn.userPrompt, appName: turn.appName ?? "", windowTitle: "",
+                        outcome: turn.outcome, overlayIDs: conversation.activeOverlayIDs,
+                        lastAction: turn.actionsSummary.split(separator: "\n").last.map(String.init))
+        }
+        let activeOverlays = overlay.activeAnnotationIDs()
+        conversation.setActiveOverlays(activeOverlays)
+        var text = initialText
+        switch RelativeCommandResolver.resolve(initialText, history: historySummaries,
+                                               activeOverlays: activeOverlays, notes: conversation.notes) {
+        case .clearOverlays:
+            overlay.clearAnnotations()
+            conversation.setActiveOverlays([])
+            feedback("Cleared overlays")
+            return
+        case .recolorOverlay(let id, let color):
+            if overlay.recolor(id: id, colorName: color) {
+                feedback("Recolored \(color)")
+                return
+            }
+        case .repeatLast:
+            if let lastPrompt = conversation.turns.last?.userPrompt { text = lastPrompt }
+        case .instantUndo:
+            text = "undo"
+        case .enrichedPrompt(let enriched):
+            text = enriched
+        case .passthrough:
+            break
+        }
         if gate != nil {
             // Allow seamless live steering: cancel the running/paused task and
             // immediately start the user's new instruction.
             gate?.abort()
             command?.cancel()
             reset()
-            overlay.clearAnnotations()
             cursor.hide()
         }
         hud.releaseEditor()
@@ -538,8 +627,12 @@ private final class FloatingHUD: NSObject, NSApplicationDelegate {
         gate = input
         voiceGate.withLock { $0.1 = input }
         hud.updateFrames()
+        hud.setPhase(.thinking)
         updateMenu()
-        clear()
+        if !lower.contains("overlay") && !lower.contains("recolor") && !lower.contains("color") && !lower.contains("colour") {
+            overlay.removeAnnotation(id: "reply")
+            cursor.hide()
+        }
         feedback(mode == .observe ? "Watching locally" : "Working")
         Self.log("submit mode=\(mode.rawValue) target=\(target?.localizedName ?? "none") opensApp=\(opensApp)")
         command = Task { [weak self, router, mode] in
@@ -552,9 +645,12 @@ private final class FloatingHUD: NSObject, NSApplicationDelegate {
                     else {
                         let refocus = self.preferences.keepFocus && !input.yielded && mode != .observe
                         self.reset()
+                        self.hud.setPhase(self.speech != nil ? .listening : .idle)
+                        self.conversation.setActiveOverlays(self.overlay.activeAnnotationIDs())
                         Self.log("finish error=\(isError) status=\(final)")
                         if !isError && final.count > 42 {
                             self.overlay.displayCard(id: "reply", text: final, at: self.cardOrigin(), width: 420)
+                            self.conversation.setActiveOverlays(self.overlay.activeAnnotationIDs())
                             self.feedback("Done", holdSeconds: 3.0)
                         } else {
                             self.feedback(final, holdSeconds: isError ? 6.5 : 4.5)
@@ -571,6 +667,12 @@ private final class FloatingHUD: NSObject, NSApplicationDelegate {
                     let handoffLease = input.lease()
                     owner = try await self.destinations.restore(target, input: input, lease: handoffLease)
                 } else if opensApp || mode == .observe {
+                    if NSWorkspace.shared.frontmostApplication?.processIdentifier == getpid(),
+                       let finder = NSWorkspace.shared.runningApplications.first(where: { $0.bundleIdentifier == "com.apple.finder" }) {
+                        NSApp.yieldActivation(to: finder)
+                        _ = finder.activate(from: .current, options: [])
+                        try? await Task.sleep(for: .milliseconds(80))
+                    }
                     owner = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
                 } else {
                     throw AgentError("Click the app you want to control, then reopen the capsule.")
@@ -643,8 +745,20 @@ private final class FloatingHUD: NSObject, NSApplicationDelegate {
         config.thinking = deep
         config.thinkingEscalation = automaticThinking || deep
         config.initialOwner = owner
+        config.session = conversation
+        config.overlay = overlay
         if !explicitQuietMs { config.quietMs = 700 }
         if mode == .control { config.maxSteps = 1 }
+        config.onPhase = { [weak self] phase in
+            guard let self, self.gate === input else { return }
+            switch phase {
+            case "thinking": self.hud.setPhase(.thinking)
+            case "acting": self.hud.setPhase(.acting)
+            case "paused": self.hud.setPhase(.paused)
+            case "listening": self.hud.setPhase(.listening)
+            default: self.hud.setPhase(.idle)
+            }
+        }
         config.onStatus = { [weak self] status in
             guard let self, self.gate === input, self.pending == nil else { return }
             self.feedback(status, fold: true)

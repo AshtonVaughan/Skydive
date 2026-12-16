@@ -48,25 +48,44 @@ package struct PostActionVerification: Codable, Sendable {
         let delta = after.visualDeltaPct(from: before)
         let outcome: String
         var activation: Bool?
-        if case .open(let name) = action {
-            let requested = name.lowercased().hasSuffix(".app") ? String(name.dropLast(4)) : name
-            let bundleName = NSRunningApplication(processIdentifier: b.pid)?.bundleURL?.deletingPathExtension().lastPathComponent
-            let matches = [b.appName, bundleName ?? ""].contains { $0.localizedCaseInsensitiveCompare(requested) == .orderedSame }
-            activation = matches
-            outcome = matches ? "Application is frontmost" : "Activation unconfirmed"
-        } else if modal { outcome = "Modal appeared" }
-        else if app { outcome = "Application changed" }
-        else if window { outcome = "Window changed" }
-        else if case .type(let text) = action, value, b.focused?.value?.contains(text) == true {
-            outcome = "Entered text visible in focused control"
-        } else if focus { outcome = "Focus changed" }
-        else if value { outcome = "Focused value changed" }
-        else if ax { outcome = "Accessibility state changed" }
-        else if delta >= 0.02 { outcome = "Visual change only" }
-        else { outcome = "No meaningful change observed" }
-        self.init(visualDeltaPct: delta, axChanged: ax, focusChanged: focus, valueChanged: value,
+        var syntheticVerified = false
+        switch action {
+        case .card, .arrow, .circle, .highlight:
+            syntheticVerified = true
+            outcome = "Overlay displayed"
+        case .recolor:
+            syntheticVerified = true
+            outcome = "Overlay recolored"
+        case .clearOverlay:
+            syntheticVerified = true
+            outcome = "Overlays cleared"
+        case .screenshot:
+            syntheticVerified = true
+            outcome = "Screenshot captured to clipboard"
+        case .tile:
+            syntheticVerified = true
+            outcome = "Window tiled"
+        default:
+            if case .open(let name) = action {
+                let requested = name.lowercased().hasSuffix(".app") ? String(name.dropLast(4)) : name
+                let bundleName = NSRunningApplication(processIdentifier: b.pid)?.bundleURL?.deletingPathExtension().lastPathComponent
+                let matches = [b.appName, bundleName ?? ""].contains { $0.localizedCaseInsensitiveCompare(requested) == .orderedSame }
+                activation = matches
+                outcome = matches ? "Application is frontmost" : "Activation unconfirmed"
+            } else if modal { outcome = "Modal appeared" }
+            else if app { outcome = "Application changed" }
+            else if window { outcome = "Window changed" }
+            else if case .type(let text) = action, value, b.focused?.value?.contains(text) == true {
+                outcome = "Entered text visible in focused control"
+            } else if focus { outcome = "Focus changed" }
+            else if value { outcome = "Focused value changed" }
+            else if ax { outcome = "Accessibility state changed" }
+            else if delta >= 0.02 { outcome = "Visual change only" }
+            else { outcome = "No meaningful change observed" }
+        }
+        self.init(visualDeltaPct: delta, axChanged: ax || syntheticVerified, focusChanged: focus, valueChanged: value,
                   applicationChanged: app, windowChanged: window, modalAppeared: modal,
-                  eventObserved: event, activationConfirmed: activation, verifiedOutcome: outcome)
+                  eventObserved: event || syntheticVerified, activationConfirmed: activation, verifiedOutcome: outcome)
     }
 }
 
@@ -171,7 +190,9 @@ package struct AgentSessionMemory: Encodable, Sendable {
     package let objective: String
     package private(set) var plan: [Item]
     package private(set) var subgoal: String
-    package private(set) var notes: [String: String] = [:]
+    package private(set) var notes: [String: String]
+    private let priorNotes: [String: String]
+    private let priorHistory: [String]
     package private(set) var stuck = false
     package private(set) var ledger: [AgentStep] = []
     private var prior: (action: DesktopAction, point: CGPoint?, pid: pid_t, window: CGWindowID)?
@@ -201,8 +222,11 @@ package struct AgentSessionMemory: Encodable, Sendable {
 
     private enum CodingKeys: String, CodingKey { case objective, plan, subgoal, notes, stuck, ledger }
 
-    package init(objective: String) {
+    package init(objective: String, priorNotes: [String: String] = [:], priorHistory: [String] = []) {
         self.objective = objective
+        self.priorNotes = priorNotes
+        self.priorHistory = priorHistory
+        notes = priorNotes
         let clauses = GoalPlan(objective).clauses
         plan = clauses.enumerated().map { Item(text: $1, status: $0 == 0 ? "active" : "pending") }
         subgoal = clauses.first ?? objective
@@ -270,12 +294,16 @@ package struct AgentSessionMemory: Encodable, Sendable {
             let plan: [Item]
             let subgoal: String
             let notes: [String: String]
+            let priorNotes: [String: String]?
+            let priorHistory: [String]?
             let recent: [AgentStep]
             let stuck: Bool
             let reason: String
         }
-        let state = State(snapshot: snapshot, objective: objective, plan: plan, subgoal: subgoal,
-                          notes: notes, recent: Array(ledger.suffix(8)), stuck: stuck, reason: reason)
+        let state = State(snapshot: snapshot, objective: objective, plan: plan, subgoal: subgoal, notes: notes,
+                          priorNotes: priorNotes.isEmpty ? nil : priorNotes,
+                          priorHistory: priorHistory.isEmpty ? nil : priorHistory,
+                          recent: Array(ledger.suffix(8)), stuck: stuck, reason: reason)
         return String(decoding: try JSONEncoder().encode(state), as: UTF8.self)
     }
 }

@@ -5,22 +5,30 @@ import MachShared
 import Speech
 import Synchronization
 
-/// One local recognizer at a time. Live input automatically starts a fresh
-/// utterance after each final result. File input needs no microphone permission.
+/// One local recognizer at a time. Live input is full duplex: it endpoints each
+/// utterance on ~480 ms of trailing silence, then immediately starts a fresh
+/// recognition task (also before the recognizer's ~1 minute request limit), so
+/// voice mode stays alive across long sessions. File input needs no
+/// microphone permission.
 public final class SpeechEngine: Sendable {
     private let locale: Locale
     private let onAbort: @Sendable () -> Void
     private let onInterrupt: @Sendable (Double) -> Void
+    private let onAudioLevel: (@Sendable (Float) -> Void)?
     private let current = Mutex<SpeechSession?>(nil)
 
     /// onInterrupt reports milliseconds from the first matching recognizer
     /// callback through synchronous abort, excluding acoustic and decoding delay.
+    /// onAudioLevel receives a smoothed, normalized input level (0...1) for every
+    /// 20 ms audio chunk, off the main thread, and 0 when listening ends.
     public init(locale: Locale = .current,
                 onAbort: @escaping @Sendable () -> Void = {},
-                onInterrupt: @escaping @Sendable (Double) -> Void = { _ in }) {
+                onInterrupt: @escaping @Sendable (Double) -> Void = { _ in },
+                onAudioLevel: (@Sendable (Float) -> Void)? = nil) {
         self.locale = locale
         self.onAbort = onAbort
         self.onInterrupt = onInterrupt
+        self.onAudioLevel = onAudioLevel
     }
 
     deinit { stop() }
@@ -42,7 +50,16 @@ public final class SpeechEngine: Sendable {
     public func start(onPartial: @escaping @Sendable (String) -> Void,
                       onFinal: @escaping @Sendable (String) -> Void,
                       onError: @escaping @Sendable (Error) -> Void) async throws {
-        let session = SpeechSession(onAbort: onAbort, onInterrupt: onInterrupt,
+        try await start(onPartial: onPartial, onFinal: onFinal, onError: onError, onAudioLevel: onAudioLevel)
+    }
+
+    /// Same as `start(onPartial:onFinal:onError:)`, with a per-session level
+    /// callback that replaces the one given at init.
+    public func start(onPartial: @escaping @Sendable (String) -> Void,
+                      onFinal: @escaping @Sendable (String) -> Void,
+                      onError: @escaping @Sendable (Error) -> Void,
+                      onAudioLevel: (@Sendable (Float) -> Void)?) async throws {
+        let session = SpeechSession(onAbort: onAbort, onInterrupt: onInterrupt, onLevel: onAudioLevel,
                                     onPartial: onPartial, onFinal: onFinal, onError: onError)
         try await begin(session, file: nil, chunkMs: 20)
     }
@@ -58,7 +75,7 @@ public final class SpeechEngine: Sendable {
         guard file.length > 0 else { throw SpeechFailure.invalidFile }
         let (done, completion) = AsyncThrowingStream<Void, Error>.makeStream()
         let session = SpeechSession(
-            onAbort: onAbort, onInterrupt: onInterrupt, onPartial: onPartial,
+            onAbort: onAbort, onInterrupt: onInterrupt, onLevel: nil, onPartial: onPartial,
             onFinal: { text in onFinal(text); completion.finish() },
             onError: { completion.finish(throwing: $0) }
         )
@@ -137,9 +154,23 @@ private final class SpeechSession: @unchecked Sendable {
     private let workKey = DispatchSpecificKey<Void>()
     private let onAbort: @Sendable () -> Void
     private let onInterrupt: @Sendable (Double) -> Void
+    private let onLevel: (@Sendable (Float) -> Void)?
     private let onPartial: @Sendable (String) -> Void
     private let onFinal: @Sendable (String) -> Void
     private let onError: @Sendable (Error) -> Void
+    /// Levels go to their own queue so a slow HUD never delays transcripts.
+    private let levels = DispatchQueue(label: "Mach.speech.levels", qos: .userInteractive)
+
+    // Endpointing. Speech must be followed by this much trailing silence, and
+    // the transcript must have settled, before an utterance is finalized.
+    private static let endSilenceMs = 480
+    private static let settleMs = 160.0
+    /// Fallback when the room never gets quiet enough: transcript unchanged this long.
+    private static let stableFallbackMs = 1600.0
+    /// Recognition requests are rolled over well before the ~1 minute limit.
+    private static let segmentLimitMs = 50_000.0
+    /// Consecutive recognizer failures tolerated before live listening gives up.
+    private static let maxRestarts = 5
 
     private var stopped = false
     private var recognizer: SFSpeechRecognizer?
@@ -153,14 +184,21 @@ private final class SpeechSession: @unchecked Sendable {
     private var changedNs: UInt64 = 0
     private var finishingNs: UInt64?
     private var silenceMs = 0
+    private var voicedRun = 0
+    private var noiseFloor: Float = 0.004
+    private var level: Float = 0
+    private var chunkMs = 20
+    private var restarts = 0
     private var transcript = ""
     private var interrupted = false
 
     init(onAbort: @escaping @Sendable () -> Void, onInterrupt: @escaping @Sendable (Double) -> Void,
+         onLevel: (@Sendable (Float) -> Void)?,
          onPartial: @escaping @Sendable (String) -> Void, onFinal: @escaping @Sendable (String) -> Void,
          onError: @escaping @Sendable (Error) -> Void) {
         self.onAbort = onAbort
         self.onInterrupt = onInterrupt
+        self.onLevel = onLevel
         self.onPartial = onPartial
         self.onFinal = onFinal
         self.onError = onError
@@ -178,6 +216,7 @@ private final class SpeechSession: @unchecked Sendable {
             callbacks.qualityOfService = .userInteractive
             recognizer.queue = callbacks
             self.recognizer = recognizer
+            self.chunkMs = chunkMs
             streamingFile = file != nil
             let pump: DispatchSourceTimer
             if let file {
@@ -227,6 +266,7 @@ private final class SpeechSession: @unchecked Sendable {
         changedNs = startedNs
         finishingNs = nil
         silenceMs = 0
+        voicedRun = 0
         transcript = ""
         interrupted = false
         let request = SFSpeechAudioBufferRecognitionRequest()
@@ -253,13 +293,16 @@ private final class SpeechSession: @unchecked Sendable {
             guard !stopped else { return }
         }
         if let error, !final {
+            guard !streamingFile else { terminate(error); return }
+            // Live listening survives recognizer hiccups: keep what was heard,
+            // then start a fresh request. Silence timeouts are routine.
             let ns = error as NSError
-            if !streamingFile, ns.domain == "kAFAssistantErrorDomain", ns.code == 1110,
-               MachClock.elapsedMs(since: startedNs) > 1000 {
-                beginSegment() // no speech in this segment
-            } else {
-                terminate(error)
-            }
+            let silent = ns.domain == "kAFAssistantErrorDomain" && ns.code == 1110
+                && MachClock.elapsedMs(since: startedNs) > 1000
+            if !silent { restarts += 1 }
+            guard restarts <= Self.maxRestarts else { terminate(error); return }
+            deliverFinal(transcript)
+            beginSegment()
         } else if final {
             if streamingFile {
                 guard !text.isEmpty else { terminate(SpeechFailure.noSpeech); return }
@@ -267,19 +310,26 @@ private final class SpeechSession: @unchecked Sendable {
                 // This also resolves the file caller's completion stream.
                 delivery.async { [onFinal] in onFinal(text) }
             } else {
+                // The final after endAudio can be empty; fall back to the last partial.
+                let words = text.isEmpty ? transcript : text
                 beginSegment() // keep listening while the caller handles this command
-                if !text.isEmpty {
-                    delivery.async { [self] in
-                        if !cancelled.load(ordering: .acquiring) { onFinal(text) }
-                    }
-                }
+                deliverFinal(words)
             }
         } else if !text.isEmpty, text != transcript {
             changedNs = received
             transcript = text
+            restarts = 0
             delivery.async { [self] in
                 if !cancelled.load(ordering: .acquiring) { onPartial(text) }
             }
+        }
+    }
+
+    private func deliverFinal(_ text: String) {
+        guard !text.isEmpty else { return }
+        restarts = 0
+        delivery.async { [self] in
+            if !cancelled.load(ordering: .acquiring) { onFinal(text) }
         }
     }
 
@@ -289,18 +339,62 @@ private final class SpeechSession: @unchecked Sendable {
         do {
             while let buffer = try ring.read() {
                 request?.append(buffer)
-                var rms: Float = 0
-                vDSP_rmsqv(buffer.floatChannelData![0], 1, &rms, vDSP_Length(buffer.frameLength))
-                silenceMs = rms < 0.008 ? silenceMs + 20 : 0
-                // Bound silence detection in a noisy room by text stability.
+                let rms = measure(buffer)
+                // Adaptive voice activity: speech is well above the tracked
+                // noise floor. Two voiced chunks in a row (40 ms) count as the
+                // user resuming, which resets the silence timer, so a pause
+                // between words never ends the utterance; a lone click does not.
+                let voiced = rms > max(0.006, noiseFloor * 3)
+                if voiced {
+                    voicedRun += 1
+                    if voicedRun >= 2 { silenceMs = 0 }
+                    noiseFloor += (rms - noiseFloor) * 0.0005
+                } else {
+                    voicedRun = 0
+                    silenceMs += chunkMs
+                    noiseFloor += (rms - noiseFloor) * (rms < noiseFloor ? 0.2 : 0.02)
+                }
+                noiseFloor = min(max(noiseFloor, 0.0005), 0.05)
                 let stableMs = MachClock.elapsedMs(since: changedNs)
-                if (!transcript.isEmpty && ((silenceMs >= 420 && stableMs >= 180) || stableMs >= 1300))
-                    || MachClock.elapsedMs(since: startedNs) >= 45_000 {
-                    finishSegment()
+                let endpoint = !transcript.isEmpty
+                    && ((silenceMs >= Self.endSilenceMs && stableMs >= Self.settleMs)
+                        || (stableMs >= Self.stableFallbackMs && silenceMs >= 200))
+                if endpoint || MachClock.elapsedMs(since: startedNs) >= Self.segmentLimitMs {
+                    if transcript.isEmpty {
+                        rollSegment() // nothing heard: no need to wait for a final
+                    } else {
+                        finishSegment()
+                    }
                     break
                 }
             }
         } catch { terminate(error) }
+    }
+
+    /// RMS of one chunk, plus a smoothed 0...1 level for the HUD orb.
+    private func measure(_ buffer: AVAudioPCMBuffer) -> Float {
+        var rms: Float = 0
+        if let channel = buffer.floatChannelData?[0], buffer.frameLength > 0 {
+            vDSP_rmsqv(channel, 1, &rms, vDSP_Length(buffer.frameLength))
+        }
+        if let onLevel {
+            // Map −55…−10 dBFS onto 0…1; fast attack, gentle release.
+            let db = 20 * log10(max(rms, 1e-7))
+            let target = min(max((db + 55) / 45, 0), 1)
+            level = target > level ? level + (target - level) * 0.6 : level + (target - level) * 0.25
+            if level < 0.002 { level = 0 }
+            let value = level
+            levels.async { onLevel(value) }
+        }
+        return rms
+    }
+
+    /// Abandons the current request without waiting for its final, and starts a new one.
+    private func rollSegment() {
+        let old = task
+        request?.endAudio()
+        beginSegment()
+        old?.cancel()
     }
 
     private func readFile(_ file: AVAudioFile, frames: AVAudioFrameCount) {
@@ -309,7 +403,10 @@ private final class SpeechSession: @unchecked Sendable {
             guard let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: frames)
             else { throw SpeechFailure.invalidFile }
             try file.read(into: buffer, frameCount: frames)
-            if buffer.frameLength > 0 { request?.append(buffer) }
+            if buffer.frameLength > 0 {
+                request?.append(buffer)
+                _ = measure(buffer)
+            }
             if buffer.frameLength == 0 || file.framePosition >= file.length { finishSegment() }
         } catch { terminate(error) }
     }
@@ -323,7 +420,14 @@ private final class SpeechSession: @unchecked Sendable {
         guard !stopped else { return false }
         guard let finishingNs else { return true }
         if MachClock.elapsedMs(since: finishingNs) > (streamingFile ? 10_000 : 2500) {
-            terminate(SpeechFailure.timeout)
+            if streamingFile {
+                terminate(SpeechFailure.timeout)
+            } else {
+                // The recognizer never finalized: keep the last partial and move on.
+                let words = transcript
+                rollSegment()
+                deliverFinal(words)
+            }
         }
         return false
     }
@@ -350,6 +454,10 @@ private final class SpeechSession: @unchecked Sendable {
         task = nil
         request = nil
         recognizer = nil
+        if let onLevel, level > 0 {
+            level = 0
+            levels.async { onLevel(0) }
+        }
         if let error, streamingFile || !(error is CancellationError) {
             delivery.async { [onError] in onError(error) }
         }

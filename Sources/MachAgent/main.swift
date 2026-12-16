@@ -192,6 +192,7 @@ private func run(_ command: String, _ options: ArraySlice<String>) async throws 
         try await checkNativeActions()
         try checkCoherence()
         try await checkSemantics()
+        try await checkSkydiveIntegration()
     default: throw AgentError("Unknown command or options for \(command). Run mach-agent --help.")
     }
 }

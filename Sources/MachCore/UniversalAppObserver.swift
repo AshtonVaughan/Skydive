@@ -36,6 +36,82 @@ package final class UniversalAppObserver: Sendable {
         package let secureFocus: Bool
         package let modal: Bool
         package let fingerprint: String
+        /// Concise visible readouts (static text and numeric values) such as a
+        /// calculator display, slider value or URL. Never read from secure fields.
+        package var readouts: [String] = []
+        /// Other on-screen windows as "App · Title (quadrant)", for cross-app goals.
+        package var visibleWindows: [String] = []
+
+        private enum CodingKeys: String, CodingKey {
+            case appName, bundleID, pid, windowID, windowTitle, windowFrame, runningApps, menuBar,
+                 openMenuItems, elements, ocr, focused, secureFocus, modal, fingerprint, readouts, visibleWindows
+        }
+
+        package init(appName: String, bundleID: String, pid: pid_t, windowID: CGWindowID, windowTitle: String,
+                     windowFrame: CGRect, runningApps: [String], menuBar: [String], openMenuItems: [String],
+                     elements: [Element], ocr: [Element], focused: Element?, secureFocus: Bool, modal: Bool,
+                     fingerprint: String, readouts: [String] = [], visibleWindows: [String] = []) {
+            self.appName = appName
+            self.bundleID = bundleID
+            self.pid = pid
+            self.windowID = windowID
+            self.windowTitle = windowTitle
+            self.windowFrame = windowFrame
+            self.runningApps = runningApps
+            self.menuBar = menuBar
+            self.openMenuItems = openMenuItems
+            self.elements = elements
+            self.ocr = ocr
+            self.focused = focused
+            self.secureFocus = secureFocus
+            self.modal = modal
+            self.fingerprint = fingerprint
+            self.readouts = readouts
+            self.visibleWindows = visibleWindows
+        }
+
+        package init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            appName = try c.decode(String.self, forKey: .appName)
+            bundleID = try c.decode(String.self, forKey: .bundleID)
+            pid = try c.decode(pid_t.self, forKey: .pid)
+            windowID = try c.decode(CGWindowID.self, forKey: .windowID)
+            windowTitle = try c.decode(String.self, forKey: .windowTitle)
+            windowFrame = try c.decode(CGRect.self, forKey: .windowFrame)
+            runningApps = try c.decode([String].self, forKey: .runningApps)
+            menuBar = try c.decode([String].self, forKey: .menuBar)
+            openMenuItems = try c.decode([String].self, forKey: .openMenuItems)
+            elements = try c.decode([Element].self, forKey: .elements)
+            ocr = try c.decode([Element].self, forKey: .ocr)
+            focused = try c.decodeIfPresent(Element.self, forKey: .focused)
+            secureFocus = try c.decode(Bool.self, forKey: .secureFocus)
+            modal = try c.decode(Bool.self, forKey: .modal)
+            fingerprint = try c.decode(String.self, forKey: .fingerprint)
+            readouts = try c.decodeIfPresent([String].self, forKey: .readouts) ?? []
+            visibleWindows = try c.decodeIfPresent([String].self, forKey: .visibleWindows) ?? []
+        }
+
+        /// Matches the synthesized layout; the two context lists appear only when non-empty.
+        package func encode(to encoder: Encoder) throws {
+            var c = encoder.container(keyedBy: CodingKeys.self)
+            try c.encode(appName, forKey: .appName)
+            try c.encode(bundleID, forKey: .bundleID)
+            try c.encode(pid, forKey: .pid)
+            try c.encode(windowID, forKey: .windowID)
+            try c.encode(windowTitle, forKey: .windowTitle)
+            try c.encode(windowFrame, forKey: .windowFrame)
+            try c.encode(runningApps, forKey: .runningApps)
+            try c.encode(menuBar, forKey: .menuBar)
+            try c.encode(openMenuItems, forKey: .openMenuItems)
+            try c.encode(elements, forKey: .elements)
+            try c.encode(ocr, forKey: .ocr)
+            try c.encodeIfPresent(focused, forKey: .focused)
+            try c.encode(secureFocus, forKey: .secureFocus)
+            try c.encode(modal, forKey: .modal)
+            try c.encode(fingerprint, forKey: .fingerprint)
+            if !readouts.isEmpty { try c.encode(readouts, forKey: .readouts) }
+            if !visibleWindows.isEmpty { try c.encode(visibleWindows, forKey: .visibleWindows) }
+        }
 
         package func element(_ id: Int) -> Element? {
             guard (1...60).contains(id) else { return nil }
@@ -147,6 +223,8 @@ package final class UniversalAppObserver: Sendable {
         package var secureFocus = false
         var masked: [CGRect] = []
         package var modal = false
+        /// Visible static-text readouts gathered during the AX walk (never secure).
+        package var readouts: [String] = []
         var opening: [String] { items.map(\.item.text) }
     }
 
@@ -186,7 +264,9 @@ package final class UniversalAppObserver: Sendable {
                                 windowID: context.windowID, windowTitle: context.title, windowFrame: context.frame,
                                 runningApps: Set(apps).sorted(), menuBar: discovery.bars.map(\.item.text),
                                 openMenuItems: discovery.opening, elements: elements, ocr: ocr, focused: focused,
-                                secureFocus: discovery.secureFocus, modal: discovery.modal, fingerprint: fingerprint)
+                                secureFocus: discovery.secureFocus, modal: discovery.modal, fingerprint: fingerprint,
+                                readouts: Self.readouts(discovery.readouts, elements: elements),
+                                visibleWindows: Self.visibleWindows(focusedWindow: context.windowID))
         return Result(snapshot: snapshot, byID: byID, controls: ranked.filter { !$0.isMenu }.map(\.item),
                       focus: focus, masked: discovery.masked)
     }
@@ -265,6 +345,120 @@ package final class UniversalAppObserver: Sendable {
         throw DesktopStateEngine.Failure.staleWindow
     }
 
+    // MARK: Readouts, window inventory and hybrid OCR
+
+    static let readoutLimit = 25
+
+    /// Returns a concise single-line readout, or nil for long prose and
+    /// token-like strings that could be credentials.
+    static func readout(_ raw: String, label: String? = nil) -> String? {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, text.count <= 80, !text.contains(where: \.isNewline),
+              !text.unicodeScalars.contains(where: { $0 == "\u{2022}" || $0 == "\u{25CF}" }) else { return nil }
+        let words = text.split(separator: " ")
+        if words.count == 1, text.count >= 20, text.contains(where: \.isLetter), text.contains(where: \.isNumber),
+           !text.contains("/"), !text.contains(".") { return nil }
+        guard let label, !label.isEmpty, label.caseInsensitiveCompare(text) != .orderedSame, label.count <= 40
+        else { return text }
+        return label + ": " + text
+    }
+
+    /// Numeric readouts first, then other short text, then control values that
+    /// are numeric or URL-like. Toggle states are already on elements.
+    static func readouts(_ texts: [String], elements: [Element]) -> [String] {
+        let toggles: Set<String> = [kAXCheckBoxRole, kAXRadioButtonRole, "AXSwitch", kAXMenuItemRole, kAXMenuBarItemRole]
+        let values = elements.compactMap { element -> String? in
+            guard !toggles.contains(element.role), let value = element.value,
+                  value.contains(where: \.isNumber) || value.contains("://") || value.hasPrefix("www.")
+            else { return nil }
+            return readout(value, label: element.label)
+        }
+        var seen = Set<String>()
+        let ordered = texts.filter { $0.contains(where: \.isNumber) } + values + texts.filter { !$0.contains(where: \.isNumber) }
+        return Array(ordered.filter { seen.insert($0).inserted }.prefix(readoutLimit))
+    }
+
+    /// Up to 12 normal-layer on-screen windows from other processes and this
+    /// app's other windows, labeled with the quadrant of their display.
+    static func visibleWindows(focusedWindow: CGWindowID) -> [String] {
+        let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
+            as? [NSDictionary] ?? []
+        let me = getpid()
+        var seen = Set<String>()
+        var result = [String]()
+        for window in info where result.count < 12 {
+            guard window[kCGWindowLayer] as? Int == 0, window[kCGWindowOwnerPID] as? pid_t != me,
+                  (window[kCGWindowAlpha] as? Double ?? 1) > 0.05,
+                  let owner = (window[kCGWindowOwnerName] as? String)?.trimmingCharacters(in: .whitespaces),
+                  !owner.isEmpty, let dictionary = window[kCGWindowBounds] as? NSDictionary,
+                  let bounds = CGRect(dictionaryRepresentation: dictionary),
+                  bounds.width >= 80, bounds.height >= 60 else { continue }
+            let title = ((window[kCGWindowName] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            var line = title.isEmpty ? owner : owner + " · " + String(title.prefix(60))
+            line += " (" + quadrant(of: bounds) + ")"
+            if window[kCGWindowNumber] as? CGWindowID == focusedWindow { line += " [focused]" }
+            if seen.insert(line).inserted { result.append(line) }
+        }
+        return result
+    }
+
+    private static func quadrant(of bounds: CGRect) -> String {
+        let center = CGPoint(x: bounds.midX, y: bounds.midY)
+        var display = CGMainDisplayID(), count: UInt32 = 0
+        _ = CGGetDisplaysWithPoint(center, 1, &display, &count)
+        let screen = CGDisplayBounds(count > 0 ? display : CGMainDisplayID())
+        guard screen.width > 0, screen.height > 0 else { return "center" }
+        if bounds.width >= screen.width * 0.8, bounds.height >= screen.height * 0.8 { return "full" }
+        let x = (center.x - screen.minX) / screen.width, y = (center.y - screen.minY) / screen.height
+        if abs(x - 0.5) < 0.15, abs(y - 0.5) < 0.15 { return "center" }
+        let horizontal = abs(x - 0.5) < 0.15 ? "" : (x < 0.5 ? "left" : "right")
+        let vertical = abs(y - 0.5) < 0.15 ? "" : (y < 0.5 ? "top" : "bottom")
+        return [vertical, horizontal].filter { !$0.isEmpty }.joined(separator: "-")
+    }
+
+    private static let visualBundles: [String] = [
+        "org.blenderfoundation.blender", "com.adobe.photoshop", "com.adobe.illustrator", "com.figma.desktop",
+        "com.adobe.premierepro", "com.adobe.aftereffects", "com.blackmagic-design.davinciresolve",
+        "com.apple.finalcut", "com.apple.calculator", "com.apple.safari", "com.google.chrome",
+        "com.brave.browser", "com.microsoft.edgemac", "company.thebrowser.browser", "org.mozilla.firefox",
+        "com.apple.preview", "com.apple.iwork.numbers", "com.microsoft.excel", "com.apple.iwork.keynote",
+        "com.apple.iwork.pages", "com.microsoft.vscode", "com.tinyspeck.slackmacgap", "com.hnc.discord",
+        "notion.id", "com.spotify.client", "com.electron."
+    ]
+    private static let visualNames = [
+        "blender", "photoshop", "illustrator", "figma", "premiere", "davinci resolve", "final cut",
+        "calculator", "safari", "chrome", "preview", "numbers", "excel", "keynote", "electron"
+    ]
+    private static let electronCache = Mutex<[String: Bool]>([:])
+
+    /// Canvas, pro-media, browser, spreadsheet, calculator and Electron apps
+    /// draw most labels and readouts without exposing them through AX.
+    package static func isVisualApp(bundleID: String, appName: String) -> Bool {
+        let bundle = bundleID.lowercased(), name = appName.lowercased()
+        if visualBundles.contains(where: { bundle == $0 || bundle.hasPrefix($0.hasSuffix(".") ? $0 : $0 + ".") }) ||
+            visualNames.contains(where: name.contains) { return true }
+        guard !bundle.isEmpty else { return false }
+        if let known = electronCache.withLock({ $0[bundle] }) { return known }
+        let electron = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID).map {
+            FileManager.default.fileExists(atPath: $0.appendingPathComponent(
+                "Contents/Frameworks/Electron Framework.framework").path)
+        } ?? false
+        electronCache.withLock { cache in
+            if cache.count >= 128 { cache.removeAll() }
+            cache[bundle] = electron
+        }
+        return electron
+    }
+
+    /// Like `ocr`, but also reads text in visual apps whose AX tree is dense
+    /// yet unlabeled (canvases, browsers, readouts). Secure rects stay masked.
+    package static func hybridOCR(_ buffer: CVPixelBuffer, in context: DesktopContext, controlCount: Int,
+                                  bundleID: String, appName: String, masking secure: [CGRect],
+                                  screenRect: (CGRect) -> CGRect) throws -> [TrackedObject] {
+        guard controlCount < 8 || isVisualApp(bundleID: bundleID, appName: appName) else { return [] }
+        return try maskedText(buffer, in: context, masking: secure, screenRect: screenRect)
+    }
+
     package static func ocr(_ buffer: CVPixelBuffer, in context: DesktopContext, controlCount: Int,
                             masking secure: [CGRect], screenRect: (CGRect) -> CGRect) throws -> [TrackedObject] {
         guard controlCount < 8 else { return [] }
@@ -307,6 +501,15 @@ package final class UniversalAppObserver: Sendable {
             }
             if queue.count < 2048, let children = (fields[13] as? [AXUIElement]) ?? (fields[14] as? [AXUIElement]) {
                 queue.append(contentsOf: children.prefix(2048 - queue.count))
+            }
+            if role == kAXStaticTextRole, result.readouts.count < Self.readoutLimit * 2,
+               let frame = DesktopStateEngine.frame(fields), context.frame.contains(CGPoint(x: frame.midX, y: frame.midY)),
+               !result.masked.contains(where: { $0.intersects(frame) }),
+               let value = attributes(ref, [kAXValueAttribute])?.first {
+                let text = (value as? String) ?? (value as? NSNumber)?.stringValue
+                let label = [fields[5], fields[4]].lazy.compactMap { ($0 as? String)?.trimmingCharacters(in: .whitespaces) }
+                    .first { !$0.isEmpty }
+                if let text, let line = Self.readout(text, label: label) { result.readouts.append(line) }
             }
             guard DesktopStateEngine.roles.contains(role), role != kAXMenuItemRole, fields[3] as? Bool != false,
                   let frame = DesktopStateEngine.frame(fields) else { continue }
