@@ -95,6 +95,12 @@ private struct Proposal {
     }
 }
 
+/// Screen capture retains an immutable surface for the frame's lifetime.
+/// Only the two image readers below may share it outside the router actor.
+private struct FrameRead: @unchecked Sendable {
+    let frame: CapturedFrame
+}
+
 /// One router per interaction session. Each decision represents exactly one
 /// action. After execution the next command starts from a new observation.
 public actor AdaptiveRouter {
@@ -108,6 +114,10 @@ public actor AdaptiveRouter {
     private var trackedGoal: (key: ExperienceCache.Key, match: (CapturedFrame) throws -> GroundedMatch?)?
     private var previousAction: String?
     private var currentID: UUID?
+    private var appBundles: Task<[String: URL], Never>? = Task.detached(priority: .userInitiated) {
+        await AdaptiveRouter.indexBundles()
+    }
+    private var runningApps = AdaptiveRouter.runningAppNames()
     private var requests = 0
     private var local = 0
     private let reporting = DispatchQueue(label: "mach.route.telemetry", qos: .utility)
@@ -119,6 +129,7 @@ public actor AdaptiveRouter {
     }
 
     deinit {
+        appBundles?.cancel()
         if let follow { Task { await follow.stop() } }
     }
 
@@ -138,6 +149,9 @@ public actor AdaptiveRouter {
 
     public func close() async {
         currentID = nil
+        appBundles?.cancel()
+        appBundles = nil
+        runningApps.removeAll()
         trackedGoal = nil
         let old = follow
         follow = nil
@@ -233,6 +247,83 @@ public actor AdaptiveRouter {
                          customInstructions: customInstructions)
     }
 
+    // Build the directory index off the actor while taking the running-app
+    // snapshot. Only open a bundle's metadata when its exact name is requested.
+    private static func appNames(in root: URL) -> [String: Set<URL>] {
+        var entries: [String: Set<URL>] = [:]
+        guard let files = FileManager.default.enumerator(at: root, includingPropertiesForKeys: [.localizedNameKey],
+            options: [.skipsHiddenFiles, .skipsPackageDescendants]) else { return [:] }
+        for case let url as URL in files where url.pathExtension.lowercased() == "app" {
+            if Task.isCancelled { return [:] }
+            entries[url.deletingPathExtension().lastPathComponent.lowercased(), default: []].insert(url)
+            if let localized = try? url.resourceValues(forKeys: [.localizedNameKey]).localizedName {
+                entries[localized.lowercased(), default: []].insert(url)
+            }
+        }
+        return entries
+    }
+
+    private static func indexBundles() async -> [String: URL] {
+        let roots = FileManager.default.urls(for: .applicationDirectory,
+                                             in: [.userDomainMask, .localDomainMask, .systemDomainMask])
+        return await withTaskGroup(of: [String: Set<URL>].self) { group in
+            for root in roots { group.addTask { appNames(in: root) } }
+            var candidates: [String: Set<URL>] = [:]
+            for await entries in group { candidates.merge(entries) { $0.union($1) } }
+            return candidates.compactMapValues { $0.count == 1 ? $0.first : nil }
+        }
+    }
+
+    private static func isRegularApp(_ url: URL) -> Bool {
+        guard let values = try? url.resourceValues(forKeys: [.isApplicationKey, .isAliasFileKey, .isSymbolicLinkKey]),
+              values.isApplication == true, values.isAliasFile == false, values.isSymbolicLink == false,
+              let bundle = Bundle(url: url), let info = bundle.infoDictionary,
+              info["CFBundlePackageType"] as? String == "APPL", bundle.executableURL != nil else { return false }
+        return ["LSUIElement", "LSBackgroundOnly"].allSatisfy { key in
+            (info[key] as? NSNumber)?.boolValue != true && (info[key] as? NSString)?.boolValue != true
+        }
+    }
+
+    // Dispatch revalidates the chosen name through the native input controller.
+    private static func runningAppNames() -> [String: Set<URL>] {
+        var candidates: [String: Set<URL>] = [:]
+        for app in NSWorkspace.shared.runningApplications where app.activationPolicy == .regular {
+            guard !app.isTerminated, app.processIdentifier != getpid(), let url = app.bundleURL else { continue }
+            for name in [app.localizedName, url.deletingPathExtension().lastPathComponent].compactMap({ $0 }) {
+                candidates[name.lowercased(), default: []].insert(url)
+            }
+        }
+        return candidates
+    }
+
+    private func applicationName(for input: String, id: UUID) async throws -> String? {
+        let lower = input.lowercased()
+        guard let prefix = ["open ", "launch ", "switch to "].first(where: lower.hasPrefix),
+              !input.contains(where: \.isNewline),
+              ![" and ", " then ", " followed by ", " until ", " if ", " unless ", ";", ","]
+                .contains(where: lower.contains) else { return nil }
+        var name = input.dropFirst(prefix.count).trimmingCharacters(in: .whitespaces)
+        if name.count >= 2, name.first == "\"", name.last == "\"" {
+            name = name.dropFirst().dropLast().trimmingCharacters(in: .whitespaces)
+        }
+        guard !name.isEmpty, !name.hasPrefix("."), name.utf8.count <= 255,
+              name.rangeOfCharacter(from: .controlCharacters.union(CharacterSet(charactersIn: "/\\:"))) == nil
+        else { return nil }
+        let key = name.lowercased().hasSuffix(".app") ? name.dropLast(4).lowercased() : name.lowercased()
+        let bundle: URL?
+        if let running = runningApps[key] {
+            bundle = running.count == 1 ? running.first : nil
+        } else {
+            bundle = await appBundles?.value[key]
+            try check(id)
+        }
+        if let bundle, Self.isRegularApp(bundle) { return name }
+        // Resolve ambiguous entries and newly installed apps live.
+        let installed = await NativeInputController.installedApp(named: name)
+        try check(id)
+        return installed ? name : nil
+    }
+
     func decide(prompt: String, localOnly: Bool, thinking: Bool, shareScreen: Bool, pushDashboard: Bool,
                 holoMode: GroundingMode, pushPipeline: Bool, turn: GoalTurn?,
                 customInstructions: String = "") async throws -> RouteDecision {
@@ -255,6 +346,9 @@ public actor AdaptiveRouter {
         } else if let turn, let text = try GoalPlan.literalText(input) {
             selected = Proposal(tier: .shortcut, action: .type(text), confidence: 1,
                                 detail: "Literal text entry", context: turn.observation.context)
+        } else if turn?.compound != true, let name = try await applicationName(for: input, id: id) {
+            selected = Proposal(tier: .shortcut, action: .open(name), confidence: 1,
+                                detail: "Installed application", context: turn?.observation.context)
         } else {
             selected = try await resolve(input, id: id, localOnly: localOnly, thinking: thinking,
                                          share: shareScreen, push: pushPipeline, mode: holoMode, turn: turn,
@@ -442,7 +536,8 @@ public actor AdaptiveRouter {
                 if await client.health() {
                     try check(id)
                     do {
-                        let result = try await client.ground(prompt: prompt, frame: frame, mode: mode)
+                        let read = FrameRead(frame: frame)
+                        let result = try await client.ground(prompt: prompt, frame: read.frame, mode: mode)
                         try check(id)
                         guard try DesktopStateEngine.frontmost() == context else { throw DesktopStateEngine.Failure.staleWindow }
                         let point = frame.screenPoint(result.pixelPoint)
@@ -530,7 +625,8 @@ public actor AdaptiveRouter {
                          visibleElements: elements, previousAction: previousAction, stepHistory: history)
         }
         var crop: DeepSeekCloudBrain.Crop?
-        if let frame {
+        if let read = frame.map(FrameRead.init) {
+            let frame = read.frame
             let damage = history == nil ? frame.dirtyRects.map { $0.intersection(frame.contentPixels) } : [frame.contentPixels]
             crop = try await DeepSeekCloudBrain.dirtyJPEG(frame.pixelBuffer, dirtyRects: damage)
         }
@@ -664,6 +760,9 @@ public actor AdaptiveRouter {
         currentID = nil
         guard !input.aborted else { return false }
         switch action {
+        case .open(let name) where decision.tier == .shortcut:
+            // Only the locally verified shortcut can dispatch a launch on this route.
+            try await input.openApplication(named: name, expectedPID: context.appPID, expectedWindowID: context.windowID)
         case .shortcut(let chord):
             try input.shortcut(chord, expectedPID: context.appPID, expectedWindowID: context.windowID)
         case .type(let text):

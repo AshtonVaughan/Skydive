@@ -1,5 +1,6 @@
 import CoreVideo
 import Foundation
+import MachShared
 
 /// One local routing pass against the immutable observation owned by the engine.
 struct GoalTurn {
@@ -158,8 +159,18 @@ extension GoalObservation {
         return action.primaryPoint
     }
 
+    struct DispatchOutcome: Sendable {
+        var sent: Bool
+        var toolResult: ToolResult?
+        var recolorMs: Double?
+        var screenshotPath: String?
+    }
+
     func dispatch(_ action: DesktopAction, input: NativeInputController, answer: String? = nil,
-                  overlay: SkydiveOverlayEngine? = nil, session: ConversationSession? = nil) async throws -> Bool {
+                  overlay: SkydiveOverlayEngine? = nil, session: ConversationSession? = nil,
+                  memoryStore: MemoryStore? = nil, holoMode: GroundingMode = .defaultMode,
+                  allowReadTools: Bool = true,
+                  approveCommand: (@MainActor @Sendable (String) async -> Bool)? = nil) async throws -> DispatchOutcome {
         try Task.checkCancellation()
         guard !input.aborted, try DesktopStateEngine.frontmostOrDesktop() == context else {
             throw DesktopStateEngine.Failure.staleWindow
@@ -167,6 +178,7 @@ extension GoalObservation {
         let pid = context.appPID, id = context.windowID, frame = context.frame
         let window: CGWindowID? = id == 0 ? nil : id
         if let p = action.primaryPoint, !unchanged(at: p) { throw DesktopStateEngine.Failure.staleWindow }
+        func ok(_ sent: Bool) -> DispatchOutcome { DispatchOutcome(sent: sent) }
         switch action {
         case let .element(key):
             if snapshot.element(key)?.menu == true {
@@ -175,31 +187,31 @@ extension GoalObservation {
                 let live = try verifiedElement(key)
                 let item = live.item
                 guard id != 0, frame.contains(item.activationPoint) else { throw DesktopStateEngine.Failure.staleWindow }
-                if (try? input.pressAX(live.handle, expectedPID: pid, expectedWindowID: id)) == true { return true }
+                if (try? input.pressAX(live.handle, expectedPID: pid, expectedWindowID: id)) == true { return ok(true) }
                 guard !input.aborted else { throw CancellationError() }
-                return try input.click(at: item.activationPoint, newCommand: true, expectedPID: pid,
-                                       expectedWindowID: id, expectedWindowFrame: frame,
-                                       targetLabel: item.role == "AXButton" ? String(item.text.prefix(48)) : nil)
+                return ok(try input.click(at: item.activationPoint, newCommand: true, expectedPID: pid,
+                                          expectedWindowID: id, expectedWindowFrame: frame,
+                                          targetLabel: item.role == "AXButton" ? String(item.text.prefix(48)) : nil))
             }
         case let .ask(key, _):
-            guard let answer else { return false }
+            guard let answer else { return ok(false) }
             let live = try verifiedElement(key)
             if try input.setAXValue(answer, on: live.handle, expectedPID: pid, expectedWindowID: id,
-                                    replace: true, expectedOldValue: live.value) { return true }
+                                    replace: true, expectedOldValue: live.value) { return ok(true) }
             guard ["AXTextField", "AXSearchField", "AXComboBox"].contains(live.item.role),
-                  let old = live.value else { return false }
+                  let old = live.value else { return ok(false) }
             if !live.focused {
                 _ = try verifiedElement(key)
                 guard try input.click(at: live.item.activationPoint, newCommand: true, expectedPID: pid,
-                                      expectedWindowID: id, expectedWindowFrame: frame) else { return false }
+                                      expectedWindowID: id, expectedWindowFrame: frame) else { return ok(false) }
             }
-            guard let focus = UniversalAppObserver.focus(in: context).node, live.agrees(with: focus) else { return false }
+            guard let focus = UniversalAppObserver.focus(in: context).node, live.agrees(with: focus) else { return ok(false) }
             if !old.isEmpty {
                 guard try input.selectForReplacement(live.handle, previous: old, expectedPID: pid,
-                                                     expectedWindowID: id) else { return false }
+                                                     expectedWindowID: id) else { return ok(false) }
             }
             guard let checked = UniversalAppObserver.focus(in: context).node,
-                  live.agrees(with: checked) else { return false }
+                  live.agrees(with: checked) else { return ok(false) }
             try input.typeText(answer, expectedPID: pid, expectedWindowID: id)
         case let .click(x, y):
             let point = CGPoint(x: x, y: y)
@@ -207,27 +219,27 @@ extension GoalObservation {
                 ["AXButton", "AXCheckBox", "AXRadioButton", "AXLink", "AXSwitch"].contains($0.role) }
             if candidates.count == 1, let candidate = candidates.first {
                 let entry = try verifiedElement(candidate.id)
-                if try input.pressAX(entry.handle, expectedPID: pid, expectedWindowID: id) { return true }
+                if try input.pressAX(entry.handle, expectedPID: pid, expectedWindowID: id) { return ok(true) }
                 _ = try verifiedElement(candidate.id)
             }
             guard unchanged(at: point) else { throw DesktopStateEngine.Failure.staleWindow }
-            return try input.click(at: point, newCommand: true, expectedPID: pid,
-                                   expectedWindowID: id, expectedWindowFrame: frame)
+            return ok(try input.click(at: point, newCommand: true, expectedPID: pid,
+                                      expectedWindowID: id, expectedWindowFrame: frame))
         case let .doubleClick(x, y):
-            return try input.doubleClick(at: CGPoint(x: x, y: y), expectedPID: pid, expectedWindowID: id,
-                                         expectedWindowFrame: frame)
+            return ok(try input.doubleClick(at: CGPoint(x: x, y: y), expectedPID: pid, expectedWindowID: id,
+                                            expectedWindowFrame: frame))
         case let .rightClick(x, y):
-            return try input.rightClick(at: CGPoint(x: x, y: y), expectedPID: pid, expectedWindowID: id,
-                                        expectedWindowFrame: frame)
+            return ok(try input.rightClick(at: CGPoint(x: x, y: y), expectedPID: pid, expectedWindowID: id,
+                                           expectedWindowFrame: frame))
         case let .drag(x, y, u, v):
             let end = CGPoint(x: u, y: v)
             guard unchanged(at: end) else { throw DesktopStateEngine.Failure.staleWindow }
-            return try await input.drag(from: CGPoint(x: x, y: y), to: end, expectedPID: pid,
-                                        expectedWindowID: id, expectedWindowFrame: frame)
+            return ok(try await input.drag(from: CGPoint(x: x, y: y), to: end, expectedPID: pid,
+                                           expectedWindowID: id, expectedWindowFrame: frame))
         case .type(let text):
             try verifyFocus()
             if let handle = focusHandle, snapshot.focused?.value == "",
-               try input.setAXValue(text, on: handle, expectedPID: pid, expectedWindowID: window) { return true }
+               try input.setAXValue(text, on: handle, expectedPID: pid, expectedWindowID: window) { return ok(true) }
             try verifyFocus()
             try input.typeText(text, expectedPID: pid, expectedWindowID: window)
         case .shortcut(let chord):
@@ -244,35 +256,37 @@ extension GoalObservation {
         case .wait(let ms):
             try await Task.sleep(for: .milliseconds(min(2_000, max(0, ms))))
         case let .card(cardID, x, y, text):
-            guard let overlay else { return true }
+            guard let overlay else { return ok(true) }
             await MainActor.run {
                 overlay.displayCard(id: cardID, text: text, at: CGPoint(x: x, y: y))
                 session?.setActiveOverlays(overlay.activeAnnotationIDs())
             }
         case let .arrow(arrowID, x1, y1, x2, y2):
-            guard let overlay else { return true }
+            guard let overlay else { return ok(true) }
             await MainActor.run {
                 overlay.drawArrow(id: arrowID, from: CGPoint(x: x1, y: y1), to: CGPoint(x: x2, y: y2))
                 session?.setActiveOverlays(overlay.activeAnnotationIDs())
             }
         case let .circle(circleID, x, y, w, h):
-            guard let overlay else { return true }
+            guard let overlay else { return ok(true) }
             await MainActor.run {
                 overlay.drawCircle(id: circleID, rect: CGRect(x: x, y: y, width: max(12, w), height: max(12, h)))
                 session?.setActiveOverlays(overlay.activeAnnotationIDs())
             }
         case let .highlight(hlID, x, y, w, h, color):
-            guard let overlay else { return true }
+            guard let overlay else { return ok(true) }
             await MainActor.run {
                 overlay.highlightRegion(id: hlID, rect: CGRect(x: x, y: y, width: max(12, w), height: max(12, h)),
                                         colorName: color)
                 session?.setActiveOverlays(overlay.activeAnnotationIDs())
             }
         case let .recolor(targetID, color):
-            guard let overlay else { return true }
+            guard let overlay else { return ok(true) }
+            let recolorStart = MachClock.nowNanos()
             _ = await MainActor.run { overlay.recolor(id: targetID, colorName: color) }
+            return DispatchOutcome(sent: true, recolorMs: MachClock.elapsedMs(since: recolorStart))
         case .clearOverlay:
-            guard let overlay else { return true }
+            guard let overlay else { return ok(true) }
             await MainActor.run {
                 overlay.clearAnnotations()
                 session?.setActiveOverlays([])
@@ -284,20 +298,70 @@ extension GoalObservation {
             } else if let layout = WindowLayout(rawValue: layoutName.lowercased()) {
                 _ = try await MainActor.run { try WindowManager.tile(appName: appFilter, layout: layout) }
             } else {
-                return false
+                return ok(false)
             }
         case let .screenshot(noteKey):
             let url = try await MediaTools.captureWindowToFileAndClipboard(context: context)
             session?.setLastScreenshot(url.path)
             session?.setNote(noteKey, value: url.path)
+            return DispatchOutcome(sent: true, screenshotPath: url.path)
         case .pasteClipboard:
             try verifyFocus()
             try input.shortcut("CMD+V", expectedPID: pid, expectedWindowID: window)
         case .undo:
             try verifyFocus()
             try input.shortcut("CMD+Z", expectedPID: pid, expectedWindowID: window)
-        default: return false
+        case let .hybrid(command):
+            switch command {
+            case let .menu(path):
+                _ = try MenuBarObserver.invokeMenu(path: path, pid: pid)
+                return ok(true)
+            case let .zoom(x, y, w, h, query):
+                let result = try await HybridToolkit.zoomCrop(
+                    pixelBuffer: capture.frame.pixelBuffer,
+                    normalizedRect: CGRect(x: x, y: y, width: w, height: h),
+                    screenFrame: frame, query: query, holoMode: holoMode
+                )
+                return DispatchOutcome(sent: result.ok, toolResult: result)
+            case let .focusWindow(app, title):
+                let result = await MainActor.run { HybridToolkit.focusWindow(app: app, title: title) }
+                return DispatchOutcome(sent: result.ok, toolResult: result)
+            case let .openURL(url):
+                let result = await MainActor.run { HybridToolkit.openURL(url) }
+                return DispatchOutcome(sent: result.ok, toolResult: result)
+            case .listTabs:
+                let result = await MainActor.run { HybridToolkit.listBrowserTabs() }
+                return DispatchOutcome(sent: result.ok, toolResult: result)
+            case .readClipboard:
+                let result = await MainActor.run { HybridToolkit.readClipboardSafe() }
+                return DispatchOutcome(sent: result.ok, toolResult: result)
+            case let .setClipboard(text):
+                let result = await MainActor.run { HybridToolkit.setClipboardSafe(text) }
+                return DispatchOutcome(sent: result.ok, toolResult: result)
+            case let .readTool(kind, argument):
+                guard allowReadTools else {
+                    return DispatchOutcome(sent: true, toolResult: ToolResult(ok: false, summary: "Read tools are disabled in Settings.", data: nil, groundedPoint: nil))
+                }
+                let result = HybridToolkit.runReadTool(kind: kind, argument: argument)
+                return DispatchOutcome(sent: true, toolResult: result)
+            case let .runCmd(cmd):
+                guard let approveCommand else {
+                    return DispatchOutcome(sent: true, toolResult: ToolResult(ok: false, summary: "Command execution requires approval.", data: nil, groundedPoint: nil))
+                }
+                let result = await HybridToolkit.runWriteCommand(cmd, approved: true, approval: approveCommand)
+                return DispatchOutcome(sent: true, toolResult: result)
+            case let .remember(scope, key, value):
+                let bundle = scope.lowercased() == "app" ? context.appBundleId : nil
+                let saved = memoryStore?.remember(scope: scope, key: key, value: value, bundleID: bundle) ?? false
+                return DispatchOutcome(sent: true, toolResult: ToolResult(ok: saved, summary: saved ? "Remembered \(key)" : "Refused to store sensitive value", data: nil, groundedPoint: nil))
+            case let .forget(key):
+                let removed = memoryStore?.forget(key: key) ?? false
+                return DispatchOutcome(sent: true, toolResult: ToolResult(ok: true, summary: removed ? "Forgot \(key)" : "\(key) was not stored", data: nil, groundedPoint: nil))
+            case .checklist:
+                return ok(true)
+            }
+        default: return ok(false)
         }
-        return true
+        return ok(true)
     }
 }

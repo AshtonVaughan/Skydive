@@ -25,7 +25,8 @@ func checkAppSettings() throws {
     let stored = try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any]
     guard store.saveError == nil, reloaded.saveError == nil, reloaded.settings == store.settings,
           permissions?.intValue == 0o600, let stored, Set(stored.keys) == [
-              "mode", "modelSpeed", "cursorSpeed", "keepFocus", "localOnly", "customInstructions"
+              "mode", "modelSpeed", "cursorSpeed", "keepFocus", "localOnly", "customInstructions",
+              "ambientTimelineEnabled", "readOnlyNativeToolsEnabled", "autoSkillDistillationEnabled"
           ], try manager.contentsOfDirectory(atPath: folder.path) == ["settings.json"] else {
         throw AgentError("Settings failed to round-trip privately.")
     }

@@ -15,6 +15,8 @@ USAGE
   mach-bench speech-e   [options] Benchmark E: on-device streaming speech + barge-in
   mach-bench real-apps  [options] Real macOS apps: Safari, Finder, TextEdit, Preview, Calculator (5 tasks)
   mach-bench ux-guard   [options] Takeover fence, overlay isolation, AX co-presence, clarification slot-fill
+  mach-bench skydive-real [opts]  Autonomous real-app suite (6 tasks)
+  mach-bench gauntlet   [options] Tier-4 Insane Hard Gauntlet (7 long-horizon objective tasks)
   mach-bench --help
 
 GRID OPTIONS (grid-a, grid-b)
@@ -371,6 +373,16 @@ case "skydive-real":
     MainActor.assumeIsolated {
         runHeadlessAppTask {
             do { try await runSkydiveRealSuite(ArraySlice(rest)); return 0 }
+            catch {
+                FileHandle.standardError.write(Data("mach-bench: \(error.localizedDescription)\n".utf8))
+                return 1
+            }
+        }
+    }
+case "gauntlet":
+    MainActor.assumeIsolated {
+        runHeadlessAppTask {
+            do { try await GauntletBench.run(ArraySlice(rest)); return 0 }
             catch {
                 FileHandle.standardError.write(Data("mach-bench: \(error.localizedDescription)\n".utf8))
                 return 1

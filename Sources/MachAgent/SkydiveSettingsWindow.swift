@@ -12,6 +12,7 @@ final class SkydiveSettingsWindow: NSWindowController, NSWindowDelegate, NSToolb
         case permissions = "Permissions"
         case controls = "Controls"
         case memory = "Memory"
+        case skills = "Skills"
         case models = "Models"
 
         var identifier: NSToolbarItem.Identifier { .init(rawValue) }
@@ -20,6 +21,7 @@ final class SkydiveSettingsWindow: NSWindowController, NSWindowDelegate, NSToolb
             case .permissions: "hand.raised"
             case .controls: "slider.horizontal.3"
             case .memory: "text.bubble"
+            case .skills: "sparkles"
             case .models: "cpu"
             }
         }
@@ -29,6 +31,7 @@ final class SkydiveSettingsWindow: NSWindowController, NSWindowDelegate, NSToolb
             case .permissions: 422
             case .controls: 506
             case .memory: 358
+            case .skills: 540
             case .models: 312
             }
         }
@@ -38,14 +41,19 @@ final class SkydiveSettingsWindow: NSWindowController, NSWindowDelegate, NSToolb
     private let forceLocalOnly: Bool
     private let store: AppSettingsStore
     private let helper: HoloHelper
+    private let memoryStore: MemoryStore?
+    private let skillEngine: SkillEngine?
     private let resetMemory: @MainActor () async throws -> Void
     private var selected: Pane = .permissions
 
-    init(store: AppSettingsStore, helper: HoloHelper, forceLocalOnly: Bool = false,
+    init(store: AppSettingsStore, helper: HoloHelper, memoryStore: MemoryStore? = nil,
+         skillEngine: SkillEngine? = nil, forceLocalOnly: Bool = false,
          resetMemory: @escaping @MainActor () async throws -> Void) {
         self.forceLocalOnly = forceLocalOnly
         self.store = store
         self.helper = helper
+        self.memoryStore = memoryStore
+        self.skillEngine = skillEngine
         self.resetMemory = resetMemory
         let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 568, height: Pane.permissions.height),
                               styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: true)
@@ -130,8 +138,50 @@ final class SkydiveSettingsWindow: NSWindowController, NSWindowDelegate, NSToolb
         case .permissions: PermissionSettings()
         case .controls: ControlSettings(store: store, forceLocalOnly: forceLocalOnly)
         case .memory: MemorySettings(store: store, reset: resetMemory)
+        case .skills: MemorySkillsSettingsView(viewModel: makeSkillsViewModel())
         case .models: ModelSettings(store: store, helper: helper)
         }
+    }
+
+    private func makeSkillsViewModel() -> MemorySkillsViewModel {
+        let entries = (memoryStore?.standing.allEntries() ?? []).map { entry in
+            SettingsMemoryItem(id: entry.key, scope: SettingsMemoryItem.Scope(rawValue: entry.scope) ?? .rule,
+                               key: entry.key, value: entry.value)
+        }
+        let learned = (skillEngine?.learnedPlaybooks() ?? []).map { book in
+            SettingsSkillItem(id: book.id, name: book.name, summary: book.entrypoints.first ?? "",
+                              successCount: book.successCount, failureCount: book.failureCount)
+        }
+        let callbacks = MemorySkillsSettingsCallbacks(
+            onAddInstruction: { [weak self] item in
+                _ = self?.memoryStore?.remember(scope: item.scope.rawValue, key: item.key, value: item.value)
+            },
+            onDeleteInstruction: { [weak self] key in
+                _ = self?.memoryStore?.forget(key: key)
+            },
+            onDeleteSkill: { [weak self] id in
+                try? self?.skillEngine?.deleteLearned(id: id)
+            },
+            onResetAll: { [weak self] in
+                Task { @MainActor in try? await self?.resetMemory() }
+            },
+            onToggleChanged: { [weak self] toggle, enabled in
+                guard let self else { return }
+                switch toggle {
+                case .ambientTimeline: self.store.settings.ambientTimelineEnabled = enabled
+                case .readOnlyNativeTools: self.store.settings.readOnlyNativeToolsEnabled = enabled
+                case .autoSkillDistillation: self.store.settings.autoSkillDistillationEnabled = enabled
+                }
+            }
+        )
+        return MemorySkillsViewModel(
+            instructions: entries, learnedSkills: learned,
+            builtInSkillCount: BuiltInSkills.all.count,
+            ambientTimelineEnabled: store.settings.ambientTimelineEnabled,
+            readOnlyNativeToolsEnabled: store.settings.readOnlyNativeToolsEnabled,
+            autoSkillDistillationEnabled: store.settings.autoSkillDistillationEnabled,
+            callbacks: callbacks
+        )
     }
 }
 

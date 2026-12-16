@@ -193,6 +193,13 @@ private func run(_ command: String, _ options: ArraySlice<String>) async throws 
         try checkCoherence()
         try await checkSemantics()
         try await checkSkydiveIntegration()
+        try MemoryStoreCheck.run()
+        try SkillEngineCheck.run()
+        try ThreadAndMenuCheck.run()
+        try HybridToolkitCheck.run()
+        try PersistencePolicyCheck.run()
+        try GoalAuditorCheck.run()
+        try await LivingUICheck.run()
     default: throw AgentError("Unknown command or options for \(command). Run mach-agent --help.")
     }
 }

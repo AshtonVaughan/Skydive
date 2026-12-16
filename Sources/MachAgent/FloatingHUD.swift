@@ -43,6 +43,7 @@ private final class FloatingHUD: NSObject, NSApplicationDelegate {
     private let cursor: SkydiveCursorOverlay
     private let hud = SkydiveHUD()
     private let overlay = SkydiveOverlayEngine()
+    private let checklistPopover = LivingChecklistPopover()
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     private let destinations: DestinationHistory
     private let bundled: Bool
@@ -61,7 +62,9 @@ private final class FloatingHUD: NSObject, NSApplicationDelegate {
     private var localOnly: Bool { options.localOnly || preferences.localOnly || mode == .observe }
     private let automaticThinking: Bool
     private var router = AdaptiveRouter()
-    private let conversation = ConversationSession()
+    private let memoryStore = MemoryStore.live()
+    private let skillEngine = SkillEngine()
+    private var conversation: ConversationSession { memoryStore.session }
     private var voiceClassifier = VoiceSteeringClassifier()
     private var gate: NativeInputController?
     private var command: Task<Void, Never>?
@@ -203,10 +206,15 @@ private final class FloatingHUD: NSObject, NSApplicationDelegate {
             feedback("Grant Screen Recording & Accessibility in Settings", holdSeconds: 8)
             showSettings()
         } else if mode == .observe { submit("Observe") }
+        if !preferences.ambientTimelineEnabled { memoryStore.timeline.stop() }
         let windows = hud.panels + [item.button?.window].compactMap { $0 }
-        ScreenCapturePipeline.setOverlayWindowIDs(Set(windows.compactMap { window in
+        var overlayIDs = Set(windows.compactMap { window in
             window.windowNumber > 0 ? CGWindowID(exactly: window.windowNumber) : nil
-        }))
+        })
+        if let popID = CGWindowID(exactly: checklistPopover.windowNumber), checklistPopover.windowNumber > 0 {
+            overlayIDs.insert(popID)
+        }
+        ScreenCapturePipeline.setOverlayWindowIDs(overlayIDs)
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -216,6 +224,8 @@ private final class FloatingHUD: NSObject, NSApplicationDelegate {
         settingsWindow?.close()
         stop()
         folding?.cancel()
+        memoryStore.timeline.stop()
+        checklistPopover.close()
         cursor.close()
         overlay.close()
         hud.close()
@@ -302,6 +312,7 @@ private final class FloatingHUD: NSObject, NSApplicationDelegate {
         preferences = value
         cursor.cursorSpeed = value.cursorSpeed
         helper.setSuspended(mode == .observe)
+        if value.ambientTimelineEnabled { memoryStore.timeline.start() } else { memoryStore.timeline.stop() }
         if changedMode {
             hud.show()
             if mode == .observe {
@@ -316,7 +327,8 @@ private final class FloatingHUD: NSObject, NSApplicationDelegate {
         cancelDemo()
         hud.releaseEditor()
         if settingsWindow == nil {
-            let window = SkydiveSettingsWindow(store: store, helper: helper, forceLocalOnly: options.localOnly) { [weak self] in
+            let window = SkydiveSettingsWindow(store: store, helper: helper, memoryStore: memoryStore,
+                                               skillEngine: skillEngine, forceLocalOnly: options.localOnly) { [weak self] in
                 try await self?.resetMemory()
             }
             window.onClose = { [weak self] in
@@ -348,7 +360,8 @@ private final class FloatingHUD: NSObject, NSApplicationDelegate {
         await active?.value
         try await previous.resetMemory()
         try ExperienceCache.clearStoredRecords()
-        conversation.reset()
+        _ = memoryStore.resetAll()
+        try? skillEngine.resetLearned()
         voiceClassifier.reset()
         if !hud.visible { hud.show() }
         feedback("Memory cleared ✓")
@@ -414,6 +427,7 @@ private final class FloatingHUD: NSObject, NSApplicationDelegate {
         pending = nil
         stopVoice()
         reset()
+        checklistPopover.hide()
         overlay.clearAnnotations()
         cursor.hide()
         hud.releaseEditor()
@@ -645,6 +659,7 @@ private final class FloatingHUD: NSObject, NSApplicationDelegate {
                     else {
                         let refocus = self.preferences.keepFocus && !input.yielded && mode != .observe
                         self.reset()
+                        self.checklistPopover.hide()
                         self.hud.setPhase(self.speech != nil ? .listening : .idle)
                         self.conversation.setActiveOverlays(self.overlay.activeAnnotationIDs())
                         Self.log("finish error=\(isError) status=\(final)")
@@ -746,7 +761,38 @@ private final class FloatingHUD: NSObject, NSApplicationDelegate {
         config.thinkingEscalation = automaticThinking || deep
         config.initialOwner = owner
         config.session = conversation
+        config.memoryStore = memoryStore
+        config.skillEngine = skillEngine
+        config.allowReadTools = preferences.readOnlyNativeToolsEnabled
+        config.autoDistillSkills = preferences.autoSkillDistillationEnabled
         config.overlay = overlay
+        config.onChecklist = { [weak self] list, skillName, recoveryLabel, progress in
+            guard let self, self.gate === input else { return }
+            let items = list.milestones.map { item -> HUDChecklistItem in
+                let state: HUDChecklistItem.State = switch item.status {
+                case .pending: .pending
+                case .active: .active
+                case .done: .done
+                case .failed: .failed
+                }
+                return HUDChecklistItem(id: item.id, title: item.title, state: state)
+            }
+            if items.count <= 1 && skillName == nil && recoveryLabel == nil {
+                self.checklistPopover.hide()
+                return
+            }
+            let telemetry = HUDLiveTelemetry(items: items, activeSkillName: skillName,
+                                             recoveryTierLabel: recoveryLabel, stepProgress: progress)
+            if let anchor = self.hud.panels.first?.frame {
+                self.checklistPopover.update(telemetry, anchoredTo: anchor)
+                if let popID = CGWindowID(exactly: self.checklistPopover.windowNumber), self.checklistPopover.windowNumber > 0 {
+                    var ids = Set(self.hud.panels.compactMap { $0.windowNumber > 0 ? CGWindowID(exactly: $0.windowNumber) : nil })
+                    if let barID = self.item.button?.window?.windowNumber, barID > 0, let id = CGWindowID(exactly: barID) { ids.insert(id) }
+                    ids.insert(popID)
+                    ScreenCapturePipeline.setOverlayWindowIDs(ids)
+                }
+            }
+        }
         if !explicitQuietMs { config.quietMs = 700 }
         if mode == .control { config.maxSteps = 1 }
         config.onPhase = { [weak self] phase in
@@ -768,8 +814,21 @@ private final class FloatingHUD: NSObject, NSApplicationDelegate {
         }
         if mode == .collaborate {
             config.onApproval = { [weak self] action in
-                guard CollaborationReview.requiresConfirmation(action) else { return true }
+                guard CollaborationReview.requiresConfirmation(action) || action.hasPrefix("Running command") || action.contains("/") else { return true }
                 let response = await self?.ask("\(action)\nContinue?", input: input)
+                return ["yes", "continue", "confirm"].contains(response?.lowercased()
+                    .trimmingCharacters(in: .punctuationCharacters) ?? "")
+            }
+        } else if mode == .execute {
+            config.onApproval = { [weak self] action in
+                // Even in Execute mode, mutating shell commands require explicit user confirmation.
+                let isUIAction = ["Clicking ", "Double-clicking ", "Right-clicking ", "Opening ", "Typing", "Pressing ",
+                                  "Dragging ", "Scrolling", "Showing ", "Pointing", "Circling ", "Highlighting ",
+                                  "Recoloring ", "Clearing ", "Tiling ", "Capturing ", "Pasting", "Undoing",
+                                  "Menu: ", "Zooming", "Focusing ", "Opening URL", "Reading ", "Updating ", "Inspecting ",
+                                  "Remembering ", "Forgetting "].contains(where: action.hasPrefix)
+                if isUIAction { return true }
+                let response = await self?.ask("Run command:\n\(action)\nContinue?", input: input)
                 return ["yes", "continue", "confirm"].contains(response?.lowercased()
                     .trimmingCharacters(in: .punctuationCharacters) ?? "")
             }

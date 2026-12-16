@@ -23,6 +23,9 @@ package struct AppSettings: Codable, Equatable, Sendable {
     package var localOnly = false
     package var keepFocus = false
     package var customInstructions = ""
+    package var ambientTimelineEnabled = true
+    package var readOnlyNativeToolsEnabled = true
+    package var autoSkillDistillationEnabled = true
 
     package init() {}
 
@@ -35,6 +38,9 @@ package struct AppSettings: Codable, Equatable, Sendable {
         keepFocus = try values.decodeIfPresent(Bool.self, forKey: .keepFocus) ?? keepFocus
         localOnly = try values.decodeIfPresent(Bool.self, forKey: .localOnly) ?? localOnly
         customInstructions = try values.decodeIfPresent(String.self, forKey: .customInstructions) ?? customInstructions
+        ambientTimelineEnabled = try values.decodeIfPresent(Bool.self, forKey: .ambientTimelineEnabled) ?? ambientTimelineEnabled
+        readOnlyNativeToolsEnabled = try values.decodeIfPresent(Bool.self, forKey: .readOnlyNativeToolsEnabled) ?? readOnlyNativeToolsEnabled
+        autoSkillDistillationEnabled = try values.decodeIfPresent(Bool.self, forKey: .autoSkillDistillationEnabled) ?? autoSkillDistillationEnabled
     }
 }
 

@@ -65,6 +65,45 @@ package struct PostActionVerification: Codable, Sendable {
         case .tile:
             syntheticVerified = true
             outcome = "Window tiled"
+        case .hybrid(let command):
+            switch command {
+            case .zoom:
+                syntheticVerified = true
+                outcome = "Detail region captured"
+            case .listTabs:
+                syntheticVerified = true
+                outcome = "Browser tabs inspected"
+            case .readClipboard:
+                syntheticVerified = true
+                outcome = "Clipboard inspected"
+            case .setClipboard:
+                syntheticVerified = true
+                outcome = "Clipboard updated"
+            case .readTool(let kind, _):
+                syntheticVerified = true
+                outcome = "Read tool \(kind) completed"
+            case .runCmd:
+                syntheticVerified = true
+                outcome = "Command completed"
+            case .remember:
+                syntheticVerified = true
+                outcome = "Saved to standing memory"
+            case .forget:
+                syntheticVerified = true
+                outcome = "Removed from standing memory"
+            case .checklist:
+                syntheticVerified = true
+                outcome = "Updated task checklist"
+            case .menu(let path):
+                syntheticVerified = ax || app || window || modal || delta >= 0.02
+                outcome = syntheticVerified ? "Invoked menu \(path)" : "Menu command had no visible effect"
+            case .focusWindow:
+                syntheticVerified = app || window || focus
+                outcome = syntheticVerified ? "Window focused" : "Target window already frontmost"
+            case .openURL:
+                syntheticVerified = true
+                outcome = "Opened URL"
+            }
         default:
             if case .open(let name) = action {
                 let requested = name.lowercased().hasSuffix(".app") ? String(name.dropLast(4)) : name
@@ -113,11 +152,29 @@ package struct AgentStep: Encodable, Sendable {
     package let verification: PostActionVerification?
     package let outcome: String
     package let stuck: Bool
+    package let recolorMs: Double?
+    package let screenshotPath: String?
+
+    package init(step: Int, app: String, window: String, action: String, intent: String?, tier: String,
+                 model: String?, thinking: Bool, escalation: String?, resolvedLocally: Bool, latencyMs: Double,
+                 ttftMs: Double?, totalMs: Double?, observationMs: Double, waitMs: Double?, elapsedMs: Double,
+                 executed: Bool, beforeIndex: Int, afterIndex: Int?, directives: [String],
+                 verification: PostActionVerification?, outcome: String, stuck: Bool,
+                 recolorMs: Double? = nil, screenshotPath: String? = nil) {
+        self.step = step; self.app = app; self.window = window; self.action = action; self.intent = intent
+        self.tier = tier; self.model = model; self.thinking = thinking; self.escalation = escalation
+        self.resolvedLocally = resolvedLocally; self.latencyMs = latencyMs; self.ttftMs = ttftMs
+        self.totalMs = totalMs; self.observationMs = observationMs; self.waitMs = waitMs; self.elapsedMs = elapsedMs
+        self.executed = executed; self.beforeIndex = beforeIndex; self.afterIndex = afterIndex
+        self.directives = directives; self.verification = verification; self.outcome = outcome; self.stuck = stuck
+        self.recolorMs = recolorMs; self.screenshotPath = screenshotPath
+    }
 }
 
 extension DesktopAction {
     package var safeDescription: String {
         if case .type = self { return "T [redacted]" }
+        if case .hybrid(.setClipboard) = self { return "SET_CLIPBOARD [redacted]" }
         return description
     }
 

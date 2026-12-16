@@ -16,7 +16,7 @@ struct SemanticOptions: Sendable {
     var holoMode = GroundingMode.defaultMode
     var cursorSpeed = CursorSpeed.fast
     var goal: String?
-    var maxSteps = 25
+    var maxSteps = 40
     var quietMs = 1500
     var thinkingEscalation = true
     var reportURL: URL?
@@ -189,7 +189,16 @@ private func writeTelemetry(_ telemetry: some Encodable) {
 func runSemantic(_ options: SemanticOptions) async throws {
     let liveCursor = options.goal != nil && options.execute && options.cursorSpeed != .instant
     let overlay = liveCursor ? SkydiveCursorOverlay(cursorSpeed: options.cursorSpeed) : nil
-    defer { overlay?.close() }
+    let screenOverlay = (options.goal != nil && options.execute) ? SkydiveOverlayEngine() : nil
+    defer {
+        overlay?.close()
+        screenOverlay?.close()
+    }
+    let env = ProcessInfo.processInfo.environment
+    let memoryDir = env["SKYDIVE_MEMORY_DIR"].flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0, isDirectory: true) }
+    let skillsDir = env["SKYDIVE_SKILLS_DIR"].flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0, isDirectory: true) }
+    let memoryStore = memoryDir.map { MemoryStore(directory: $0) } ?? MemoryStore(directory: nil)
+    let skillEngine = SkillEngine(learnedDirectory: skillsDir)
     let input = NativeInputController(overlay: overlay)
     let router = AdaptiveRouter(experienceCache: ExperienceCache(file: options.persist ? ExperienceCache.defaultURL : nil))
     if options.execute { try input.startMonitoring() }
@@ -210,6 +219,17 @@ func runSemantic(_ options: SemanticOptions) async throws {
         if let goal = options.goal {
             do {
                 var configuration = options.configuration
+                configuration.memoryStore = memoryStore
+                configuration.session = memoryStore.session
+                configuration.skillEngine = skillEngine
+                configuration.overlay = screenOverlay
+                if env["SKYDIVE_GAUNTLET"] == "1" {
+                    configuration.onApproval = { command in
+                        let lower = command.lowercased()
+                        let forbidden = ["sudo ", "rm -rf /", "rm -rf ~", "diskutil", "shutdown", "reboot", "mkfs", "dd if="]
+                        return !forbidden.contains(where: lower.contains)
+                    }
+                }
                 configuration.onStatus = { status in output(["event": "status", "message": status]) }
                 let stop = try await CoherentAgentEngine.run(goal: goal, options: configuration,
                     router: router, input: input) { step in writeTelemetry(step) }

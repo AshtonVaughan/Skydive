@@ -35,10 +35,16 @@ package struct CritiqueEvidence: Sendable {
     /// Mutations whose post-action verification showed meaningful change.
     package var meaningfulMutations: Int
     package var activationConfirmed: Bool
+    /// Text returned by read-only tools (file reads, tab lists, clipboard).
+    /// When non-empty, a claim is grounded even without UI mutations.
+    package var toolOutputs: [String]
+    /// Paths confirmed to exist on disk; each path and its file name count as evidence.
+    package var verifiedFiles: [String]
 
     package init(appName: String, windowTitle: String, focusedValue: String? = nil, elementTexts: [String] = [],
                  ocrTexts: [String] = [], extraWords: [String] = [], mutations: Int = 0,
-                 meaningfulMutations: Int = 0, activationConfirmed: Bool = false) {
+                 meaningfulMutations: Int = 0, activationConfirmed: Bool = false,
+                 toolOutputs: [String] = [], verifiedFiles: [String] = []) {
         self.appName = appName
         self.windowTitle = windowTitle
         self.focusedValue = focusedValue
@@ -48,23 +54,32 @@ package struct CritiqueEvidence: Sendable {
         self.mutations = mutations
         self.meaningfulMutations = meaningfulMutations
         self.activationConfirmed = activationConfirmed
+        self.toolOutputs = toolOutputs
+        self.verifiedFiles = verifiedFiles
     }
 
     /// Build from a live snapshot and the session ledger.
-    package init(snapshot s: UniversalAppObserver.Snapshot, ledger: [AgentStep], extraWords: [String] = []) {
+    package init(snapshot s: UniversalAppObserver.Snapshot, ledger: [AgentStep], extraWords: [String] = [],
+                 toolOutputs: [String] = [], verifiedFiles: [String] = []) {
         let attempted = ledger.filter { $0.executed && !$0.action.hasPrefix("WAIT ") }
         self.init(appName: s.appName, windowTitle: s.windowTitle, focusedValue: s.focused?.value,
                   elementTexts: s.elements.filter { !$0.menu }.flatMap { [$0.label, $0.value ?? ""] },
                   ocrTexts: s.ocr.map(\.label), extraWords: extraWords, mutations: attempted.count,
                   meaningfulMutations: attempted.filter { $0.verification?.meaningful == true }.count,
-                  activationConfirmed: attempted.last?.verification?.activationConfirmed == true)
+                  activationConfirmed: attempted.last?.verification?.activationConfirmed == true,
+                  toolOutputs: toolOutputs, verifiedFiles: verifiedFiles)
     }
 
     /// Every visible string, non-empty. The app name only counts once an
     /// activation was actually confirmed, so "Opened Notes" is not proven by
     /// an already-frontmost Notes.
     var visible: [String] {
-        var all = [windowTitle] + elementTexts + ocrTexts + extraWords
+        var all = [windowTitle] + elementTexts + ocrTexts + extraWords + toolOutputs
+        for path in verifiedFiles {
+            all.append(path)
+            all.append((path as NSString).abbreviatingWithTildeInPath)
+            all.append((path as NSString).lastPathComponent)
+        }
         if let focusedValue { all.append(focusedValue) }
         if activationConfirmed || mutations == 0 { all.append(appName) }
         return all.filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
@@ -95,10 +110,11 @@ package enum SelfCritiqueVerifier {
             return .reject("Empty completion claim", "State the observed result, or continue the task.")
         }
         // A direct conversational reply or screen Q&A changes nothing to verify.
-        if evidence.mutations == 0 {
+        // Tool output, when present, is still checked against the claim below.
+        if evidence.mutations == 0 && evidence.toolOutputs.isEmpty {
             return .accept("Conversational reply with no UI mutations")
         }
-        if evidence.meaningfulMutations == 0 && !evidence.activationConfirmed {
+        if evidence.mutations > 0 && evidence.meaningfulMutations == 0 && !evidence.activationConfirmed {
             let verb = sideEffects.first { summary.lowercased().contains($0) }
             let what = verb.map { "Claimed \"\($0)\" but" } ?? "Claimed completion but"
             return .reject("\(what) none of \(evidence.mutations) action(s) produced a verified change",
@@ -116,7 +132,7 @@ package enum SelfCritiqueVerifier {
 
         // 2. Unsaved-document indicator contradicts a "saved" claim.
         let lowerSummary = summary.lowercased()
-        if lowerSummary.contains("saved"), evidence.windowTitle.lowercased().contains("edited") {
+        if lowerSummary.contains("saved"), hasUnsavedIndicator(windowTitle: evidence.windowTitle) {
             return .reject("Claimed saved but the window title still shows unsaved edits",
                            "Press CMD+S and confirm any save sheet, then check the title no longer says Edited.")
         }
@@ -163,6 +179,14 @@ package enum SelfCritiqueVerifier {
     package static func assess(claim: String, snapshot: UniversalAppObserver.Snapshot, ledger: [AgentStep],
                                extraWords: [String] = []) -> CritiqueAssessment {
         assess(claim: claim, evidence: CritiqueEvidence(snapshot: snapshot, ledger: ledger, extraWords: extraWords))
+    }
+
+    /// True when a window title marks a document with unsaved changes:
+    /// "Report — Edited", or a leading dirty dot such as "• Report.txt".
+    package static func hasUnsavedIndicator(windowTitle: String) -> Bool {
+        let title = windowTitle.trimmingCharacters(in: .whitespaces)
+        if title.lowercased().contains("edited") { return true }
+        return title.hasPrefix("•") || title.hasPrefix("●")
     }
 
     // MARK: Parsing

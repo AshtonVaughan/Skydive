@@ -90,6 +90,11 @@ package enum PipelinedBatchPolicy {
         case .element: return "Element IDs expire with their frame"
         case .click, .doubleClick, .rightClick, .scroll, .scrollAt:
             return "Image coordinates expire with their frame"
+        case .hybrid(let command):
+            switch command {
+            case .remember, .forget, .checklist: return nil
+            default: return "Native tool needs a fresh observation"
+            }
         }
     }
 
