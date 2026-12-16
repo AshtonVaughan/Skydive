@@ -125,8 +125,10 @@ package enum ActionModality: String, Codable, Sendable, CaseIterable, Comparable
         case .hybrid(let command):
             switch command {
             case .menu: return .menuOrPalette
-            case .zoom: return .zoomAndHolo
-            case .focusWindow, .openURL, .listTabs, .readClipboard, .setClipboard, .readTool, .runCmd:
+            case .zoom, .watchScreen: return .zoomAndHolo
+            case .focusWindow, .openURL, .listTabs, .readClipboard, .setClipboard, .readTool, .runCmd,
+                 .writeFile, .patchFile, .organizeFiles, .undoOrganize, .webRead, .webSearch,
+                 .analyzeScreen, .mailDraft, .deckBuild, .videoOp, .blenderPy:
                 return .hybridNativeTool
             case .remember, .forget, .checklist: return nil
             }

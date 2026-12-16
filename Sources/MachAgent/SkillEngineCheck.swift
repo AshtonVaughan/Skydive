@@ -16,7 +16,8 @@ package enum SkillEngineCheck {
             "macos-universal", "safari-chrome", "vscode-cursor", "terminal-shell", "finder-files",
             "mail-gmail", "calendar-reminders", "notes-textedit", "spreadsheets", "docs-slides",
             "photoshop", "video-editing", "blender", "figma", "xcode", "preview-pdf", "messaging-chat",
-            "live-teaching-overlays", "cross-app-research", "debugging-recovery"
+            "live-teaching-overlays", "cross-app-research", "debugging-recovery",
+            "website-building", "presentation-design", "file-organization", "video-watching", "screen-analysis"
         ]
         let catalog = engine.allPlaybooks()
         guard catalog.count == expected.count, Set(catalog.map(\.id)) == expected else {
@@ -163,11 +164,11 @@ package enum SkillEngineCheck {
         }
         let remaining = SkillEngine(learnedDirectory: folder)
         guard remaining.learnedPlaybooks().map(\.id) == [distilled.id],
-              remaining.learnedPlaybooks().first?.successCount == 16 else {
+              remaining.learnedPlaybooks().first?.successCount == distilled.successCount + 16 else {
             throw Failure("Selective deletion or concurrent outcome updates failed.")
         }
         try remaining.resetLearned()
-        guard remaining.learnedPlaybooks().isEmpty, SkillEngine(learnedDirectory: folder).allPlaybooks().count == 20 else {
+        guard remaining.learnedPlaybooks().isEmpty, SkillEngine(learnedDirectory: folder).allPlaybooks().count == BuiltInSkills.all.count else {
             throw Failure("Reset failed to preserve only built-ins.")
         }
     }

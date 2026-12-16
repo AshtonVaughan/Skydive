@@ -13,10 +13,25 @@ public enum HybridCommand: Sendable, Equatable, Codable, CustomStringConvertible
     case remember(scope: String, key: String, value: String)
     case forget(key: String)
     case checklist(op: String, id: String, text: String?)
+    case writeFile(path: String, content: String)
+    case patchFile(path: String, target: String, replacement: String)
+    case organizeFiles(directory: String, strategy: String, dryRun: Bool)
+    case undoOrganize
+    case webRead(url: String)
+    case webSearch(query: String)
+    case watchScreen(seconds: Double, frames: Int)
+    case analyzeScreen
+    case mailDraft(to: String, subject: String, body: String)
+    case deckBuild(outputPath: String, theme: String, title: String, slidesSpec: String)
+    case videoOp(op: String, input: String, output: String?, startSec: Double?, durationSec: Double?)
+    case blenderPy(script: String)
 
     public static let hybridVerbs: Set<String> = [
         "MENU", "ZOOM", "FOCUS_WINDOW", "OPEN_URL", "LIST_TABS", "READ_CLIPBOARD",
-        "SET_CLIPBOARD", "READ_TOOL", "RUN_CMD", "REMEMBER", "FORGET", "CHECKLIST"
+        "SET_CLIPBOARD", "READ_TOOL", "RUN_CMD", "REMEMBER", "FORGET", "CHECKLIST",
+        "WRITE_FILE", "PATCH_FILE", "ORGANIZE_FILES", "UNDO_ORGANIZE", "WEB_READ",
+        "WEB_SEARCH", "WATCH_SCREEN", "ANALYZE_SCREEN", "MAIL_DRAFT", "DECK_BUILD",
+        "VIDEO_OP", "BLENDER_PY"
     ]
 
     static let readKinds: Set<String> = [
@@ -25,8 +40,15 @@ public enum HybridCommand: Sendable, Equatable, Codable, CustomStringConvertible
 
     public var isMutating: Bool {
         switch self {
-        case .runCmd, .setClipboard, .menu, .openURL: true
-        case .zoom, .focusWindow, .listTabs, .readClipboard, .readTool, .remember, .forget, .checklist: false
+        case .runCmd, .setClipboard, .menu, .openURL, .writeFile, .patchFile, .undoOrganize, .mailDraft, .deckBuild, .blenderPy:
+            return true
+        case .organizeFiles(_, _, let dryRun):
+            return !dryRun
+        case .videoOp(let op, _, _, _, _):
+            return op.lowercased() != "probe"
+        case .zoom, .focusWindow, .listTabs, .readClipboard, .readTool, .remember, .forget, .checklist,
+             .webRead, .webSearch, .watchScreen, .analyzeScreen:
+            return false
         }
     }
 
@@ -49,6 +71,23 @@ public enum HybridCommand: Sendable, Equatable, Codable, CustomStringConvertible
         case .forget(let key): return "FORGET \(key)"
         case let .checklist(op, id, text):
             return "CHECKLIST \(op) \(id)" + (text.map { " \($0)" } ?? "")
+        case let .writeFile(path, content): return "WRITE_FILE \(path) \(content)"
+        case let .patchFile(path, target, replacement): return "PATCH_FILE \(path) <<< \(target) >>> \(replacement)"
+        case let .organizeFiles(dir, strategy, dryRun): return "ORGANIZE_FILES \(dir) \(strategy) \(dryRun ? "dry-run" : "apply")"
+        case .undoOrganize: return "UNDO_ORGANIZE"
+        case let .webRead(url): return "WEB_READ \(url)"
+        case let .webSearch(query): return "WEB_SEARCH \(query)"
+        case let .watchScreen(sec, frames): return "WATCH_SCREEN \(sec) \(frames)"
+        case .analyzeScreen: return "ANALYZE_SCREEN"
+        case let .mailDraft(to, subject, body): return "MAIL_DRAFT \(to) | \(subject) | \(body)"
+        case let .deckBuild(path, theme, title, spec): return "DECK_BUILD \(path) | \(theme) | \(title) | \(spec)"
+        case let .videoOp(op, input, output, start, dur):
+            var parts = ["VIDEO_OP", op, input]
+            if let output { parts.append(output) }
+            if let start { parts.append(String(start)) }
+            if let dur { parts.append(String(dur)) }
+            return parts.joined(separator: " ")
+        case let .blenderPy(script): return "BLENDER_PY \(script)"
         }
     }
 
@@ -123,6 +162,52 @@ public enum HybridCommand: Sendable, Equatable, Codable, CustomStringConvertible
             }
             guard (op == "add" || op == "fail" || op == "revise"), fields.count >= 4 else { throw invalid }
             return .checklist(op: op, id: id, text: tail(3))
+        case "WRITE_FILE" where fields.count >= 3:
+            return .writeFile(path: String(fields[1]), content: tail(2))
+        case "PATCH_FILE" where fields.count >= 3:
+            let rest = tail(2)
+            guard let oldStart = rest.range(of: "<<<"), let sep = rest.range(of: ">>>", range: oldStart.upperBound..<rest.endIndex) else {
+                throw invalid
+            }
+            let target = String(rest[oldStart.upperBound..<sep.lowerBound]).trimmingCharacters(in: .whitespaces)
+            let replacement = String(rest[sep.upperBound...]).trimmingCharacters(in: .whitespaces)
+            guard !target.isEmpty else { throw invalid }
+            return .patchFile(path: String(fields[1]), target: target, replacement: replacement)
+        case "ORGANIZE_FILES" where fields.count >= 3:
+            let mode = fields.count >= 4 ? String(fields[3]).lowercased() : "apply"
+            guard ["dry-run", "dryrun", "preview", "apply"].contains(mode) else { throw invalid }
+            return .organizeFiles(directory: String(fields[1]), strategy: String(fields[2]), dryRun: mode != "apply")
+        case "UNDO_ORGANIZE" where fields.count == 1:
+            return .undoOrganize
+        case "WEB_READ" where fields.count == 2:
+            let address = String(fields[1])
+            guard validatedURL(address) != nil else { throw invalid }
+            return .webRead(url: address)
+        case "WEB_SEARCH" where fields.count >= 2:
+            return .webSearch(query: tail(1))
+        case "WATCH_SCREEN":
+            let sec = fields.count >= 2 ? (Double(fields[1]) ?? 3.0) : 3.0
+            let frames = fields.count >= 3 ? (Int(fields[2]) ?? 4) : 4
+            return .watchScreen(seconds: min(8.0, max(0.5, sec)), frames: min(6, max(2, frames)))
+        case "ANALYZE_SCREEN" where fields.count == 1:
+            return .analyzeScreen
+        case "MAIL_DRAFT" where fields.count >= 2:
+            let parts = tail(1).components(separatedBy: "|").map { $0.trimmingCharacters(in: .whitespaces) }
+            guard parts.count >= 3, !parts[0].isEmpty, !parts[1].isEmpty else { throw invalid }
+            return .mailDraft(to: parts[0], subject: parts[1], body: parts.dropFirst(2).joined(separator: " | "))
+        case "DECK_BUILD" where fields.count >= 2:
+            let parts = tail(1).components(separatedBy: "|").map { $0.trimmingCharacters(in: .whitespaces) }
+            guard parts.count >= 4, !parts[0].isEmpty, !parts[2].isEmpty else { throw invalid }
+            return .deckBuild(outputPath: parts[0], theme: parts[1], title: parts[2], slidesSpec: parts.dropFirst(3).joined(separator: " | "))
+        case "VIDEO_OP" where fields.count >= 3:
+            let op = String(fields[1]).lowercased()
+            let input = String(fields[2])
+            let output = fields.count >= 4 ? String(fields[3]) : nil
+            let start = fields.count >= 5 ? Double(fields[4]) : nil
+            let dur = fields.count >= 6 ? Double(fields[5]) : nil
+            return .videoOp(op: op, input: input, output: output, startSec: start, durationSec: dur)
+        case "BLENDER_PY" where fields.count >= 2:
+            return .blenderPy(script: tail(1))
         default: throw invalid
         }
     }

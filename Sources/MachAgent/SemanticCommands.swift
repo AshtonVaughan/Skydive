@@ -223,7 +223,7 @@ func runSemantic(_ options: SemanticOptions) async throws {
                 configuration.session = memoryStore.session
                 configuration.skillEngine = skillEngine
                 configuration.overlay = screenOverlay
-                if env["SKYDIVE_GAUNTLET"] == "1" {
+                if env["SKYDIVE_GAUNTLET"] == "1" || env["SKYDIVE_REALWORLD"] == "1" {
                     configuration.onApproval = { command in
                         let lower = command.lowercased()
                         let forbidden = ["sudo ", "rm -rf /", "rm -rf ~", "diskutil", "shutdown", "reboot", "mkfs", "dd if="]

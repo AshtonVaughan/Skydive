@@ -44,6 +44,7 @@ private final class FloatingHUD: NSObject, NSApplicationDelegate {
     private let hud = SkydiveHUD()
     private let overlay = SkydiveOverlayEngine()
     private let checklistPopover = LivingChecklistPopover()
+    private let voiceReply = VoiceReplyEngine()
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     private let destinations: DestinationHistory
     private let bundled: Bool
@@ -225,6 +226,7 @@ private final class FloatingHUD: NSObject, NSApplicationDelegate {
         stop()
         folding?.cancel()
         memoryStore.timeline.stop()
+        voiceReply.bargeInStop()
         checklistPopover.close()
         cursor.close()
         overlay.close()
@@ -419,6 +421,7 @@ private final class FloatingHUD: NSObject, NSApplicationDelegate {
 
     @objc private func stop() {
         let wasActive = gate != nil || speech != nil || demo != nil
+        voiceReply.bargeInStop()
         gate?.abort()
         cancelDemo()
         command?.cancel()
@@ -428,6 +431,7 @@ private final class FloatingHUD: NSObject, NSApplicationDelegate {
         stopVoice()
         reset()
         checklistPopover.hide()
+        hud.setLiveBadge(nil)
         overlay.clearAnnotations()
         cursor.hide()
         hud.releaseEditor()
@@ -515,6 +519,9 @@ private final class FloatingHUD: NSObject, NSApplicationDelegate {
                 try await token.start(onPartial: { [weak self, weak token] words in
                     Task { @MainActor in
                         guard let self, let token, self.speech === token, self.gate?.yielded != true else { return }
+                        if !words.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            self.voiceReply.bargeInStop()
+                        }
                         if let partialIntent = self.voiceClassifier.classifyPartial(words, expectingClarification: self.pending != nil) {
                             switch partialIntent {
                             case .hardStop:
@@ -570,6 +577,7 @@ private final class FloatingHUD: NSObject, NSApplicationDelegate {
 
     private func submit(_ raw: String) {
         let initialText = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        voiceReply.bargeInStop()
         let verb = initialText.lowercased().trimmingCharacters(in: .punctuationCharacters)
         guard !initialText.isEmpty, !resettingMemory, demo == nil else { return }
         if ["stop", "cancel", "abort"].contains(verb) { stop(); return }
@@ -660,9 +668,13 @@ private final class FloatingHUD: NSObject, NSApplicationDelegate {
                         let refocus = self.preferences.keepFocus && !input.yielded && mode != .observe
                         self.reset()
                         self.checklistPopover.hide()
+                        self.hud.setLiveBadge(nil)
                         self.hud.setPhase(self.speech != nil ? .listening : .idle)
                         self.conversation.setActiveOverlays(self.overlay.activeAnnotationIDs())
                         Self.log("finish error=\(isError) status=\(final)")
+                        if !isError && self.speech != nil && !final.isEmpty {
+                            self.voiceReply.speak(final)
+                        }
                         if !isError && final.count > 42 {
                             self.overlay.displayCard(id: "reply", text: final, at: self.cardOrigin(), width: 420)
                             self.conversation.setActiveOverlays(self.overlay.activeAnnotationIDs())
@@ -768,6 +780,7 @@ private final class FloatingHUD: NSObject, NSApplicationDelegate {
         config.overlay = overlay
         config.onChecklist = { [weak self] list, skillName, recoveryLabel, progress in
             guard let self, self.gate === input else { return }
+            self.hud.setLiveBadge(skillName.map { "⚡ \($0)" })
             let items = list.milestones.map { item -> HUDChecklistItem in
                 let state: HUDChecklistItem.State = switch item.status {
                 case .pending: .pending
@@ -853,6 +866,7 @@ private final class FloatingHUD: NSObject, NSApplicationDelegate {
         let (stream, answer) = AsyncStream<String>.makeStream(bufferingPolicy: .bufferingNewest(1))
         pending = answer
         overlay.askQuestion(id: "question", text: question, at: cardOrigin())
+        if speech != nil { voiceReply.speak(question) }
         feedback(speech == nil ? "Your answer" : "Listening")
         if speech == nil { hud.expand() }
         defer {

@@ -68,15 +68,26 @@ private struct GuideMark {
         layer.shadowRadius = 3
         layer.shadowOffset = CGSize(width: 0, height: -1)
         guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
-        let draw = CABasicAnimation(keyPath: kind == .head ? "opacity" : "strokeEnd")
-        draw.duration = kind == .head ? 0.09 : 0.25
+        // The stroke draws in over 220 ms like a pen; the head fades in as
+        // the pen arrives so the tip never appears ahead of its shaft.
+        let draw: CAAnimation
         if kind == .head {
-            draw.beginTime = CACurrentMediaTime() + 0.18
-            draw.fillMode = .backwards
+            let fade = CABasicAnimation(keyPath: "opacity")
+            fade.fromValue = 0
+            fade.toValue = 1
+            fade.duration = 0.1
+            fade.beginTime = CACurrentMediaTime() + 0.14
+            fade.fillMode = .backwards
+            fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            draw = fade
+        } else {
+            let stroke = CABasicAnimation(keyPath: "strokeEnd")
+            stroke.fromValue = 0
+            stroke.toValue = 1
+            stroke.duration = 0.22
+            stroke.timingFunction = OverlayCard.springOut
+            draw = stroke
         }
-        draw.fromValue = 0
-        draw.toValue = 1
-        draw.timingFunction = CAMediaTimingFunction(name: .easeOut)
         layer.add(draw, forKey: "reveal")
     }
 
@@ -353,6 +364,7 @@ public final class SkydiveOverlayEngine: NSObject {
 
         let view: OverlayCard
         let raise: Bool
+        var entering = false
         if let existing = scene[id]?.card, existing.window === sheet, existing.style == style {
             view = existing
             raise = root.subviews.last !== view
@@ -362,6 +374,7 @@ public final class SkydiveOverlayEngine: NSObject {
             view = OverlayCard(style: style)
             root.addSubview(view)
             raise = false
+            entering = true
         }
         let safe = safeArea(in: sheet)
         let limit = min(max(width, 96), safe.width)
@@ -375,7 +388,64 @@ public final class SkydiveOverlayEngine: NSObject {
         place(item, in: sheet)
         store(item)
         sheet.show(true)
+        if entering { view.animateEntrance() }
         item.dismiss?.show(true, bringToFront: raise)
+    }
+
+    /// Styles that read as free-floating panels. Badges and steps sit on
+    /// their target by design, and labels belong to a highlighted region.
+    private static func avoidsCollisions(_ style: OverlayCard.Style) -> Bool {
+        switch style {
+        case .card, .text, .question, .progress: true
+        case .prompt, .step, .badge, .label: false
+        }
+    }
+
+    /// Breathing room kept between neighbouring cards and the display edge.
+    public static let cardSpacing: CGFloat = 14
+
+    /// Find the origin closest to `requested` whose frame clears every
+    /// existing card by `cardSpacing` and stays inside `screenBounds`.
+    /// Candidates nudge below, beside, then above each blocking card; the
+    /// clamped request is returned unchanged when nothing collides or no
+    /// clear spot exists. Coordinates may be in any consistent space with
+    /// y increasing upward (AppKit) — "below" means smaller y.
+    public static func resolvedCardOrigin(requested: CGPoint, size: CGSize, existingFrames: [CGRect],
+                                          screenBounds: CGRect) -> CGPoint {
+        let gap = cardSpacing
+        func clamp(_ point: CGPoint) -> CGPoint {
+            CGPoint(x: max(screenBounds.minX, min(point.x.rounded(), screenBounds.maxX - size.width)),
+                    y: max(screenBounds.minY, min(point.y.rounded(), screenBounds.maxY - size.height)))
+        }
+        let obstacles = existingFrames.filter { !$0.isNull && !$0.isEmpty && !$0.isInfinite }
+        func clear(_ origin: CGPoint) -> Bool {
+            // A tolerance below one point keeps exact-gap neighbours legal
+            // after rounding.
+            let frame = CGRect(origin: origin, size: size).insetBy(dx: -(gap - 0.5), dy: -(gap - 0.5))
+            return !obstacles.contains { $0.intersects(frame) }
+        }
+        let start = clamp(requested)
+        guard !clear(start) else { return start }
+
+        // Preference order breaks distance ties: below, right, left, above.
+        var candidates: [(CGPoint, CGFloat)] = []
+        for frame in obstacles {
+            candidates.append((CGPoint(x: requested.x, y: frame.minY - gap - size.height), 0))
+            candidates.append((CGPoint(x: frame.maxX + gap, y: requested.y), 1))
+            candidates.append((CGPoint(x: frame.minX - gap - size.width, y: requested.y), 2))
+            candidates.append((CGPoint(x: requested.x, y: frame.maxY + gap), 3))
+            // Corner-aligned variants escape a row or column of cards.
+            candidates.append((CGPoint(x: frame.minX, y: frame.minY - gap - size.height), 4))
+            candidates.append((CGPoint(x: frame.maxX + gap, y: frame.maxY - size.height), 5))
+        }
+        var best: (origin: CGPoint, score: CGFloat)?
+        for (point, rank) in candidates {
+            let origin = clamp(point)
+            guard clear(origin) else { continue }
+            let score = hypot(origin.x - requested.x, origin.y - requested.y) + rank * 0.25
+            if best.map({ score < $0.score }) ?? true { best = (origin, score) }
+        }
+        return best?.origin ?? start
     }
 
     private func place(_ item: Annotation, in sheet: NSWindow) {
@@ -399,6 +469,17 @@ public final class SkydiveOverlayEngine: NSObject {
             origin = choices.first { !CGRect(origin: $0, size: size).intersects(rect) } ?? choices[0]
         } else if view.style == .badge {
             origin = CGPoint(x: local.x - size.width / 2, y: local.y - size.height / 2)
+        } else if Self.avoidsCollisions(view.style) {
+            // Only older cards are obstacles, so a newer card never pushes an
+            // earlier one around when that card's text later updates.
+            let older = order.firstIndex(of: item.id).map { order[..<$0] } ?? order[...]
+            let frames = older.compactMap { id -> CGRect? in
+                guard let other = scene[id]?.card, other !== view, other.window === sheet,
+                      Self.avoidsCollisions(other.style) else { return nil }
+                return other.frame
+            }
+            origin = Self.resolvedCardOrigin(requested: origin, size: size, existingFrames: frames,
+                                             screenBounds: safe)
         }
         view.setFrameOrigin(clamped(origin, size: size, in: safe))
         if let panel = item.dismiss {

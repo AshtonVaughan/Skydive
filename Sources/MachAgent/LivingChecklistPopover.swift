@@ -154,7 +154,13 @@ package final class LivingChecklistPopover {
     private let card: ChecklistCard
     private var telemetry = HUDLiveTelemetry()
     private var hideGeneration = 0
+    private var morphingUntil: CFTimeInterval = 0
     package private(set) var placedBelow = false
+
+    /// 180 ms entrance and a short height morph, both on the capsule's settle curve.
+    package static let entranceDuration: TimeInterval = 0.18
+    package static let entranceGlide: CGFloat = 6
+    package static let morphDuration: TimeInterval = 0.24
 
     package init() {
         panel = ChecklistPanel(size: CGSize(width: LivingChecklistLayout.width, height: 60))
@@ -189,30 +195,68 @@ package final class LivingChecklistPopover {
         let area = screen?.visibleFrame ?? capsuleFrame.insetBy(dx: -4096, dy: -4096)
         let placement = LivingChecklistLayout.anchoredFrame(cardSize: size, capsuleFrame: capsuleFrame, visibleFrame: area)
         placedBelow = placement.placedBelow
-        if panel.frame != placement.frame { panel.setFrame(placement.frame, display: true) }
-
-        guard !panel.isVisible || panel.alphaValue < 1 else { return }
-        let appearing = !panel.isVisible
         let reduce = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        let appearing = !panel.isVisible
+        move(to: placement.frame, morph: !appearing && !reduce)
+
+        guard appearing || panel.alphaValue < 1 else { return }
         if appearing { panel.alphaValue = reduce ? 1 : 0 }
         panel.orderFrontRegardless()
         if appearing { ScreenCapturePipeline.overlayWindowsDidChange() }
-        guard !reduce else { panel.alphaValue = 1; return }
+        guard !reduce else {
+            panel.alphaValue = 1
+            card.layer?.removeAnimation(forKey: "glide")
+            return
+        }
+        if appearing {
+            // Glide away from the capsule: up when above it, down when below.
+            let glide = CABasicAnimation(keyPath: "transform.translation.y")
+            glide.fromValue = placedBelow ? Self.entranceGlide : -Self.entranceGlide
+            glide.toValue = 0
+            glide.duration = Self.entranceDuration
+            glide.timingFunction = HUDMotion.settle()
+            card.layer?.add(glide, forKey: "glide")
+        }
         NSAnimationContext.runAnimationGroup { context in
-            context.duration = 0.16
-            context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            context.duration = Self.entranceDuration
+            context.timingFunction = HUDMotion.settle()
             panel.animator().alphaValue = 1
+        }
+    }
+
+    /// Height changes while visible morph smoothly; position-only changes
+    /// track the capsule immediately unless a morph is already in flight,
+    /// in which case the morph is retargeted rather than fought.
+    private func move(to target: CGRect, morph: Bool) {
+        let now = CACurrentMediaTime()
+        let resized = abs(panel.frame.height - target.height) > 0.5 || abs(panel.frame.width - target.width) > 0.5
+        let inFlight = now < morphingUntil
+        guard morph, resized || inFlight else {
+            morphingUntil = 0
+            if panel.frame != target { panel.setFrame(target, display: true) }
+            return
+        }
+        guard panel.frame != target else { return }
+        let duration = resized ? Self.morphDuration : max(0.06, morphingUntil - now)
+        morphingUntil = now + duration
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = duration
+            context.timingFunction = HUDMotion.settle()
+            context.allowsImplicitAnimation = true
+            panel.animator().setFrame(target, display: true)
         }
     }
 
     package func hide(animated: Bool = true) {
         guard panel.isVisible else { return }
+        morphingUntil = 0
         hideGeneration &+= 1
         let generation = hideGeneration
         let finish = { [weak self] in
             guard let self, self.hideGeneration == generation else { return }
             self.panel.orderOut(nil)
             self.panel.alphaValue = 1
+            self.card.layer?.removeAnimation(forKey: "glide")
             self.card.stopPulses()
             ScreenCapturePipeline.overlayWindowsDidChange()
         }
@@ -483,6 +527,7 @@ private final class ChecklistRow: NSView {
     private let icon = NSImageView()
     private let title = NSTextField(labelWithString: "")
     private var state: HUDChecklistItem.State?
+    private var itemID: String?
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -498,7 +543,12 @@ private final class ChecklistRow: NSView {
 
     func configure(_ item: HUDChecklistItem) {
         title.stringValue = item.title
-        guard item.state != state else { return }
+        let sameItem = itemID == item.id
+        itemID = item.id
+        guard item.state != state || !sameItem else { return }
+        // Only a step seen unfinished in this row earns the celebration, so
+        // scrolling the row window or reappearing never replays it.
+        let celebrate = sameItem && item.state == .done && state != nil && state != .done
         state = item.state
         let (symbol, color): (String, NSColor) = switch item.state {
         case .done: ("checkmark.circle.fill", .systemGreen)
@@ -516,7 +566,34 @@ private final class ChecklistRow: NSView {
         case .pending: .tertiaryLabelColor
         }
         icon.layer?.removeAnimation(forKey: "pulse")
+        icon.layer?.removeAnimation(forKey: "pop")
         if item.state == .active { startPulse() }
+        if celebrate { pop() }
+    }
+
+    /// A quick overshoot around the icon's center, then a soft settle.
+    private func pop() {
+        guard let layer = icon.layer, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
+        let c = CGPoint(x: icon.bounds.midX, y: icon.bounds.midY)
+        func scaled(_ k: CGFloat) -> NSValue {
+            var t = CATransform3DMakeTranslation(c.x, c.y, 0)
+            t = CATransform3DScale(t, k, k, 1)
+            t = CATransform3DTranslate(t, -c.x, -c.y, 0)
+            return NSValue(caTransform3D: t)
+        }
+        let pop = CAKeyframeAnimation(keyPath: "transform")
+        pop.values = [scaled(0.7), scaled(1.3), scaled(0.94), scaled(1)]
+        pop.keyTimes = [0, 0.38, 0.72, 1]
+        pop.timingFunctions = [HUDMotion.settle(), CAMediaTimingFunction(name: .easeInEaseOut),
+                               HUDMotion.settle()]
+        pop.duration = 0.38
+        layer.add(pop, forKey: "pop")
+        let glow = CABasicAnimation(keyPath: "opacity")
+        glow.fromValue = 0.45
+        glow.toValue = 1
+        glow.duration = 0.2
+        title.wantsLayer = true
+        title.layer?.add(glow, forKey: "pop")
     }
 
     private func startPulse() {
@@ -534,7 +611,9 @@ private final class ChecklistRow: NSView {
 
     func stopPulse() {
         icon.layer?.removeAnimation(forKey: "pulse")
+        icon.layer?.removeAnimation(forKey: "pop")
         state = nil
+        itemID = nil
     }
 
     override func layout() {

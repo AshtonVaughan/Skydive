@@ -76,6 +76,39 @@ final class OverlayCard: NSView {
         needsDisplay = true
     }
 
+    /// Spring-out curve shared by the entrance and leader draw-in so cards
+    /// and arrows settle with the same feel.
+    static var springOut: CAMediaTimingFunction { CAMediaTimingFunction(controlPoints: 0.16, 1, 0.3, 1) }
+
+    /// Grow in from 94% and fade up over 180 ms. Only presentation state is
+    /// animated, so the model frame, opacity and backing store stay final and
+    /// a recolor during the entrance costs nothing extra. Instant under
+    /// Reduce Motion.
+    func animateEntrance() {
+        guard let layer, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
+              bounds.width > 0, bounds.height > 0 else { return }
+        // AppKit owns the backing layer's anchor point (bottom-left), so
+        // scale about the center with an explicit transform instead.
+        let cx = bounds.width / 2, cy = bounds.height / 2
+        var start = CATransform3DMakeTranslation(cx, cy, 0)
+        start = CATransform3DScale(start, 0.94, 0.94, 1)
+        start = CATransform3DTranslate(start, -cx, -cy, 0)
+        let curve = Self.springOut
+        let scale = CABasicAnimation(keyPath: "transform")
+        scale.fromValue = NSValue(caTransform3D: start)
+        scale.toValue = NSValue(caTransform3D: CATransform3DIdentity)
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = 0
+        fade.toValue = 1
+        let group = CAAnimationGroup()
+        group.animations = [scale, fade]
+        group.duration = 0.18
+        group.timingFunction = curve
+        group.fillMode = .backwards
+        group.isRemovedOnCompletion = true
+        layer.add(group, forKey: "entrance")
+    }
+
     func update(text: String, width: CGFloat, height: CGFloat, fraction: Double, duration: TimeInterval) {
         reveal?.cancel()
         let visible = layout.characterRange(forGlyphRange: NSRange(location: 0, length: glyphLimit),

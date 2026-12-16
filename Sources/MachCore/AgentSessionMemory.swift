@@ -103,6 +103,42 @@ package struct PostActionVerification: Codable, Sendable {
             case .openURL:
                 syntheticVerified = true
                 outcome = "Opened URL"
+            case .writeFile(let path, _):
+                syntheticVerified = true
+                outcome = "Wrote \(path)"
+            case .patchFile(let path, _, _):
+                syntheticVerified = true
+                outcome = "Patched \(path)"
+            case .organizeFiles:
+                syntheticVerified = true
+                outcome = "Organized files"
+            case .undoOrganize:
+                syntheticVerified = true
+                outcome = "Reverted file organization"
+            case .webRead:
+                syntheticVerified = true
+                outcome = "Read webpage"
+            case .webSearch:
+                syntheticVerified = true
+                outcome = "Searched web"
+            case .watchScreen:
+                syntheticVerified = true
+                outcome = "Watched screen storyboard"
+            case .analyzeScreen:
+                syntheticVerified = true
+                outcome = "Analyzed screen"
+            case .mailDraft:
+                syntheticVerified = true
+                outcome = "Opened Mail draft for review"
+            case .deckBuild(let path, _, _, _):
+                syntheticVerified = true
+                outcome = "Built presentation at \(path)"
+            case .videoOp(let op, _, _, _, _):
+                syntheticVerified = true
+                outcome = "Video \(op) completed"
+            case .blenderPy:
+                syntheticVerified = true
+                outcome = "Blender script executed"
             }
         default:
             if case .open(let name) = action {
@@ -175,6 +211,9 @@ extension DesktopAction {
     package var safeDescription: String {
         if case .type = self { return "T [redacted]" }
         if case .hybrid(.setClipboard) = self { return "SET_CLIPBOARD [redacted]" }
+        if case .hybrid(.writeFile(let path, _)) = self { return "WRITE_FILE \(path) [redacted]" }
+        if case .hybrid(.patchFile(let path, _, _)) = self { return "PATCH_FILE \(path) [redacted]" }
+        if case .hybrid(.mailDraft(let to, let subject, _)) = self { return "MAIL_DRAFT \(to) | \(subject) | [redacted]" }
         return description
     }
 

@@ -130,7 +130,9 @@ public enum DesktopAction: Sendable, Equatable, Codable, CustomStringConvertible
     ]
 
     public static func parse(_ line: String) throws -> DesktopAction {
-        guard line.utf8.count <= 4096,
+        let isFilePayload = line.hasPrefix("WRITE_FILE ") || line.hasPrefix("PATCH_FILE ") ||
+            line.hasPrefix("DECK_BUILD ") || line.hasPrefix("BLENDER_PY ")
+        guard line.utf8.count <= (isFilePayload ? 32_768 : 4096),
               line.rangeOfCharacter(from: .controlCharacters.union(.newlines)) == nil
         else { throw CloudError.invalidAction }
         // Drop exactly the command and separator. Spaces in the payload may
@@ -216,7 +218,7 @@ package enum PlanningModel: String, Codable, Sendable {
     package var thinkingEnabled: Bool { self != .flash }
     fileprivate var tokenLimit: Int {
         switch self {
-        case .flash: 1024
+        case .flash: 4096
         case .thinking: 8192
         }
     }
@@ -371,7 +373,7 @@ package struct ActionDecoder {
             if !planning { result.append(.done) }
             ended = true
         }
-        guard pending.utf8.count <= 4096 else { throw CloudError.invalidStream }
+        guard pending.utf8.count <= 32_768 else { throw CloudError.invalidStream }
         return result
     }
 
@@ -813,9 +815,20 @@ public struct DeepSeekCloudBrain: Sendable {
         Use app names only, never paths or URLs. Layouts are \(DesktopAction.tileLayouts.joined(separator: ", ")).
         MENU File > Export > PDF… invokes an application menu bar item directly without fragile clicks.
         ZOOM x y w h [target] captures a 2x high-resolution detail crop (and locates target if named).
-        OPEN_URL https://... opens a web URL directly. LIST_TABS returns open Safari/Chrome tab URLs.
+        OPEN_URL https://... opens an http/https web URL directly (never file:// — to preview a local HTML file in Safari, use RUN_CMD open -a Safari /path/to/file.html). LIST_TABS returns open Safari/Chrome tab URLs.
         READ_CLIPBOARD reads non-sensitive clipboard text. SET_CLIPBOARD text sets clipboard text losslessly.
         READ_TOOL kind arg inspects read-only system state (kinds: ls, read_file, git_status, git_diff, finder_selection, mdfind).
+        WRITE_FILE path content atomically writes a UTF-8 file (use \n for newlines — 20x faster than TextEdit Save As for HTML/CSS/JS/Markdown/code!).
+        PATCH_FILE path <<< old >>> new atomically replaces exact text in a file.
+        ORGANIZE_FILES dir by-type|by-date [dry-run|apply] organizes messy folders in 1 step with undo; UNDO_ORGANIZE reverts it.
+        WEB_READ https://... extracts clean readable page text/headings/links in <300ms (faster than blind scrolling!).
+        WEB_SEARCH query searches the web and returns top titles/URLs/snippets.
+        WATCH_SCREEN [seconds] [frames] samples a multi-frame storyboard from playing video/animation on screen so you can watch it.
+        ANALYZE_SCREEN returns an instant full multi-window + readout + OCR digest of what is on screen.
+        MAIL_DRAFT to@addr | Subject | Body opens a real pre-filled Mail draft for user review (never sends without approval).
+        DECK_BUILD path.html | dark|light|editorial|midnight | Title | Heading::b1;b2::note ;; Heading2::b1;b2::note builds a complete Keynote-grade interactive HTML5 presentation deck in 1 step (with <section class="slide">, keyboard ArrowLeft/ArrowRight nav, speaker notes, and @media print CSS — prefer DECK_BUILD over writing slide HTML by hand!).
+        VIDEO_OP probe|trim|extract_audio|thumbnail input [output] [startSec] [durationSec] inspects or edits video non-destructively.
+        BLENDER_PY script runs or stages a Blender Python script cleanly.
         RUN_CMD command runs a mutating shell command only when necessary and approved.
         E id clicks an enabled current AX element by integer ID. Prefer E or MENU over raw coordinates.
         \(coordinates)

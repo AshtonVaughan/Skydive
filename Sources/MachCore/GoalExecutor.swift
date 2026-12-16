@@ -359,6 +359,88 @@ extension GoalObservation {
                 return DispatchOutcome(sent: true, toolResult: ToolResult(ok: true, summary: removed ? "Forgot \(key)" : "\(key) was not stored", data: nil, groundedPoint: nil))
             case .checklist:
                 return ok(true)
+            case let .writeFile(path, content):
+                let result = await FileAndWebTools.writeFile(
+                    path: path, content: content, approved: approveCommand != nil,
+                    approval: approveCommand ?? { _ in false }
+                )
+                return DispatchOutcome(sent: true, toolResult: result)
+            case let .patchFile(path, target, replacement):
+                let result = await FileAndWebTools.patchFile(
+                    path: path, target: target, replacement: replacement,
+                    approved: approveCommand != nil, approval: approveCommand ?? { _ in false }
+                )
+                return DispatchOutcome(sent: true, toolResult: result)
+            case let .organizeFiles(directory, strategy, dryRun):
+                let result = await FileAndWebTools.organizeFiles(
+                    directory: directory, strategy: strategy, dryRun: dryRun,
+                    approved: dryRun || approveCommand != nil, approval: approveCommand ?? { _ in false }
+                )
+                return DispatchOutcome(sent: true, toolResult: result)
+            case .undoOrganize:
+                let result = FileAndWebTools.undoLastOrganize()
+                return DispatchOutcome(sent: true, toolResult: result)
+            case let .webRead(url):
+                let result = await FileAndWebTools.webRead(urlString: url)
+                return DispatchOutcome(sent: true, toolResult: result)
+            case let .webSearch(query):
+                let result = await FileAndWebTools.webSearch(query: query)
+                return DispatchOutcome(sent: true, toolResult: result)
+            case let .watchScreen(seconds, frames):
+                let board = try await TemporalScreenWatcher.watchScreen(
+                    durationSeconds: seconds, frameCount: frames, context: context
+                )
+                let crop = DeepSeekCloudBrain.Crop(jpeg: board.contactSheetJPEG, pixelRect: CGRect(x: 0, y: 0, width: 1280, height: 720))
+                let result = ToolResult(ok: true, summary: board.summary, data: nil, zoomCrop: crop, groundedPoint: nil)
+                return DispatchOutcome(sent: true, toolResult: result)
+            case .analyzeScreen:
+                let extra = (try? verificationWords()) ?? []
+                let digest = TemporalScreenWatcher.analyzeScreenDigest(snapshot: snapshot, extraOCR: extra)
+                let result = ToolResult(ok: true, summary: "Analyzed screen.", data: digest, groundedPoint: nil)
+                return DispatchOutcome(sent: true, toolResult: result)
+            case let .mailDraft(to, subject, body):
+                let result = await MainActor.run {
+                    CreativeMediaTools.draftEmail(to: to, subject: subject, body: body, attachmentPath: nil)
+                }
+                return DispatchOutcome(sent: true, toolResult: result)
+            case let .deckBuild(outputPath, theme, title, slidesSpec):
+                let parsedSlides: [(heading: String, bullets: [String], note: String?)] = slidesSpec
+                    .components(separatedBy: ";;")
+                    .compactMap { raw in
+                        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !trimmed.isEmpty else { return nil }
+                        let parts = trimmed.components(separatedBy: "::")
+                        let heading = parts.first?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "Slide"
+                        let bullets = (parts.count > 1 ? parts[1] : "")
+                            .components(separatedBy: ";")
+                            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                            .filter { !$0.isEmpty }
+                        let note = parts.count > 2 ? parts[2].trimmingCharacters(in: .whitespacesAndNewlines) : nil
+                        return (heading: heading, bullets: bullets, note: note)
+                    }
+                let result = await CreativeMediaTools.buildPresentationHTML(
+                    title: title, slides: parsedSlides, theme: theme, outputPath: outputPath,
+                    approved: approveCommand != nil, approval: approveCommand ?? { _ in false }
+                )
+                return DispatchOutcome(sent: true, toolResult: result)
+            case let .videoOp(op, input, output, startSec, durationSec):
+                let result: ToolResult
+                if op.lowercased() == "probe" {
+                    result = CreativeMediaTools.videoProbe(path: input)
+                } else {
+                    result = await CreativeMediaTools.videoOperate(
+                        op: op, inputPath: input, outputPath: output,
+                        startSec: startSec, durationSec: durationSec,
+                        approved: approveCommand != nil, approval: approveCommand ?? { _ in false }
+                    )
+                }
+                return DispatchOutcome(sent: true, toolResult: result)
+            case let .blenderPy(script):
+                let result = await CreativeMediaTools.blenderScriptHelper(
+                    scriptBody: script, blendFilePath: nil,
+                    approved: approveCommand != nil, approval: approveCommand ?? { _ in false }
+                )
+                return DispatchOutcome(sent: true, toolResult: result)
             }
         default: return ok(false)
         }

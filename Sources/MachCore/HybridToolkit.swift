@@ -9,7 +9,7 @@ package struct ToolResult: Codable, Sendable {
     package let summary: String
     package let data: String?
     // Infer the native crop type from the observation that consumes the same pixels.
-    package fileprivate(set) var zoomCrop = Optional<GoalObservation>.none?.crop
+    package var zoomCrop = Optional<GoalObservation>.none?.crop
     package let groundedPoint: CGPoint?
 
     fileprivate static func failure(_ summary: String) -> Self {
@@ -188,11 +188,10 @@ package enum HybridToolkit {
             guard ["key", "token", "secret", "pwd"].contains(where: lower.contains) else { return false }
             // Look on either side of the label. Cross line breaks for wrapped
             // assignments, without treating unrelated lines of source as a token.
-            let label = #"(?:key|token|secret|pwd)"#
+            let label = #"\b(?:key|token|secret|pwd)\b"#
             let gap = #"(?:.{0,128}|[\s:="'-]{0,128})"#
-            let token = #"\S{41}"#
             let opaque = #"[a-z0-9._+/=-]{41}"#
-            let nearby = "\(label)\(gap)\(token)|\(token)\(gap)\(label)"
+            let nearby = "\(label)\(gap)\(opaque)|\(opaque)\(gap)\(label)"
             let multiline = "(?s:\(label).{0,128}\(opaque)|\(opaque).{0,128}\(label))"
             return lower.range(of: nearby + "|" + multiline, options: .regularExpression) != nil
         }

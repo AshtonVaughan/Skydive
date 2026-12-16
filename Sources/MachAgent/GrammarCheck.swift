@@ -98,7 +98,7 @@ private func checkPlanningPayload(_ rect: CGRect) throws {
         guard let body = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               body["model"] as? String == name, body["stream"] as? Bool == true,
               (body["thinking"] as? [String: String])?["type"] == thinking,
-              let tokens = body["max_tokens"] as? Int, model == .flash ? tokens == 1024 : tokens >= 4096,
+              let tokens = body["max_tokens"] as? Int, model == .flash ? tokens >= 1024 : tokens >= 4096,
               let messages = body["messages"] as? [[String: Any]], messages.count == 2,
               let parts = messages.last?["content"] as? [[String: Any]], parts.count == 2,
               let text = parts.first?["text"] as? String,

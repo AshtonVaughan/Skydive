@@ -54,7 +54,7 @@ package enum SkillDistiller {
         }
     }
 
-    private struct Selection: Decodable {
+    private struct Selection: Decodable, Sendable {
         let keep: [Int]
         let checks: [Int]
         let intents: [Int]
@@ -69,10 +69,28 @@ package enum SkillDistiller {
         }
     }
 
-    private struct Step {
+    private struct Step: Sendable {
         let instruction: String
         let proof: String
-        var isEntry: Bool { instruction.hasPrefix("K ") || instruction.hasPrefix("MENU ") }
+
+        var isEdit: Bool {
+            instruction.contains("{value}") || instruction.hasPrefix("Drag ") ||
+                ["K CMD+V", "K CMD+X", "K DELETE", "K BACKSPACE"].contains(instruction)
+        }
+
+        var isInspection: Bool {
+            instruction == "LIST_TABS" || instruction.hasPrefix("READ_TOOL ") ||
+                instruction.hasPrefix("Scroll ") || instruction.hasPrefix("ZOOM ")
+        }
+
+        func pairsWith(_ next: Step) -> Bool {
+            if instruction.hasPrefix("OPEN ") { return next.instruction == "K CMD+N" }
+            if instruction.contains("{value}") {
+                return next.instruction == "K RETURN" || next.instruction == "K ENTER"
+            }
+            return (instruction.hasPrefix("K ") || instruction.hasPrefix("Select ")) &&
+                next.instruction.hasPrefix("Enter {value}")
+        }
 
         // Even a valid menu title can include a recent document or a custom preset.
         var cloudPattern: String {
@@ -84,7 +102,7 @@ package enum SkillDistiller {
 
     /// The privacy boundary. Raw objectives, outcomes, control IDs, clipboard contents and
     /// coordinates are never retained. Only app identifiers and validated menu paths are variable.
-    private struct Trace {
+    private struct Trace: Sendable {
         let apps: [String]
         let bundles: [String]
         let keywords: [String]
@@ -106,10 +124,11 @@ package enum SkillDistiller {
                 name.utf8.count <= 80 && clean(name) &&
                     name.wholeMatch(of: #/[\p{L}\p{N}][\p{L}\p{N} .+()&_-]*/#) != nil
             })
-            apps = names
+            // The session supplies both lists from sets. Keep repeat runs on the same record.
+            apps = names.sorted()
             bundles = unique(input.bundleIDs.filter { id in
                 id.utf8.count <= 160 && clean(id) && id.wholeMatch(of: #/[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+/#) != nil
-            })
+            }).sorted()
             // Select terms from a fixed vocabulary instead of copying arbitrary objective tokens.
             var objective = input.objective.lowercased()
             for value in typed where value.count >= 3 {
@@ -119,11 +138,13 @@ package enum SkillDistiller {
             keywords = Array(vocabulary.lazy.filter { goal.contains(" \($0) ") && clean($0) }.prefix(8))
 
             var verified = [Step]()
+            var sheetStart: Int?
             var tip: String? = input.hadRecovery
                 ? "A prior attempt stalled. Check for a modal or focus change and switch routes before retrying." : nil
             for (action, outcome) in zip(input.actions, input.outcomes) {
                 guard let pattern = instruction(action, apps: names, clean: clean) else { continue }
-                guard let proof = evidence(outcome) else {
+                let result = outcome.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                guard let proof = evidence(result) else {
                     if pattern.hasPrefix("K ") {
                         tip = "A shortcut lacked confirmation. Check keyboard focus and the enabled menu command before retrying."
                     } else {
@@ -131,10 +152,64 @@ package enum SkillDistiller {
                     }
                     continue
                 }
+                // Only a confirmed cancellation can discard a branch. A failed ESC or
+                // undo must never erase the last successful edit.
+                switch pattern {
+                case "K ESC", "K ESCAPE":
+                    if let sheetStart {
+                        verified.removeSubrange(sheetStart...)
+                    } else {
+                        while verified.last?.instruction == "K CMD+A" { verified.removeLast() }
+                    }
+                    sheetStart = nil
+                    continue
+                case "UNDO", "K CMD+Z", "K COMMAND+Z":
+                    if verified.last?.isEdit == true, sheetStart != verified.indices.last { verified.removeLast() }
+                    continue
+                default: break
+                }
+                if result == "modal appeared" {
+                    sheetStart = verified.count
+                } else if pattern == "K RETURN" || pattern == "K ENTER" || pattern.hasPrefix("OPEN ") ||
+                    result == "window changed" || result == "application changed" {
+                    sheetStart = nil
+                }
                 verified.append(Step(instruction: pattern, proof: proof))
             }
-            steps = verified
+            steps = Self.deduplicated(verified)
             recoveryTip = tip
+        }
+
+        private static func deduplicated(_ verified: [Step]) -> [Step] {
+            var path = [Step]()
+            for step in verified {
+                if path.last?.instruction == step.instruction { path.removeLast() }
+                path.append(step)
+            }
+            return path
+        }
+
+        // Group only after selection so the router sees individual, scrubbed operations.
+        // Keep field navigation with its input. Dropping TAB between two values would
+        // turn two distinct fields into one repeated placeholder.
+        private static func forwardPath(_ selected: [Step]) -> [Step] {
+            var path = selected
+            while path.count > 6 {
+                let middle = path.indices.dropFirst().dropLast()
+                if let i = middle.first(where: { path[$0].isInspection }) {
+                    path.remove(at: i)
+                } else if let i = path.indices.dropLast().first(where: { path[$0].pairsWith(path[$0 + 1]) }) {
+                    let instruction = path[i].instruction + " → " + path[i + 1].instruction
+                    path[i] = Step(instruction: instruction, proof: path[i + 1].proof)
+                    path.remove(at: i + 1)
+                } else {
+                    let index = middle.first { !path[$0].isEdit && !path[$0].instruction.hasPrefix("MENU ") } ??
+                        middle.first { !path[$0].isEdit } ?? 1
+                    path.remove(at: index)
+                }
+                path = deduplicated(path)
+            }
+            return path
         }
 
         var prompt: String {
@@ -156,14 +231,14 @@ package enum SkillDistiller {
         }
 
         func playbook(_ selection: Selection? = nil) -> SkillPlaybook {
-            let selected = selection?.keep.map { steps[$0] } ?? steps
+            let kept = selection.map { Self.deduplicated($0.keep.map { steps[$0] }) } ?? steps
+            let selected = Self.forwardPath(kept)
             let terms = selection?.intents.map { keywords[$0] } ?? keywords
-            let checks = selection?.checks.map { steps[$0].proof } ?? steps.suffix(3).map(\.proof)
+            let checks = selection?.checks.map { steps[$0].proof } ?? selected.suffix(3).map(\.proof)
             let instructions = selected.map(\.instruction)
             let identity = (bundles + apps + keywords + steps.map(\.instruction)).joined(separator: "\n")
             let digest = SHA256.hash(data: Data(identity.utf8)).prefix(10).map { String(format: "%02x", $0) }.joined()
             let title = (apps.prefix(2) + terms.prefix(3)).joined(separator: " · ")
-            let entries = unique(selected.filter(\.isEntry).map(\.instruction))
             var pitfalls = ["Recheck focus and replace placeholders from the current request. Confirm approval before submission."]
             if let recoveryTip { pitfalls.append(recoveryTip) }
             let start = "Confirm the intended foreground window and selection."
@@ -171,9 +246,9 @@ package enum SkillDistiller {
             return SkillPlaybook(
                 id: "learned-" + digest, name: title.isEmpty ? "Verified workflow" : title,
                 category: "learned", bundleIDs: bundles, appNames: apps, intentKeywords: unique(terms),
-                entrypoints: entries.isEmpty ? [start] : Array(entries.prefix(4)),
-                recipes: [instructions.isEmpty ? start : instructions.joined(separator: " → ")],
-                pitfalls: pitfalls, verificationSignals: unique(checks + [finish])
+                entrypoints: [start], recipes: instructions,
+                pitfalls: pitfalls, verificationSignals: unique(checks + [finish]),
+                successCount: selected.isEmpty ? 0 : 1
             )
         }
     }
@@ -189,9 +264,9 @@ package enum SkillDistiller {
     ])
 
     /// Convert verified outcomes to finite labels. A redraw or dispatch alone proves nothing.
-    private static func evidence(_ raw: String) -> String? {
-        let value = raw.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
-        guard value.firstMatch(of: #/n['’]t\b|\b(no|not|never|cannot|unable|unsuccessful|fail(ed)?|failure|error|blocked|refused|unconfirmed|unverified|unchanged|timeout|timed out|cancelled|stale|pending|false|unknown|missing|only)\b/#) == nil
+    private static func evidence(_ value: String) -> String? {
+        guard value.firstMatch(of: #/\b(suppressed|subcontext updated|window updated|skipped|aborted|reverted|undone|rolled back|no[- ]op)\b/#) == nil,
+              value.firstMatch(of: #/n['’]t\b|\b(no|not|never|cannot|unable|unsuccessful|fail(ed)?|failure|error|blocked|refused|unconfirmed|unverified|unchanged|timeout|timed out|cancell?ed|stale|pending|false|unknown|missing|only)\b/#) == nil
         else { return nil }
         if value == "application is frontmost" || value == "application changed" { return "Check the frontmost app." }
         if value == "modal appeared" { return "Confirm the expected sheet is open." }
@@ -199,7 +274,14 @@ package enum SkillDistiller {
         if value.hasPrefix("focused value changed") || value.hasPrefix("entered text visible") || value == "control value verified" {
             return "Read back the focused field."
         }
-        if value == "window changed" || value == "window tiled" { return "Check the active window and layout." }
+        if ["window changed", "window tiled", "window focused", "window raised."].contains(value) {
+            return "Check the active window and layout."
+        }
+        if value.hasPrefix("invoked menu ") { return "Check the effect of the menu command." }
+        if value == "inspection completed." || value == "browser tabs inspected" ||
+            value.wholeMatch(of: #/found \d+ browser tabs\./#) != nil {
+            return "Verify the requested item in the results."
+        }
         if ["overlay displayed", "overlay recolored", "overlays cleared"].contains(value) {
             return "Verify the current overlays and target bounds."
         }
@@ -224,7 +306,6 @@ package enum SkillDistiller {
             return "MENU " + parts.joined(separator: " > ")
         case "OPEN_URL": return "OPEN_URL {url}"
         case "LIST_TABS": return "LIST_TABS"
-        case "READ_TOOL": return "READ_TOOL {source}"
         default: break
         }
 
@@ -239,7 +320,7 @@ package enum SkillDistiller {
         case .drag: return "Drag {source} to {destination}"
         case .scroll, .scrollAt: return "Scroll to {target}"
         case .pasteClipboard: return "Confirm clipboard and destination before pasting {value}"
-        case .undo: return "Verify the last edit before UNDO"
+        case .undo: return "UNDO"
         case .screenshot: return "Capture the requested region"
         case .card, .arrow, .circle, .highlight, .recolor, .clearOverlay: return "\(command) at the current target without clicking"
         case .hybrid(let cmd):
@@ -249,6 +330,7 @@ package enum SkillDistiller {
             case .focusWindow: return "FOCUS_WINDOW {app} {window}"
             case .openURL: return "OPEN_URL {url}"
             case .listTabs: return "LIST_TABS"
+            case .readTool("finder_selection", _): return "READ_TOOL finder_selection"
             case .readTool(let kind, _): return "READ_TOOL \(kind) {path}"
             default: return nil
             }

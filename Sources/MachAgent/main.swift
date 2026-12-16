@@ -200,6 +200,14 @@ private func run(_ command: String, _ options: ArraySlice<String>) async throws 
         try PersistencePolicyCheck.run()
         try GoalAuditorCheck.run()
         try await LivingUICheck.run()
+        try await FastPipelineCheck.run()
+        try await FileAndWebToolsCheck.run()
+        try await CreativeMediaCheck.run()
+        try SuperSkillsCheck.run()
+        try await SmoothCursorCheck.run()
+        try await SmoothHUDCheck.run()
+        try await VoiceAndOverlayCheck.run()
+        try RealWorldSuiteCheck.run()
     default: throw AgentError("Unknown command or options for \(command). Run mach-agent --help.")
     }
 }

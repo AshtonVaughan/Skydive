@@ -15,6 +15,7 @@ final class GoalObservation {
     var snapshot: UniversalAppObserver.Snapshot { tree.snapshot }
     private let changes = GoalChanges()
     private let selection: String?
+    private let ownsStream: Bool
     var focusHandle: AXUIElement? { tree.focus?.handle }
 
     private static func selectionOf(_ node: UniversalAppObserver.Node?) -> String? {
@@ -50,7 +51,7 @@ final class GoalObservation {
     }
 
     private init(context: DesktopContext, tree: UniversalAppObserver.Result, words: [TrackedObject],
-                 capture: SemanticCapture, crop: DeepSeekCloudBrain.Crop) {
+                 capture: SemanticCapture, crop: DeepSeekCloudBrain.Crop, ownsStream: Bool = true) {
         self.context = context
         self.selection = Self.selectionOf(tree.focus)
         self.controls = tree.controls
@@ -58,6 +59,7 @@ final class GoalObservation {
         self.capture = capture
         self.crop = crop
         self.tree = tree
+        self.ownsStream = ownsStream
     }
 
     func visualDeltaPct(from before: GoalObservation) -> Double {
@@ -104,15 +106,24 @@ final class GoalObservation {
         var errorDescription: String? { "The focused window does not match --window-title." }
     }
 
-    static func open(windowTitle: String?, observer: UniversalAppObserver = UniversalAppObserver()) async throws -> GoalObservation {
+    static func open(windowTitle: String?, observer: UniversalAppObserver = UniversalAppObserver(),
+                     capturePool: FastCapturePool? = nil) async throws -> GoalObservation {
         try Task.checkCancellation()
         let context = try DesktopStateEngine.frontmostOrDesktop()
         if let windowTitle, windowTitle.isEmpty || context.windowID == 0 ||
             !context.title.localizedCaseInsensitiveContains(windowTitle) { throw TitleMismatch() }
-        // Overlap discovery with the first SCK frame. A windowless app can
-        // still expose its menu bar and accept application-level shortcuts.
+        // Overlap discovery with the warm pooled (or freshly opened) SCK frame.
         async let tree = UniversalAppObserver.discover(context)
-        let source = try await openCapture(context)
+        let source: SemanticCapture
+        let ownsStream: Bool
+        if let capturePool {
+            let acquired = try await capturePool.acquire(context: context, fps: 60)
+            source = SemanticCapture(stream: acquired.stream, frame: acquired.frame)
+            ownsStream = false
+        } else {
+            source = try await openCapture(context)
+            ownsStream = true
+        }
         do {
             let discovery = try await tree
             try Task.checkCancellation()
@@ -127,14 +138,15 @@ final class GoalObservation {
             let details = try observer.summarize(discovery, context: context, words: words,
                                                   fingerprint: ObservationImage.fingerprint(frame))
             let scene = GoalObservation(context: context, tree: details, words: words,
-                                         capture: SemanticCapture(stream: source.stream, frame: frame), crop: crop)
+                                         capture: SemanticCapture(stream: source.stream, frame: frame), crop: crop,
+                                         ownsStream: ownsStream)
             try Task.checkCancellation()
             await scene.changes.listen(pid: context.appPID)
             try Task.checkCancellation()
             guard try DesktopStateEngine.frontmostOrDesktop() == context else { throw DesktopStateEngine.Failure.staleWindow }
             return scene
         } catch {
-            await source.stream.stop()
+            if ownsStream { await source.stream.stop() }
             throw error
         }
     }
@@ -263,14 +275,16 @@ final class GoalObservation {
 
     func close() async {
         changes.stop()
-        await capture.stream.stop()
+        if ownsStream { await capture.stream.stop() }
     }
 
     deinit {
         if !changes.closed {
             changes.stop()
-            let stream = capture.stream
-            Task { await stream.stop() }
+            if ownsStream {
+                let stream = capture.stream
+                Task { await stream.stop() }
+            }
         }
     }
 }

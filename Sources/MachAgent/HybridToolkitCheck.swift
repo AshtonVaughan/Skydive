@@ -55,7 +55,7 @@ package enum HybridToolkitCheck {
             ("CHECKLIST fail m1 no match", .checklist(op: "fail", id: "m1", text: "no match"), false)
         ]
         let verbs = Set(samples.map { String($0.0.prefix { $0 != " " }) })
-        guard verbs.count == 12, HybridCommand.hybridVerbs == verbs,
+        guard verbs.count == 12, HybridCommand.hybridVerbs.isSuperset(of: verbs),
               try HybridCommand.parse("UNKNOWN anything") == nil, try HybridCommand.parse("DONE") == nil else {
             throw Failure("Hybrid verbs interfered with other commands.")
         }

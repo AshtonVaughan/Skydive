@@ -20,6 +20,169 @@ enum HUDPhase: Equatable, Sendable {
     }
 }
 
+/// Colors are sRGB components so the values stay plain data that any
+/// isolation domain can read and checks can compare.
+package struct HUDOrbPalette: Sendable, Equatable {
+    package var light: SIMD3<Double>
+    package var depth: SIMD3<Double>
+    package var haloOpacity: Double
+    /// Seconds per silhouette turn; zero keeps the contour still.
+    package var rotationPeriod: Double
+
+    @MainActor
+    fileprivate func color(_ rgb: SIMD3<Double>, alpha: CGFloat = 1) -> NSColor {
+        NSColor(srgbRed: CGFloat(rgb.x), green: CGFloat(rgb.y), blue: CGFloat(rgb.z), alpha: alpha)
+    }
+}
+
+extension HUDPhase {
+    /// Pearl glass at rest, teal while listening, violet while thinking,
+    /// electric blue while acting and warm amber while paused.
+    var palette: HUDOrbPalette {
+        switch self {
+        case .idle:
+            HUDOrbPalette(light: [0.88, 0.94, 0.98], depth: [0.60, 0.72, 0.84], haloOpacity: 0.32, rotationPeriod: 0)
+        case .listening:
+            HUDOrbPalette(light: [0.20, 0.95, 0.90], depth: [0.00, 0.60, 0.76], haloOpacity: 0.78, rotationPeriod: 23)
+        case .thinking:
+            HUDOrbPalette(light: [0.70, 0.56, 1.00], depth: [0.33, 0.22, 0.92], haloOpacity: 0.86, rotationPeriod: 9)
+        case .acting:
+            HUDOrbPalette(light: [0.16, 0.82, 1.00], depth: [0.03, 0.37, 1.00], haloOpacity: 1, rotationPeriod: 15)
+        case .paused:
+            HUDOrbPalette(light: [1.00, 0.73, 0.23], depth: [0.96, 0.48, 0.09], haloOpacity: 0.38, rotationPeriod: 0)
+        }
+    }
+
+    var spokenName: String {
+        switch self {
+        case .idle: "Ready"
+        case .listening: "Listening"
+        case .thinking: "Thinking"
+        case .acting: "Working"
+        case .paused: "Paused"
+        }
+    }
+}
+
+/// Shared motion language: a fast departure that settles without a snap.
+package enum HUDMotion {
+    package static let controlPoints: (Float, Float, Float, Float) = (0.22, 1.0, 0.36, 1.0)
+    package static let morphDuration: TimeInterval = 0.32
+    package static let crossfadeDuration: TimeInterval = 0.34
+    package static let fadeDuration: TimeInterval = 0.22
+
+    package static func settle() -> CAMediaTimingFunction {
+        let p = controlPoints
+        return CAMediaTimingFunction(controlPoints: p.0, p.1, p.2, p.3)
+    }
+
+    @MainActor
+    package static var reduceMotion: Bool { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
+}
+
+/// The last submitted prompts, newest last, with shell-style recall. The
+/// unsent draft is kept aside while browsing and returned past the newest entry.
+package struct PromptHistory: Sendable, Equatable {
+    package static let defaultCapacity = 30
+    package let capacity: Int
+    package private(set) var entries: [String] = []
+    private var cursor: Int?
+    private var draft: String?
+
+    package init(capacity: Int = defaultCapacity) {
+        self.capacity = max(1, capacity)
+    }
+
+    package var isBrowsing: Bool { cursor != nil }
+
+    package mutating func record(_ prompt: String) {
+        endBrowsing()
+        let text = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
+        if entries.last != text { entries.append(text) }
+        if entries.count > capacity { entries.removeFirst(entries.count - capacity) }
+    }
+
+    /// One step older. `current` is saved as the draft on the first step.
+    /// Returns nil when there is nothing older to show.
+    package mutating func previous(current: String) -> String? {
+        guard !entries.isEmpty else { return nil }
+        let index: Int
+        if let cursor {
+            guard cursor > 0 else { return nil }
+            index = cursor - 1
+        } else {
+            draft = current
+            index = entries.count - 1
+        }
+        cursor = index
+        return entries[index]
+    }
+
+    /// One step newer; past the newest entry the saved draft comes back.
+    /// Returns nil when not browsing.
+    package mutating func next() -> String? {
+        guard let cursor else { return nil }
+        if cursor + 1 < entries.count {
+            self.cursor = cursor + 1
+            return entries[cursor + 1]
+        }
+        let restored = draft ?? ""
+        endBrowsing()
+        return restored
+    }
+
+    package mutating func endBrowsing() {
+        cursor = nil
+        draft = nil
+    }
+}
+
+/// Exponential moving average for microphone RMS. Rises quickly so speech
+/// onsets feel immediate and falls gently so the orb breathes, not flickers.
+package struct AudioLevelSmoother: Sendable, Equatable {
+    package let attack: Float
+    package let release: Float
+    package private(set) var value: Float = 0
+
+    package init(attack: Float = 0.55, release: Float = 0.16) {
+        self.attack = min(1, max(0.01, attack))
+        self.release = min(1, max(0.01, release))
+    }
+
+    @discardableResult
+    package mutating func feed(_ sample: Float) -> Float {
+        let x = sample.isFinite ? min(1, max(0, sample)) : 0
+        value += (x - value) * (x > value ? attack : release)
+        if x == 0 && value < 0.001 { value = 0 }
+        value = min(1, max(0, value))
+        return value
+    }
+
+    package mutating func reset() { value = 0 }
+}
+
+/// Short, single-line telemetry such as `⚡ Blender` or `142 ms`.
+package enum HUDLiveBadge {
+    package static let maxLength = 18
+
+    package static func format(_ text: String?) -> String? {
+        guard let text else { return nil }
+        let words = text.split(whereSeparator: { $0.isWhitespace || $0.isNewline })
+        guard !words.isEmpty else { return nil }
+        let line = words.joined(separator: " ")
+        guard line.count > maxLength else { return line }
+        return String(line.prefix(maxLength - 1)).trimmingCharacters(in: .whitespaces) + "…"
+    }
+
+    package static func latency(milliseconds: Double) -> String? {
+        guard milliseconds.isFinite, milliseconds >= 0 else { return nil }
+        if milliseconds >= 10_000 { return String(format: "%.0f s", milliseconds / 1000) }
+        if milliseconds >= 1000 { return String(format: "%.1f s", milliseconds / 1000) }
+        return "\(Int(milliseconds.rounded())) ms"
+    }
+}
+
 @MainActor
 private func withoutLayerActions(_ changes: () -> Void) {
     CATransaction.begin()
@@ -233,14 +396,33 @@ private final class HUDGlass: NSView {
             let change = CABasicAnimation(keyPath: "opacity")
             change.fromValue = start
             change.toValue = opacity
-            change.duration = 0.18
-            change.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            change.duration = HUDMotion.fadeDuration
+            change.timingFunction = HUDMotion.settle()
             layer.add(change, forKey: "opacity")
         }
         withoutLayerActions {
             fade(sheen, to: (dark ? 0.42 : 0.68) + (hovered ? 0.22 : 0))
             fade(rim, to: focused ? 0.94 : hovered ? 0.34 : 0)
         }
+    }
+
+    /// A brief brightening of the top light, layered over whatever the
+    /// hover and focus states are doing, to acknowledge Return.
+    func pressSheen() {
+        guard !HUDMotion.reduceMotion else { return }
+        let flash = CABasicAnimation(keyPath: "opacity")
+        flash.isAdditive = true
+        flash.fromValue = 0.45
+        flash.toValue = 0
+        flash.duration = 0.3
+        flash.timingFunction = HUDMotion.settle()
+        sheen.add(flash, forKey: "press")
+        let dip = CAKeyframeAnimation(keyPath: "opacity")
+        dip.isAdditive = true
+        dip.values = [0, 0.5, 0]
+        dip.keyTimes = [0, 0.25, 1]
+        dip.duration = 0.3
+        rim.add(dip, forKey: "press")
     }
 
     override func layout() {
@@ -278,6 +460,7 @@ private final class VoiceOrb: NSButton {
     private let bars = (0..<4).map { _ in CALayer() }
     private var phase: HUDPhase = .idle
     private var reduced = false
+    private var turnPeriod: Double = 0
 
     init() {
         super.init(frame: NSRect(x: 0, y: 0, width: Self.diameter, height: Self.diameter))
@@ -358,35 +541,35 @@ private final class VoiceOrb: NSButton {
     func show(_ next: HUDPhase, animated: Bool) {
         let reduce = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         guard phase != next || reduced != reduce else { return }
-        let blend = animated && !reduce && phase != .idle && next != .idle
+        let blend = animated && !reduce
         phase = next
         reduced = reduce
         let paused = next == .paused
         let listening = next == .listening
         let acting = next == .acting
-        let light = paused ? NSColor(srgbRed: 1, green: 0.73, blue: 0.23, alpha: 1)
-                           : NSColor(srgbRed: 0.12, green: 0.88, blue: 1, alpha: 1)
-        let depth = paused ? NSColor(srgbRed: 0.96, green: 0.48, blue: 0.09, alpha: 1)
-                           : NSColor(srgbRed: 0.03, green: acting ? 0.37 : 0.51, blue: 1, alpha: 1)
-        func tint(_ layer: CAGradientLayer, _ colors: [CGColor]) {
-            let previous = layer.presentation()?.colors ?? layer.colors
-            layer.colors = colors
-            layer.removeAnimation(forKey: "colors")
+        let palette = next.palette
+        let light = palette.color(palette.light)
+        let depth = palette.color(palette.depth)
+        func crossfade(_ layer: CALayer, _ key: String, to value: Any) {
+            let previous = layer.presentation()?.value(forKeyPath: key) ?? layer.value(forKeyPath: key)
+            layer.setValue(value, forKeyPath: key)
+            layer.removeAnimation(forKey: key)
             guard blend, let previous else { return }
-            let transition = CABasicAnimation(keyPath: "colors")
+            let transition = CABasicAnimation(keyPath: key)
             transition.fromValue = previous
-            transition.toValue = colors
-            transition.duration = 0.23
-            transition.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-            layer.add(transition, forKey: "colors")
+            transition.toValue = value
+            transition.duration = HUDMotion.crossfadeDuration
+            transition.timingFunction = HUDMotion.settle()
+            layer.add(transition, forKey: key)
         }
         setLevel(0)
         withoutLayerActions {
-            tint(lens, [NSColor.white.withAlphaComponent(0.98).cgColor, light.cgColor, depth.cgColor, light.cgColor])
-            edge.lineWidth = acting ? 4 : 2.5
-            edge.opacity = acting ? 0.95 : 0.65
-            tint(halo, [light.cgColor, light.cgColor, light.withAlphaComponent(0).cgColor])
-            halo.opacity = paused ? 0.38 : acting ? 1 : 0.72
+            crossfade(lens, "colors",
+                      to: [NSColor.white.withAlphaComponent(0.98).cgColor, light.cgColor, depth.cgColor, light.cgColor])
+            crossfade(edge, "lineWidth", to: acting ? 4 : 2.5)
+            crossfade(edge, "opacity", to: acting ? 0.95 : 0.65)
+            crossfade(halo, "colors", to: [light.cgColor, light.cgColor, light.withAlphaComponent(0).cgColor])
+            crossfade(halo, "opacity", to: palette.haloOpacity)
             let symbol = paused ? "pause.fill" : next == .thinking ? "ellipsis" : "cursorarrow"
             glyph.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?
                 .withSymbolConfiguration(.init(pointSize: 21, weight: .bold))
@@ -406,15 +589,29 @@ private final class VoiceOrb: NSButton {
                 }
             }
             lens.removeAnimation(forKey: "breathe")
+            turnPeriod = 0
             return
         }
-        if scallop.animation(forKey: "turn") == nil {
+        let period = palette.rotationPeriod > 0 ? palette.rotationPeriod : 23
+        if scallop.animation(forKey: "turn") == nil || turnPeriod != period {
+            // Continue from the visible angle so a tempo change never jumps.
+            let t = scallop.presentation()?.affineTransform() ?? scallop.affineTransform()
+            let angle = atan2(t.b, t.a)
+            withoutLayerActions {
+                for shape in [scallop, edge] {
+                    shape.setAffineTransform(CGAffineTransform(rotationAngle: angle))
+                    shape.removeAnimation(forKey: "turn")
+                }
+            }
             let turn = CABasicAnimation(keyPath: "transform.rotation.z")
             turn.byValue = 2 * Double.pi
-            turn.duration = 23
+            turn.duration = period
             turn.repeatCount = .infinity
             scallop.add(turn, forKey: "turn")
             edge.add(turn, forKey: "turn")
+            turnPeriod = period
+        }
+        if lens.animation(forKey: "breathe") == nil {
             oscillate(lens, "transform.scale", 0.972, 1.026, duration: 1.32, key: "breathe")
         }
         if next == .thinking {
@@ -484,6 +681,7 @@ final class SkydiveHUD: NSObject, NSTextFieldDelegate, NSWindowDelegate {
     private let stop = StopDisk()
     private let miniStop = StopDisk()
     private let status = NSTextField(labelWithString: "")
+    private let liveChip = NSTextField(labelWithString: "")
     private let pearl = VoiceOrb()
     private var position: CGFloat = 0.5
     private var display: NSScreen?
@@ -494,6 +692,11 @@ final class SkydiveHUD: NSObject, NSTextFieldDelegate, NSWindowDelegate {
     private var width = HUDSpring(276)
     private var stackOffset = HUDSpring(48)
     private var badgeWidth: CGFloat = 110
+    private var badgeSpan = HUDSpring(110)
+    private var history = PromptHistory()
+    private var recalling = false
+    private var smoother = AudioLevelSmoother()
+    private(set) var liveBadge: String?
     private var displayLink: CADisplayLink?
     private var lastFrame: CFTimeInterval = 0
     private var sampleTime: CFTimeInterval = 0
@@ -560,11 +763,21 @@ final class SkydiveHUD: NSObject, NSTextFieldDelegate, NSWindowDelegate {
         status.lineBreakMode = .byTruncatingTail
         status.maximumNumberOfLines = 1
         status.usesSingleLineMode = true
+        liveChip.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .semibold)
+        liveChip.alignment = .center
+        liveChip.textColor = .secondaryLabelColor
+        liveChip.lineBreakMode = .byTruncatingTail
+        liveChip.maximumNumberOfLines = 1
+        liveChip.wantsLayer = true
+        liveChip.layer?.cornerRadius = 8
+        liveChip.layer?.borderWidth = 0.5
+        liveChip.isHidden = true
         field.autoresizingMask = [.width]
         microphone.autoresizingMask = [.minXMargin]
         stop.autoresizingMask = [.minXMargin]
         for item in [field, microphone, stop] { glass.addSubview(item) }
         strip.addSubview(status)
+        strip.addSubview(liveChip)
         strip.addSubview(miniStop)
         NotificationCenter.default.addObserver(self, selector: #selector(displaysChanged),
             name: NSApplication.didChangeScreenParametersNotification, object: nil)
@@ -618,6 +831,7 @@ final class SkydiveHUD: NSObject, NSTextFieldDelegate, NSWindowDelegate {
     func releaseEditor(clearDraft: Bool = false) {
         composer.makeFirstResponder(nil)
         if clearDraft {
+            history.endBrowsing()
             field.stringValue = ""
             arrange(animated: true)
         }
@@ -643,13 +857,27 @@ final class SkydiveHUD: NSObject, NSTextFieldDelegate, NSWindowDelegate {
         arrange(animated: true)
     }
 
-    /// Accept normalized RMS values from the audio producer. An interrupted
-    /// stream releases naturally even if its last sample was a peak.
+    /// Accept normalized RMS values from the audio producer. Samples pass
+    /// through an EMA first; an interrupted stream releases naturally even if
+    /// its last sample was a peak.
     func setAudioLevel(_ rms: Float) {
-        guard visible, phase == .listening, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
-        inputLevel = rms.isFinite ? CGFloat(min(1, max(0, rms))) : 0
+        guard visible, phase == .listening, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
+            smoother.reset()
+            return
+        }
+        inputLevel = CGFloat(smoother.feed(rms))
         sampleTime = CACurrentMediaTime()
         if inputLevel > 0 { startFrames() }
+    }
+
+    /// A small telemetry chip beside the status text while a task runs,
+    /// such as `⚡ Blender` or `142 ms`. Pass nil to remove it.
+    func setLiveBadge(_ text: String?) {
+        let next = HUDLiveBadge.format(text)
+        guard next != liveBadge else { return }
+        liveBadge = next
+        if let next { liveChip.stringValue = next }
+        arrange(animated: true)
     }
 
     func windowDidBecomeKey(_ notification: Notification) {
@@ -666,6 +894,12 @@ final class SkydiveHUD: NSObject, NSTextFieldDelegate, NSWindowDelegate {
     }
 
     func controlTextDidChange(_ obj: Notification) {
+        // Editing a recalled prompt makes it the new draft.
+        if !recalling { history.endBrowsing() }
+        retargetWidth()
+    }
+
+    private func retargetWidth() {
         guard let area = screen?.visibleFrame else { return }
         width.target = requestedWidth(in: area)
         guard width.moving else { return }
@@ -677,14 +911,58 @@ final class SkydiveHUD: NSObject, NSTextFieldDelegate, NSWindowDelegate {
     }
 
     func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
-        guard selector == #selector(NSResponder.insertNewline(_:)) else { return false }
-        let text = textView.string.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return true }
-        releaseEditor()
-        field.stringValue = ""
-        arrange(animated: false)
-        onSubmit?(text)
-        return true
+        switch selector {
+        case #selector(NSResponder.moveUp(_:)):
+            if let recalled = history.previous(current: textView.string) {
+                replaceDraft(recalled, in: textView)
+                return true
+            }
+            // At the oldest entry stay put; with no history keep the default caret move.
+            return history.isBrowsing
+        case #selector(NSResponder.moveDown(_:)):
+            guard let recalled = history.next() else { return false }
+            replaceDraft(recalled, in: textView)
+            return true
+        case #selector(NSResponder.cancelOperation(_:)):
+            // First Escape clears a draft; on an empty field it lets go of
+            // focus. The global double-Escape stop still sees both presses.
+            history.endBrowsing()
+            if textView.string.isEmpty {
+                releaseEditor()
+            } else {
+                replaceDraft("", in: textView)
+            }
+            return true
+        case #selector(NSResponder.insertNewline(_:)):
+            let text = textView.string.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { return true }
+            glass.pressSheen()
+            history.record(text)
+            releaseEditor()
+            field.stringValue = ""
+            arrange(animated: false)
+            onSubmit?(text)
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// Swaps the editor contents as one undoable change and parks the caret
+    /// at the end, the way a launcher's recall feels.
+    private func replaceDraft(_ text: String, in textView: NSTextView) {
+        recalling = true
+        defer { recalling = false }
+        let whole = NSRange(location: 0, length: (textView.string as NSString).length)
+        if textView.shouldChangeText(in: whole, replacementString: text) {
+            textView.replaceCharacters(in: whole, with: text)
+            textView.didChangeText()
+        } else {
+            textView.string = text
+        }
+        textView.setSelectedRange(NSRange(location: (text as NSString).length, length: 0))
+        textView.scrollRangeToVisible(textView.selectedRange())
+        retargetWidth()
     }
 
     func updateFrames() {
@@ -738,9 +1016,10 @@ final class SkydiveHUD: NSObject, NSTextFieldDelegate, NSWindowDelegate {
         let now = link.targetTimestamp
         let dt = now - lastFrame
         lastFrame = now
-        if width.moving || stackOffset.moving {
+        if width.moving || stackOffset.moving || badgeSpan.moving {
             width.advance(dt)
             stackOffset.advance(dt)
+            badgeSpan.advance(dt)
             if let area = screen?.visibleFrame {
                 positionPanels(in: area)
                 updateFrames()
@@ -753,14 +1032,16 @@ final class SkydiveHUD: NSObject, NSTextFieldDelegate, NSWindowDelegate {
             if inputLevel == 0 && level < 0.001 { level = 0 }
             pearl.setLevel(level)
         }
-        if !width.moving && !stackOffset.moving && level == 0 && inputLevel == 0 { stopFrames() }
+        if inputLevel == 0 && level == 0 { smoother.reset() }
+        if !width.moving && !stackOffset.moving && !badgeSpan.moving && level == 0 && inputLevel == 0 { stopFrames() }
     }
 
     private func positionPanels(in area: CGRect) {
         resizing = true
         defer { resizing = false }
         let w = width.value.rounded()
-        let rest = compact ? badgeWidth : min(276, area.width - 24)
+        let pill = badgeSpan.value.rounded()
+        let rest = compact ? pill : min(276, area.width - 24)
         let axis = area.minX + 12 + rest / 2 + position * (area.width - 24 - rest)
         let top = area.maxY - 9
         func place(_ panel: HUDPanel, width: CGFloat, offset: CGFloat, center: CGFloat) {
@@ -774,7 +1055,54 @@ final class SkydiveHUD: NSObject, NSTextFieldDelegate, NSWindowDelegate {
         if !compact { place(composer, width: w, offset: 0, center: center) }
         let y = stackOffset.value.rounded()
         if active { place(orb, width: VoiceOrb.diameter, offset: y, center: axis) }
-        place(badge, width: badgeWidth, offset: y + (active ? VoiceOrb.diameter + 5 : 1), center: axis)
+        place(badge, width: pill, offset: y + (active ? VoiceOrb.diameter + 5 : 1), center: axis)
+        layoutStrip()
+    }
+
+    /// Lays the status pill out against its current, possibly animating, width.
+    private func layoutStrip() {
+        let w = badge.frame.width
+        let chip = liveChipWidth
+        let trailing: CGFloat = active ? 31 : 8
+        withoutLayerActions {
+            status.frame = CGRect(x: active ? 12 : 8, y: 7,
+                                  width: max(1, w - (active ? 12 : 8) - trailing - (chip > 0 ? chip + 6 : 0)),
+                                  height: 17)
+            liveChip.frame = CGRect(x: w - trailing - chip, y: 7, width: max(1, chip), height: 17)
+            miniStop.frame = CGRect(x: w - 29, y: 0, width: 28, height: 31)
+        }
+    }
+
+    private var liveChipWidth: CGFloat {
+        guard active, liveBadge != nil else { return 0 }
+        return min(132, ceil(liveChip.intrinsicContentSize.width) + 14)
+    }
+
+    /// Opacity changes ride the shared settle curve; Reduce Motion lands them instantly.
+    private func fade(_ view: NSView, visible shown: Bool, animated: Bool) {
+        let target: CGFloat = shown ? 1 : 0
+        if !shown && view.isHidden { return }
+        if shown && !view.isHidden && view.alphaValue == 1 { return }
+        guard animated else {
+            view.isHidden = !shown
+            view.alphaValue = 1
+            return
+        }
+        if shown && view.isHidden {
+            view.alphaValue = 0
+            view.isHidden = false
+        }
+        NSAnimationContext.runAnimationGroup({ context in
+            context.duration = HUDMotion.fadeDuration
+            context.timingFunction = HUDMotion.settle()
+            view.animator().alphaValue = target
+        }, completionHandler: { [weak view] in
+            Task { @MainActor in
+                guard let view, !shown, view.alphaValue == 0 else { return }
+                view.isHidden = true
+                view.alphaValue = 1
+            }
+        })
     }
 
     private func arrange(animated: Bool) {
@@ -789,11 +1117,17 @@ final class SkydiveHUD: NSObject, NSTextFieldDelegate, NSWindowDelegate {
         else { width = HUDSpring(w) }
         if animate && orb.isVisible && showOrb { stackOffset.target = y }
         else { stackOffset = HUDSpring(y) }
+        let chipRoom = liveChipWidth > 0 ? liveChipWidth + 6 : 0
+        badgeWidth = min(area.width - 24, 480,
+                         max(84, ceil(status.intrinsicContentSize.width) + (active ? 48 : 28) + chipRoom))
+        if animate && badge.isVisible && showStatus { badgeSpan.target = badgeWidth }
+        else { badgeSpan = HUDSpring(badgeWidth) }
         if !visible || phase != .listening || reduce {
             inputLevel = 0
             level = 0
+            smoother.reset()
         }
-        if width.moving || stackOffset.moving { startFrames() }
+        if width.moving || stackOffset.moving || badgeSpan.moving { startFrames() }
         else if inputLevel == 0 && level == 0 { stopFrames() }
 
         // Retire the previous stack before moving a badge into the orb's slot.
@@ -802,10 +1136,12 @@ final class SkydiveHUD: NSObject, NSTextFieldDelegate, NSWindowDelegate {
         let changes = states.filter { $0.0.isVisible != $0.1 }
         for (panel, shown) in changes where !shown {
             panel.contentView?.layer?.removeAnimation(forKey: "appear")
+            panel.contentView?.layer?.removeAnimation(forKey: "glide")
             panel.orderOut(nil)
+            panel.alphaValue = 1
         }
         pearl.show(showOrb ? phase : .idle, animated: animate)
-        badgeWidth = min(area.width - 24, 480, max(84, ceil(status.intrinsicContentSize.width) + (active ? 48 : 28)))
+        pearl.setAccessibilityValue(phase.spokenName)
         positionPanels(in: area)
         let micX = composer.frame.width - (active ? 59 : 25)
         field.frame = CGRect(x: 19, y: 14, width: max(1, micX - 39), height: 20)
@@ -816,15 +1152,26 @@ final class SkydiveHUD: NSObject, NSTextFieldDelegate, NSWindowDelegate {
             .withSymbolConfiguration(.init(pointSize: 17, weight: .medium))
         microphone.contentTintColor = .labelColor
         stop.frame = CGRect(x: composer.frame.width - 43, y: 5, width: 38, height: 38)
-        stop.isHidden = !active
+        fade(stop, visible: active, animated: animate && composer.isVisible)
         status.alignment = active ? .left : .center
-        status.frame = CGRect(x: active ? 12 : 8, y: 7, width: badgeWidth - (active ? 43 : 16), height: 17)
-        miniStop.frame = CGRect(x: badgeWidth - 29, y: 0, width: 28, height: 31)
-        miniStop.isHidden = !active
+        fade(miniStop, visible: active, animated: animate && badge.isVisible)
+        fade(liveChip, visible: liveChipWidth > 0, animated: animate && badge.isVisible)
+        effectiveChipColors()
+        layoutStrip()
 
         for (panel, shown) in changes where shown {
+            guard animate else {
+                panel.alphaValue = 1
+                panel.orderFrontRegardless()
+                continue
+            }
+            panel.alphaValue = 0
             panel.orderFrontRegardless()
-            guard animate else { continue }
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = HUDMotion.fadeDuration
+                context.timingFunction = HUDMotion.settle()
+                panel.animator().alphaValue = 1
+            }
             let spring = CASpringAnimation(keyPath: "transform.scale")
             spring.fromValue = panel === composer ? 0.94 : 0.8
             spring.toValue = 1
@@ -832,8 +1179,22 @@ final class SkydiveHUD: NSObject, NSTextFieldDelegate, NSWindowDelegate {
             spring.damping = 25
             spring.stiffness = 320
             panel.contentView?.layer?.add(spring, forKey: "appear")
+            // Settle down from the edge the stack hangs from.
+            let glide = CABasicAnimation(keyPath: "transform.translation.y")
+            glide.fromValue = 5
+            glide.toValue = 0
+            glide.duration = HUDMotion.morphDuration
+            glide.timingFunction = HUDMotion.settle()
+            panel.contentView?.layer?.add(glide, forKey: "glide")
         }
         if !changes.isEmpty { ScreenCapturePipeline.overlayWindowsDidChange() }
         updateFrames()
+    }
+
+    private func effectiveChipColors() {
+        strip.effectiveAppearance.performAsCurrentDrawingAppearance {
+            liveChip.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.08).cgColor
+            liveChip.layer?.borderColor = NSColor.white.withAlphaComponent(0.24).cgColor
+        }
     }
 }

@@ -17,6 +17,7 @@ USAGE
   mach-bench ux-guard   [options] Takeover fence, overlay isolation, AX co-presence, clarification slot-fill
   mach-bench skydive-real [opts]  Autonomous real-app suite (6 tasks)
   mach-bench gauntlet   [options] Tier-4 Insane Hard Gauntlet (7 long-horizon objective tasks)
+  mach-bench realworld  [options] 9-Domain Real-World Mastery & UX Smoothness suite (7 tasks)
   mach-bench --help
 
 GRID OPTIONS (grid-a, grid-b)
@@ -383,6 +384,16 @@ case "gauntlet":
     MainActor.assumeIsolated {
         runHeadlessAppTask {
             do { try await GauntletBench.run(ArraySlice(rest)); return 0 }
+            catch {
+                FileHandle.standardError.write(Data("mach-bench: \(error.localizedDescription)\n".utf8))
+                return 1
+            }
+        }
+    }
+case "realworld":
+    MainActor.assumeIsolated {
+        runHeadlessAppTask {
+            do { try await RealWorldMasteryBench.run(ArraySlice(rest)); return 0 }
             catch {
                 FileHandle.standardError.write(Data("mach-bench: \(error.localizedDescription)\n".utf8))
                 return 1

@@ -196,6 +196,18 @@ private struct Turn {
             case .remember(_, let key, _): return "Remembering \(key)…"
             case .forget(let key): return "Forgetting \(key)…"
             case .checklist: return "Updating checklist…"
+            case .writeFile(let path, _): return "Writing " + URL(fileURLWithPath: path).lastPathComponent
+            case .patchFile(let path, _, _): return "Patching " + URL(fileURLWithPath: path).lastPathComponent
+            case .organizeFiles: return "Organizing files…"
+            case .undoOrganize: return "Undoing file organization…"
+            case .webRead: return "Reading webpage…"
+            case .webSearch: return "Searching web…"
+            case .watchScreen: return "Watching screen…"
+            case .analyzeScreen: return "Analyzing screen…"
+            case .mailDraft: return "Drafting email…"
+            case .deckBuild: return "Designing presentation…"
+            case .videoOp(let op, _, _, _, _): return "Video \(op)…"
+            case .blenderPy: return "Running Blender script…"
             }
         case .wait: return "Waiting…"
         case .ask: return "Checking value…"
@@ -209,6 +221,8 @@ private struct Turn {
 package final class CoherentAgentEngine {
     private let options: GoalConfiguration
     private let observer = UniversalAppObserver()
+    private let capturePool = FastCapturePool()
+    private let menuCache = MenuBarCache()
     private let router: AdaptiveRouter
     private let input: NativeInputController
     private let onStep: @Sendable (AgentStep) -> Void
@@ -275,6 +289,7 @@ package final class CoherentAgentEngine {
             stop = try await session.loop()
         } catch {
             await session.scene?.close()
+            await session.capturePool.closeAll()
             if input.aborted || error is CancellationError {
                 try session.report(.takeover)
                 return .takeover
@@ -283,6 +298,7 @@ package final class CoherentAgentEngine {
             throw error
         }
         await session.scene?.close()
+        await session.capturePool.closeAll()
         let result = input.aborted ? GoalStop.takeover : stop
         if let conv = session.activeSession {
             for (k, v) in session.memory.notes { conv.setNote(k, value: v) }
@@ -394,15 +410,18 @@ package final class CoherentAgentEngine {
         for attempt in 0..<3 {
             try check()
             do {
-                observed = try await GoalObservation.open(windowTitle: pinned == nil ? options.windowTitle : nil, observer: observer)
+                observed = try await GoalObservation.open(windowTitle: pinned == nil ? options.windowTitle : nil,
+                                                          observer: observer, capturePool: capturePool)
                 break
             } catch let failure as DesktopStateEngine.Failure
                 where (failure == .staleWindow || failure == .offDisplay || failure == .noWindow) && attempt < 2 {
                 lastError = failure
-                try await Task.sleep(for: .milliseconds(160))
+                await capturePool.invalidate()
+                try await Task.sleep(for: .milliseconds(120))
             } catch where attempt < 2 && error.localizedDescription.localizedCaseInsensitiveContains("no longer on screen") {
                 lastError = error
-                try await Task.sleep(for: .milliseconds(200))
+                await capturePool.invalidate()
+                try await Task.sleep(for: .milliseconds(150))
             }
         }
         guard let observed else { throw lastError ?? DesktopStateEngine.Failure.staleWindow }
@@ -642,9 +661,13 @@ package final class CoherentAgentEngine {
                 } else if let approve = options.onApproval, !turn.action.isWait {
                     let needsApproval: Bool
                     if case .hybrid(let h) = turn.action {
-                        // .runCmd checks approval directly with the exact command string inside dispatch.
-                        if case .runCmd = h { needsApproval = false }
-                        else { needsApproval = h.isMutating }
+                        // Commands that invoke approveCommand directly inside dispatch skip duplicate prompt here.
+                        switch h {
+                        case .runCmd, .writeFile, .patchFile, .organizeFiles, .deckBuild, .videoOp, .blenderPy:
+                            needsApproval = false
+                        default:
+                            needsApproval = h.isMutating
+                        }
                     } else {
                         needsApproval = true
                     }
@@ -716,18 +739,27 @@ package final class CoherentAgentEngine {
                     if n >= 6 && recentActionSignatures[(n - 3)...].elementsEqual(recentActionSignatures[(n - 6)..<(n - 3)]) { return true }
                     return false
                 }()
-                let waiting = MachClock.nowNanos()
+                let settleProfile = AdaptiveSettle.profile(for: turn.action)
                 let event: Bool
-                switch turn.action {
-                case .wait, .card, .arrow, .circle, .highlight, .recolor, .clearOverlay, .screenshot:
+                if settleProfile.firstChangeTimeoutMs == 0 {
                     event = true
-                case .hybrid(let h) where !h.isMutating:
-                    event = true
-                default:
-                    event = try await before.waitForChange(after: input.lastDispatchNs ?? dispatchStart, timeoutMs: 800)
+                    if case .wait = turn.action { waitMs = MachClock.elapsedMs(since: dispatchStart) }
+                    else { waitMs = 0 }
+                } else {
+                    let ctxSnapshot = context
+                    let settled = try await AdaptiveSettle.waitUntilSettled(
+                        stream: before.capture.stream,
+                        baselineSequence: before.capture.frame.sequence,
+                        afterNs: input.lastDispatchNs ?? dispatchStart,
+                        profile: settleProfile,
+                        transitioned: {
+                            !DesktopStateEngine.isCurrent(ctxSnapshot)
+                                && (try? DesktopStateEngine.frontmostOrDesktop()) != ctxSnapshot
+                        }
+                    )
+                    event = settled.changed
+                    waitMs = settled.waitedMs
                 }
-                if case .wait = turn.action { waitMs = MachClock.elapsedMs(since: dispatchStart) }
-                else { waitMs = MachClock.elapsedMs(since: waiting) }
                 await before.close()
                 let after = try await observe()
                 next = after
@@ -911,8 +943,7 @@ package final class CoherentAgentEngine {
         let skillBlock = options.skillEngine?.promptBlock(for: matches) ?? ""
         let standingBlock = options.memoryStore?.standingPromptBlock(bundleID: snapshot.bundleID) ?? ""
         let ambientBlock = options.memoryStore?.ambientPromptBlock() ?? ""
-        let menuEntries = MenuBarObserver.readMenuSummary(pid: snapshot.pid, maxItems: 45, budgetMs: 25)
-        let menuSummary = MenuBarObserver.compactSummary(entries: menuEntries)
+        let menuSummary = menuCache.summary(for: snapshot.pid)
         let appShortcuts = ProAppBridge.knownShortcuts(for: snapshot.bundleID)
         await publishChecklist()
 
