@@ -166,7 +166,7 @@ package enum PlanningModel: String, Codable, Sendable {
     fileprivate var tokenLimit: Int {
         switch self {
         case .flash: 512
-        case .thinking: 2048
+        case .thinking: 4096
         }
     }
 }
@@ -234,7 +234,8 @@ package struct ActionDecoder {
         while let newline = pending.firstIndex(where: { $0.isNewline }) {
             let command = String(pending[..<newline])
             pending.removeSubrange(...newline)
-            if command.trimmingCharacters(in: .whitespaces).isEmpty { continue }
+            let trimmed = command.trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty || trimmed.hasPrefix("```") { continue }
             count += 1
             guard count <= (planning ? 12 : 64), !terminalCommand else { throw CloudError.invalidStream }
             let action = try DesktopAction.parse(command)
@@ -618,7 +619,7 @@ public struct DeepSeekCloudBrain: Sendable {
         let (provider, key) = try await credentials()
         var request = URLRequest(url: provider.endpoint)
         request.httpMethod = "POST"
-        request.timeoutInterval = model.thinkingEnabled ? 45 : 15
+        request.timeoutInterval = model.thinkingEnabled ? 60 : 25
         request.setValue("Bearer " + key, forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("text/event-stream", forHTTPHeaderField: "Accept")

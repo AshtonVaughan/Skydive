@@ -432,7 +432,7 @@ final class SkydiveHUD: NSObject, NSTextFieldDelegate, NSWindowDelegate {
         let body = min(520, max(268, ceil((contents as NSString).size(withAttributes: [.font: field.font!]).width)
                                   + (active ? 110 : 78)))
         let w = min(body + 8, area.width - 16)
-        let label = min(350, max(84, ceil(status.intrinsicContentSize.width) + (active ? 48 : 28)))
+        let label = min(480, max(84, ceil(status.intrinsicContentSize.width) + (active ? 48 : 28)))
         let top = area.maxY - 9
         let maxWidth = max(compact ? 0 : w, label)
         let center = area.minX + maxWidth / 2 + 12 + position * (area.width - maxWidth - 24)

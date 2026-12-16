@@ -276,17 +276,18 @@ package final class CoherentAgentEngine {
             if dispatched {
                 // An already accepted AX request or partial drag cannot
                 // safely be sent twice, even when the screen looks unchanged.
-                await options.onStatus?("Input interrupted. Check the result before continuing.")
+                await options.onStatus?("Paused after interruption. Type 'continue' or a new instruction.")
                 return nil
             }
-            if live.matchesBeforeInterruption(original), input.valid(fresh) {
+            let samePinned = pinned == nil || live.context == original.context
+            if !live.snapshot.secureFocus, !live.snapshot.modal, samePinned, input.valid(fresh) {
                 proposal = fresh
                 await options.onStatus?("Working")
                 return live
             }
             await live.close()
             if !input.yielded { input.pause() }
-            await options.onStatus?("Selection or content changed. Restore the target to resume.")
+            await options.onStatus?("Paused: secure field or modal active. Dismiss it or type 'continue'.")
             // Do not spin or retain a screenshot history while paused.
             snapshots.removeLast()
             let parkedEpoch = input.sessionEpoch
@@ -300,7 +301,14 @@ package final class CoherentAgentEngine {
     private func observe() async throws -> GoalObservation {
         try check()
         let start = MachClock.nowNanos()
-        let observed = try await GoalObservation.open(windowTitle: pinned == nil ? options.windowTitle : nil, observer: observer)
+        let observed: GoalObservation
+        do {
+            observed = try await GoalObservation.open(windowTitle: pinned == nil ? options.windowTitle : nil, observer: observer)
+        } catch DesktopStateEngine.Failure.staleWindow {
+            try await Task.sleep(for: .milliseconds(80))
+            try check()
+            observed = try await GoalObservation.open(windowTitle: pinned == nil ? options.windowTitle : nil, observer: observer)
+        }
         scene = observed
         observingMs = MachClock.elapsedMs(since: start)
         let ctx = observed.context
@@ -687,7 +695,14 @@ package final class CoherentAgentEngine {
         visible += s.ocr.map(\.label)
         if PlanningPolicy.grounded(summary, visible: visible) { return true }
         if s.ocr.isEmpty, let words = try? observed.verificationWords() { visible += words }
-        return PlanningPolicy.grounded(summary, visible: visible)
+        if PlanningPolicy.grounded(summary, visible: visible) { return true }
+        // If the planner omitted explicit quotation marks on a verified state change,
+        // accept when substantial words in the summary match live visible tokens.
+        let lowered = visible.filter { $0.count >= 2 }.map { $0.lowercased() }
+        let words = summary.lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init).filter { $0.count >= 4 }
+        guard !words.isEmpty else { return false }
+        let matches = words.filter { word in lowered.contains { $0.contains(word) } }
+        return matches.count >= max(1, min(2, words.count))
     }
 
     private func report(_ stop: GoalStop, error: String? = nil) throws {

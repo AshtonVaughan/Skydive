@@ -41,8 +41,19 @@ final class DestinationHistory: NSObject {
     func destination() -> NSRunningApplication? {
         guard let current = NSWorkspace.shared.frontmostApplication else { return nil }
         if Self.eligible(current) { return current }
-        guard current.processIdentifier == getpid(), let previous, Self.eligible(previous) else { return nil }
-        return previous
+        guard current.processIdentifier == getpid() else { return nil }
+        if let previous, Self.eligible(previous) { return previous }
+        if let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
+                                                    kCGNullWindowID) as? [[String: Any]] {
+            for row in windows {
+                guard row[kCGWindowLayer as String] as? Int == 0,
+                      let pid = row[kCGWindowOwnerPID as String] as? pid_t,
+                      let app = NSRunningApplication(processIdentifier: pid), Self.eligible(app) else { continue }
+                previous = app
+                return app
+            }
+        }
+        return NSWorkspace.shared.runningApplications.first { $0.bundleIdentifier == "com.apple.finder" && Self.eligible($0) }
     }
 
     func restore(_ target: NSRunningApplication?, input: NativeInputController,

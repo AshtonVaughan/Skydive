@@ -72,18 +72,35 @@ private final class FloatingHUD: NSObject, NSApplicationDelegate {
     private var signals: [DispatchSourceSignal] = []
     private let keys = HUDKeys()
     private var label = ""
+    private let explicitQuietMs: Bool
+
+    private static func log(_ line: String) {
+        let dir = URL.homeDirectory.appending(path: "Library/Logs/Skydive")
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let url = dir.appending(path: "skydive.log")
+        let stamp = ISO8601DateFormatter().string(from: Date())
+        let entry = Data("[\(stamp)] \(line)\n".utf8)
+        if let handle = try? FileHandle(forWritingTo: url) {
+            _ = try? handle.seekToEnd()
+            try? handle.write(contentsOf: entry)
+            try? handle.close()
+        } else {
+            try? entry.write(to: url, options: .atomic)
+        }
+    }
 
     init(options: SemanticOptions, arguments: ArraySlice<String>, destinations: DestinationHistory, bundled: Bool) {
         self.options = options
         self.destinations = destinations
         self.bundled = bundled
+        self.explicitQuietMs = arguments.contains("--quiet-ms")
         let store = AppSettingsStore()
         self.store = store
         var current = store.settings
         // Launch flags are session overrides. Never rewrite saved preferences on startup.
         if arguments.contains("--cursor-speed") { current.cursorSpeed = options.cursorSpeed }
         if options.thinking { current.modelSpeed = .deep }
-        automaticThinking = arguments.contains("--thinking-escalation") && options.thinkingEscalation
+        automaticThinking = options.thinkingEscalation
         preferences = current
         cursor = SkydiveCursorOverlay(cursorSpeed: current.cursorSpeed)
         super.init()
@@ -148,8 +165,9 @@ private final class FloatingHUD: NSObject, NSApplicationDelegate {
             self?.gate?.setComposer(frames: frames, keyboardFocused: focus)
         }
         hud.onFocus = { [weak self] in
-            guard let self, self.pending == nil, self.mode.canAct else { return }
+            guard let self, self.pending == nil, self.mode.canAct, self.gate != nil else { return }
             self.gate?.pause()
+            self.feedback("Paused — type a new instruction", fold: false)
         }
         overlay.onDismiss = { [weak self] id in
             if id == "question" { self?.stop() }
@@ -175,8 +193,14 @@ private final class FloatingHUD: NSObject, NSApplicationDelegate {
         helper.launchIfNeeded()
         hud.show(focus: bundled && mode != .observe)
         updateMenu()
-        if let message = store.saveError { feedback(message) }
-        else if mode == .observe { submit("Observe") }
+        let screenOK = CGPreflightScreenCaptureAccess()
+        let accessOK = AXIsProcessTrusted()
+        Self.log("launch bundled=\(bundled) mode=\(mode.rawValue) screen=\(screenOK) ax=\(accessOK) autoThinking=\(automaticThinking)")
+        if let message = store.saveError { feedback(message, holdSeconds: 6) }
+        else if bundled && (!screenOK || !accessOK) {
+            feedback("Grant Screen Recording & Accessibility in Settings", holdSeconds: 8)
+            showSettings()
+        } else if mode == .observe { submit("Observe") }
         let windows = hud.panels + [item.button?.window].compactMap { $0 }
         ScreenCapturePipeline.setOverlayWindowIDs(Set(windows.compactMap { window in
             window.windowNumber > 0 ? CGWindowID(exactly: window.windowNumber) : nil
@@ -406,13 +430,13 @@ private final class FloatingHUD: NSObject, NSApplicationDelegate {
         updateMenu()
     }
 
-    private func feedback(_ message: String, fold: Bool = false) {
+    private func feedback(_ message: String, fold: Bool = false, holdSeconds: Double = 4.5) {
         label = message
         folding?.cancel()
         hud.present(message, voice: speech != nil, busy: gate != nil, compact: fold)
         guard !fold else { return }
         folding = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(2.5))
+            try? await Task.sleep(for: .seconds(holdSeconds))
             guard !Task.isCancelled, let self, self.pending == nil else { return }
             let compact = self.gate != nil || self.speech != nil
             let text = self.gate != nil ? self.label : self.speech != nil ? "Listening" : ""
@@ -496,41 +520,64 @@ private final class FloatingHUD: NSObject, NSApplicationDelegate {
             gate.requestContinue()
             return
         }
-        guard gate == nil else {
-            feedback("Stop the current task before starting another.")
-            return
+        if gate != nil {
+            // Allow seamless live steering: cancel the running/paused task and
+            // immediately start the user's new instruction.
+            gate?.abort()
+            command?.cancel()
+            reset()
+            overlay.clearAnnotations()
+            cursor.hide()
         }
         hud.releaseEditor()
         let target = destinations.destination()
+        let lower = text.lowercased()
+        let opensApp = ["open ", "launch ", "switch to "].contains(where: lower.hasPrefix)
         let live = mode.canAct && cursor.cursorSpeed != .instant
         let input = NativeInputController(overlay: live ? cursor : nil)
-        let lease = input.lease()
         gate = input
         voiceGate.withLock { $0.1 = input }
         hud.updateFrames()
         updateMenu()
         clear()
         feedback(mode == .observe ? "Watching locally" : "Working")
+        Self.log("submit mode=\(mode.rawValue) target=\(target?.localizedName ?? "none") opensApp=\(opensApp)")
         command = Task { [weak self, router, mode] in
             guard let self, self.gate === input else { return }
             var final = ""
+            var isError = false
             defer {
                 if self.gate === input {
                     if input.aborted { self.stop() }
                     else {
                         let refocus = self.preferences.keepFocus && !input.yielded && mode != .observe
                         self.reset()
-                        self.feedback(final)
+                        Self.log("finish error=\(isError) status=\(final)")
+                        self.feedback(final, holdSeconds: isError ? 6.5 : 4.5)
                         if refocus && self.hud.visible { self.hud.expand() }
                     }
                 }
             }
             do {
+                let owner: pid_t
+                if target != nil {
+                    // Restore destination BEFORE installing the takeover tap so
+                    // macOS app-activation transitions never trip a false takeover.
+                    let handoffLease = input.lease()
+                    owner = try await self.destinations.restore(target, input: input, lease: handoffLease)
+                } else if opensApp || mode == .observe {
+                    owner = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
+                } else {
+                    throw AgentError("Click the app you want to control, then reopen the capsule.")
+                }
+                try Task.checkCancellation()
+                guard self.gate === input else { throw InputRevoked() }
                 if mode.canAct {
                     try input.startMonitoring()
+                    self.hud.updateFrames()
                     self.watch(input)
                 }
-                let owner = try await self.destinations.restore(target, input: input, lease: lease)
+                let lease = input.lease()
                 guard self.gate === input, input.valid(lease) else { throw InputRevoked() }
                 switch mode {
                 case .observe:
@@ -550,12 +597,13 @@ private final class FloatingHUD: NSObject, NSApplicationDelegate {
                     self.guide(result)
                     final = String(format: "%@ · %.1f ms", result.tier.rawValue.capitalized, result.latencyMs)
                 case .control, .collaborate, .execute:
-                    guard owner != getpid(), !self.hud.hasFocus else {
+                    guard (owner != getpid() || opensApp), !self.hud.hasFocus else {
                         throw AgentError("Choose a destination app before starting.")
                     }
-                    final = try await self.run(text, input: input, owner: owner, router: router)
+                    final = try await self.run(text, input: input, owner: owner == getpid() ? nil : owner, router: router)
                 }
             } catch {
+                isError = true
                 final = error.localizedDescription
             }
         }
@@ -568,14 +616,20 @@ private final class FloatingHUD: NSObject, NSApplicationDelegate {
                 if input.aborted { self.stop(); return }
                 if input.yielded != paused {
                     paused = input.yielded
-                    self.feedback(paused ? "Waiting for mouse to stop moving" : "Working", fold: true)
+                    if paused {
+                        if !self.hud.hasFocus && !self.label.hasPrefix("Paused") && self.pending == nil {
+                            self.feedback("Waiting for mouse to stop moving", fold: true)
+                        }
+                    } else if self.label == "Waiting for mouse to stop moving" || self.label.hasPrefix("Paused") {
+                        self.feedback("Working", fold: true)
+                    }
                 }
                 try? await Task.sleep(for: .milliseconds(10))
             }
         }
     }
 
-    private func run(_ goal: String, input: NativeInputController, owner: pid_t, router: AdaptiveRouter) async throws -> String {
+    private func run(_ goal: String, input: NativeInputController, owner: pid_t?, router: AdaptiveRouter) async throws -> String {
         var config = options.configuration
         config.execute = true
         config.cursorSpeed = cursor.cursorSpeed
@@ -584,6 +638,7 @@ private final class FloatingHUD: NSObject, NSApplicationDelegate {
         config.thinking = deep
         config.thinkingEscalation = automaticThinking || deep
         config.initialOwner = owner
+        if !explicitQuietMs { config.quietMs = 700 }
         if mode == .control { config.maxSteps = 1 }
         config.onStatus = { [weak self] status in
             guard let self, self.gate === input, self.pending == nil else { return }

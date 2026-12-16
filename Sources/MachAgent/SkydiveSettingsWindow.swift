@@ -26,7 +26,7 @@ final class SkydiveSettingsWindow: NSWindowController, NSWindowDelegate, NSToolb
 
         var height: CGFloat {
             switch self {
-            case .permissions: 374
+            case .permissions: 422
             case .controls: 506
             case .memory: 358
             case .models: 312
@@ -155,6 +155,7 @@ private struct PermissionSettings: View {
     private enum Permission: String, CaseIterable {
         case screen = "Screen Recording"
         case access = "Accessibility"
+        case input = "Input Monitoring"
         case microphone = "Microphone"
         case speech = "Speech Recognition"
 
@@ -162,6 +163,7 @@ private struct PermissionSettings: View {
             switch self {
             case .screen: "ScreenCapture"
             case .access: "Accessibility"
+            case .input: "ListenEvent"
             case .microphone: "Microphone"
             case .speech: "SpeechRecognition"
             }
@@ -171,6 +173,7 @@ private struct PermissionSettings: View {
             switch self {
             case .screen: "display"
             case .access: "accessibility"
+            case .input: "keyboard"
             case .microphone: "mic"
             case .speech: "waveform"
             }
@@ -180,6 +183,7 @@ private struct PermissionSettings: View {
             switch self {
             case .screen: return CGPreflightScreenCaptureAccess() ? .allowed : .missing
             case .access: return AXIsProcessTrusted() ? .allowed : .missing
+            case .input: return CGPreflightListenEventAccess() ? .allowed : .missing
             case .microphone:
                 switch AVCaptureDevice.authorizationStatus(for: .audio) {
                 case .authorized: return .allowed
@@ -215,10 +219,11 @@ private struct PermissionSettings: View {
             Section {
                 permission(.screen)
                 permission(.access)
+                permission(.input)
             } header: {
                 Text("Desktop control")
             } footer: {
-                Text("Skydive uses the screen to locate controls and Accessibility to interact with apps.")
+                Text("Skydive uses Screen Recording to see controls, Accessibility to act, and Input Monitoring for instant takeover.")
             }
 
             Section {
@@ -258,9 +263,21 @@ private struct PermissionSettings: View {
                 issue = nil
                 if state == .requestable {
                     request(item)
-                } else if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_" + item.pane),
-                          !NSWorkspace.shared.open(url) {
-                    issue = "Open Privacy & Security in System Settings to manage access."
+                } else {
+                    if state != .allowed {
+                        switch item {
+                        case .screen: _ = CGRequestScreenCaptureAccess()
+                        case .access:
+                            let opts = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
+                            _ = AXIsProcessTrustedWithOptions(opts)
+                        case .input: _ = CGRequestListenEventAccess()
+                        default: break
+                        }
+                    }
+                    if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_" + item.pane),
+                       !NSWorkspace.shared.open(url) {
+                        issue = "Open Privacy & Security in System Settings to manage access."
+                    }
                 }
             } label: {
                 Text(state == .requestable ? "Request" : "Open Settings…").frame(width: 108)
@@ -426,6 +443,7 @@ private struct ModelSettings: View {
     @ObservedObject var store: AppSettingsStore
     @ObservedObject var helper: HoloHelper
     @State private var configured: Bool?
+    @State private var needsResave = false
     @State private var saving = false
     @State private var key = ""
     @State private var issue: String?
@@ -435,7 +453,10 @@ private struct ModelSettings: View {
             Section {
                 LabeledContent("API key") {
                     if let configured {
-                        SettingStatus(text: configured ? "Configured in Keychain" : "Not set", granted: configured)
+                        SettingStatus(
+                            text: configured ? "Configured in Keychain" : (needsResave ? "Re-save key for Skydive.app" : "Not set"),
+                            granted: configured
+                        )
                     } else {
                         Text("Checking…")
                     }
@@ -473,8 +494,13 @@ private struct ModelSettings: View {
         }
         .formStyle(.grouped)
         .task {
-            let available = await Task.detached(priority: .utility) { DeepSeekKeychain.isConfigured() }.value
-            if !Task.isCancelled && !saving { configured = available }
+            let (available, unreadable) = await Task.detached(priority: .utility) {
+                (DeepSeekKeychain.isConfigured(), DeepSeekKeychain.hasUnreadableEntry())
+            }.value
+            if !Task.isCancelled && !saving {
+                configured = available
+                needsResave = unreadable
+            }
         }
         .task(id: store.settings.mode) {
             guard store.settings.mode != .observe else { return }
@@ -496,6 +522,7 @@ private struct ModelSettings: View {
             do {
                 try await Task.detached(priority: .userInitiated) { try DeepSeekKeychain.save(secret) }.value
                 configured = true
+                needsResave = false
             } catch {
                 issue = error.localizedDescription
             }

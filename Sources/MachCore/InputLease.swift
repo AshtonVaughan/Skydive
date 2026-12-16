@@ -76,6 +76,10 @@ package final class InputFence: Sendable {
         var composerButtons = Set<Int64>()
         var keyboardFocused = false
         var lastDispatchNs: UInt64?
+        var lastPointer: CGPoint?
+        var pointerDistance: CGFloat = 0
+        var pointerWindowStart: UInt64 = 0
+        var yieldAnchor: CGPoint?
     }
 
     private static let modifiers: CGEventFlags = [.maskShift, .maskControl, .maskAlternate, .maskCommand, .maskSecondaryFn]
@@ -83,11 +87,14 @@ package final class InputFence: Sendable {
     private let epoch = Atomic<UInt64>(1)
     private let sequence = Atomic<UInt64>(0)
     private let state = Mutex(State())
+    private let mouseMoveThreshold: CGFloat
     private let post: @Sendable (CGEvent) -> Void
     private let onBarrier: @Sendable () -> Void
 
-    package init(post: @escaping @Sendable (CGEvent) -> Void,
+    package init(mouseMoveThreshold: CGFloat = 0,
+                 post: @escaping @Sendable (CGEvent) -> Void,
                  onBarrier: @escaping @Sendable () -> Void = {}) {
+        self.mouseMoveThreshold = max(0, mouseMoveThreshold)
         self.post = post
         self.onBarrier = onBarrier
     }
@@ -267,6 +274,32 @@ package final class InputFence: Sendable {
                     }
                     state.composerButtons.remove(button)
                     state.physicalButtons.insert(button)
+                case .mouseMoved:
+                    if inside { return false }
+                    if mouseMoveThreshold > 0 && !wasExternal {
+                        let loc = event.location
+                        if state.mode == .yielded {
+                            if let anchor = state.yieldAnchor, hypot(loc.x - anchor.x, loc.y - anchor.y) < 4 {
+                                return false
+                            }
+                            state.yieldAnchor = loc
+                        } else {
+                            if let prev = state.lastPointer, now >= state.pointerWindowStart,
+                               (now - state.pointerWindowStart) <= 250_000_000 {
+                                let step = hypot(loc.x - prev.x, loc.y - prev.y)
+                                state.pointerDistance += step
+                            } else {
+                                state.pointerDistance = 0
+                                state.pointerWindowStart = now
+                            }
+                            state.lastPointer = loc
+                            if state.pointerDistance < mouseMoveThreshold {
+                                return false
+                            }
+                            state.pointerDistance = 0
+                            state.yieldAnchor = loc
+                        }
+                    }
                 default: if inside { return false }
                 }
             }
@@ -290,6 +323,9 @@ package final class InputFence: Sendable {
             epoch.wrappingAdd(1, ordering: .acquiringAndReleasing)
             state.mode = .running
             state.continueRequested = false
+            state.lastPointer = nil
+            state.pointerDistance = 0
+            state.yieldAnchor = nil
             return true
         }
     }

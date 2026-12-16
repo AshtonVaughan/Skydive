@@ -117,6 +117,7 @@ public enum TopmostWindowGuard {
             // the Dock itself or an interactive screenshot tool would take it.
             if layer >= 20 {
                 if owner == "Window Server" || owner == "WindowServer" || owner == "ControlCenter" { continue }
+                if owner == "CursorUIViewService" || owner == "TextInputMenuAgent" || owner == "OSDUIHelper" { continue }
                 if layer == 24 && (owner == "Screenshot" || owner == "screencaptureui") { continue }
                 if layer == 20 && owner == "Dock" { continue }
                 if owner == "SystemUIServer", (24...25).contains(layer),
@@ -200,9 +201,10 @@ public final class NativeInputController: Sendable {
     private var fence: InputFence { takeover.fence }
 
     public init(minReclickMs: Int = 80, movementThreshold: CGFloat = 6,
+                mouseMoveTakeoverPx: CGFloat = 14,
                 overlay: SkydiveCursorOverlay? = nil) {
         self.overlay = overlay
-        let fence = InputFence(post: { $0.post(tap: .cghidEventTap) }) { [weak overlay] in
+        let fence = InputFence(mouseMoveThreshold: mouseMoveTakeoverPx, post: { $0.post(tap: .cghidEventTap) }) { [weak overlay] in
             if let overlay { Task { @MainActor in overlay.hide() } }
         }
         takeover = TakeoverMonitor(fence)
@@ -675,8 +677,15 @@ extension NativeInputController {
             do {
                 try withWriter(proposal) { lease in
                     try authorize {
-                        try TopmostWindowGuard.verifyKeyboard(expectedPID: expectedPID,
-                                                              expectedWindowID: expectedWindowID)
+                        // Launching an app via NSWorkspace does not send keyboard events
+                        // to the current window; only ensure no protected system dialog is blocking.
+                        if expectedWindowID != nil {
+                            try TopmostWindowGuard.verifyKeyboard(expectedPID: expectedPID,
+                                                                  expectedWindowID: expectedWindowID)
+                        } else if let app = NSWorkspace.shared.frontmostApplication {
+                            try TopmostWindowGuard.validateFocus(pid: app.processIdentifier, owner: app.localizedName,
+                                                                 expectedPID: nil)
+                        }
                     }
                     try Task.checkCancellation()
                     guard takeover.canPost else { throw InputError.sessionEnded }

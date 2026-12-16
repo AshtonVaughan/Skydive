@@ -81,14 +81,22 @@ cat > "$APP_DIR/Contents/Info.plist" <<EOF
 </plist>
 EOF
 
-echo "==> Ad-hoc code signing ${APP_DIR}..."
-codesign --force --deep --sign - "$APP_DIR"
+SIGN_IDENTITY="${SKYDIVE_CODESIGN_IDENTITY:-}"
+if [[ -z "$SIGN_IDENTITY" ]]; then
+  SIGN_IDENTITY="$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/Apple Development:/ {print $2; exit}')"
+fi
+if [[ -z "$SIGN_IDENTITY" ]]; then
+  SIGN_IDENTITY="-"
+fi
+
+echo "==> Code signing ${APP_DIR} with identity: ${SIGN_IDENTITY}..."
+codesign --force --deep --sign "$SIGN_IDENTITY" "$APP_DIR"
 
 if [[ "$INSTALL" -eq 1 ]]; then
   echo "==> Installing to ${INSTALL_PATH}..."
   rm -rf "$INSTALL_PATH"
   cp -R "$APP_DIR" "$INSTALL_PATH"
-  codesign --force --deep --sign - "$INSTALL_PATH"
+  codesign --force --deep --sign "$SIGN_IDENTITY" "$INSTALL_PATH"
   echo "Installed: ${INSTALL_PATH}"
 fi
 

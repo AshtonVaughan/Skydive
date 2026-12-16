@@ -23,9 +23,14 @@ package enum DeepSeekKeychain {
         return item
     }
 
-    /// Permission refresh needs only metadata. No secret enters the UI.
+    /// Verify that the stored key is actually readable by this process, without
+    /// returning the secret to the UI.
     package static func isConfigured() -> Bool {
-        lookup(account, returning: kSecReturnAttributes) != nil
+        read(account: account) != nil
+    }
+
+    package static func hasUnreadableEntry() -> Bool {
+        lookup(account, returning: kSecReturnAttributes) != nil && read(account: account) == nil
     }
 
     static func read(account: String) -> String? {
@@ -50,6 +55,10 @@ package enum DeepSeekKeychain {
         var status = SecItemAdd(attributes as CFDictionary, nil)
         if status == errSecDuplicateItem {
             status = SecItemUpdate(query as CFDictionary, [kSecValueData: data] as CFDictionary)
+            if status == errSecAuthFailed || status == errSecInteractionNotAllowed {
+                SecItemDelete(query as CFDictionary)
+                status = SecItemAdd(attributes as CFDictionary, nil)
+            }
         }
         guard status == errSecSuccess else { throw SaveError.failure(status) }
     }
