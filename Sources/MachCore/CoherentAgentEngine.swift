@@ -400,6 +400,9 @@ package final class CoherentAgentEngine {
                 where (failure == .staleWindow || failure == .offDisplay || failure == .noWindow) && attempt < 2 {
                 lastError = failure
                 try await Task.sleep(for: .milliseconds(160))
+            } catch where attempt < 2 && error.localizedDescription.localizedCaseInsensitiveContains("no longer on screen") {
+                lastError = error
+                try await Task.sleep(for: .milliseconds(200))
             }
         }
         guard let observed else { throw lastError ?? DesktopStateEngine.Failure.staleWindow }
@@ -900,7 +903,7 @@ package final class CoherentAgentEngine {
         await options.onStatus?(status)
         try check()
         let matches = options.skillEngine?.match(goal: memory.objective, bundleID: snapshot.bundleID,
-                                                 appName: snapshot.appName, windowTitle: snapshot.windowTitle, limit: 2) ?? []
+                                                 appName: snapshot.appName, windowTitle: snapshot.windowTitle, limit: 3) ?? []
         if let top = matches.first { activeSkillName = top.playbook.name }
         for match in matches where !matchedSkillIDs.contains(match.playbook.id) {
             matchedSkillIDs.append(match.playbook.id)
@@ -966,9 +969,13 @@ package final class CoherentAgentEngine {
         } catch {
             try check()
             let msg = error.localizedDescription
-            guard msg.contains("invalid action") || msg.contains("malformed") || msg.contains("stream") || msg.contains("complete reply") else { throw error }
+            guard msg.contains("invalid action") || msg.contains("malformed") || msg.contains("stream") || msg.contains("complete reply") || msg.contains("Invalid arguments") else { throw error }
+            var retryPayload = turnPayload
+            retryPayload["formatHint"] = "Your previous reply had an invalid command line (\(msg)). Output ONE valid plain-text command per line (e.g. OPEN TextEdit, MENU File > Save…, K CMD+S, T text, C x y, CHECKLIST done id, or DONE summary)."
+            let retryData = try JSONSerialization.data(withJSONObject: retryPayload, options: [.sortedKeys, .withoutEscapingSlashes])
+            let retryJSON = String(decoding: retryData, as: UTF8.self)
             let fallback: PlanningModel = model.thinkingEnabled ? .flash : .thinking
-            reply = try await thread!.sendTurn(stateJSON: enrichedJSON, crop: observed.crop,
+            reply = try await thread!.sendTurn(stateJSON: retryJSON, crop: observed.crop,
                                                zoomCrop: zoomCrop, context: context, model: fallback)
         }
         try check()

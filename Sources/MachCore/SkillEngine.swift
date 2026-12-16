@@ -108,6 +108,10 @@ package final class SkillEngine: Sendable {
                 signals.append("teaching mode")
             }
             if !book.isBuiltIn {
+                if hits >= 2 && book.successCount >= book.failureCount {
+                    score += 25
+                    signals.append("learned-match")
+                }
                 score += Double(book.successCount) - 2 * Double(book.failureCount)
             }
             guard score > 0 else { continue }

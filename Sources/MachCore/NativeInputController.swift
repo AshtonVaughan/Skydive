@@ -95,9 +95,13 @@ public enum TopmostWindowGuard {
                 throw InputGuardBlocked(reason: "Cannot verify the focused element.")
             }
             if focusedPID != pid {
-                throw InputGuardBlocked(reason: "The focused element belongs to another process.",
-                                        occludingOwner: NSRunningApplication(processIdentifier: focusedPID)?.localizedName,
-                                        occludingPID: focusedPID)
+                let helper = NSRunningApplication(processIdentifier: focusedPID)
+                let isOpenSaveXPC = helper?.bundleIdentifier == "com.apple.appkit.xpc.openAndSavePanelService"
+                if !isOpenSaveXPC {
+                    throw InputGuardBlocked(reason: "The focused element belongs to another process.",
+                                            occludingOwner: helper?.localizedName,
+                                            occludingPID: focusedPID)
+                }
             }
         } else if result != .noValue && result != .attributeUnsupported {
             throw InputGuardBlocked(reason: "Accessibility could not confirm keyboard focus.")
@@ -176,14 +180,24 @@ public enum TopmostWindowGuard {
                 throw InputGuardBlocked(reason: "Window geometry is unknown.", occludingOwner: owner, occludingPID: pid)
             }
             // Skip same-app untitled child overlays (macOS 27's ~66x20 traffic-light chrome
-            // and in-window popovers like Safari/Chrome URL autocomplete dropdowns) when
-            // verifying keyboard focus for the parent window.
+            // and in-window popovers) and attached macOS Save/Open/Export/Print sheets (which
+            // can expand wider/taller than a small parent document window) when verifying
+            // keyboard focus. Peer document windows and other titled windows (e.g. "Downloads")
+            // remain strictly rejected.
             if point == nil, pid == expectedPID, id != expectedWindowID, (0...7).contains(layer) {
                 let title = row[kCGWindowName] as? String ?? ""
                 if bounds.width <= 90 && bounds.height <= 32 { continue }
-                if title.isEmpty, let parent = expectedBounds,
-                   bounds.width * bounds.height < parent.width * parent.height * 0.65,
-                   parent.insetBy(dx: -8, dy: -8).intersects(bounds) { continue }
+                if let parent = expectedBounds {
+                    // Same-app non-overlapping floating utility palettes (NSFloatingWindowLevel == 3,
+                    // e.g. Fonts, Colors, Inspectors) do not steal keyboard focus from the document.
+                    if layer == 3 && !parent.intersects(bounds) { continue }
+                    if ["Save", "Open", "Export", "Print"].contains(title),
+                       parent.insetBy(dx: -160, dy: -160).intersects(bounds) { continue }
+                    if title.isEmpty,
+                       bounds.width < parent.width && bounds.height < parent.height,
+                       bounds.width * bounds.height < parent.width * parent.height * 0.85,
+                       parent.insetBy(dx: -16, dy: -16).intersects(bounds) { continue }
+                }
             }
             if let point, !bounds.contains(point) { continue }
             guard !protected else {
@@ -209,9 +223,19 @@ public enum TopmostWindowGuard {
                                     occludingOwner: hit?[kCGWindowOwnerName] as? String,
                                     occludingPID: hit?[kCGWindowOwnerPID] as? pid_t)
         }
+        let recipientTitle = windows.first { ($0[kCGWindowNumber] as? CGWindowID) == recipient.id }?[kCGWindowName] as? String ?? ""
+        let isStandardSheet = ["Save", "Open", "Export", "Print"].contains(recipientTitle)
+        let isAttachedSheet = point != nil
+            && expectedPID != nil && recipient.pid == expectedPID
+            && expectedWindowFrame != nil
+            && (isStandardSheet
+                ? expectedWindowFrame!.insetBy(dx: -160, dy: -160).intersects(recipient.bounds)
+                : (recipient.bounds.width < expectedWindowFrame!.width
+                    && recipient.bounds.height < expectedWindowFrame!.height
+                    && expectedWindowFrame!.insetBy(dx: -16, dy: -16).intersects(recipient.bounds)))
         guard (expectedPID == nil || recipient.pid == expectedPID),
-              (expectedWindowID == nil || recipient.id == expectedWindowID),
-              (expectedWindowFrame == nil || recipient.bounds == expectedWindowFrame) else {
+              isAttachedSheet || (expectedWindowID == nil || recipient.id == expectedWindowID),
+              isAttachedSheet || (expectedWindowFrame == nil || recipient.bounds == expectedWindowFrame) else {
             throw InputGuardBlocked(reason: "The destination window changed or is covered.",
                                     occludingOwner: recipient.owner, occludingPID: recipient.pid)
         }

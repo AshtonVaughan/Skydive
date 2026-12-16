@@ -166,7 +166,7 @@ package enum BuiltInSkills {
             ],
             recipes: [
                 "Notes autosaves. Put the title on line one, RETURN for body, then use Format for headings or a checklist.",
-                "In TextEdit choose plain or rich text in Format before editing. CMD+S → CMD+SHIFT+G → enter parent path → RETURN → set name and Save."
+                "In TextEdit choose plain text (K CMD+SHIFT+T) before editing. To save into a specific folder: K CMD+S → K CMD+SHIFT+G → T /full/folder/path → K RETURN (wait for Go-to-Folder sheet to close) → click Save As field or K CMD+A → T filename.txt → click Save button or K RETURN → verify with READ_TOOL ls."
             ],
             pitfalls: [
                 "Plain text drops formatting. Check automatic .txt suffixes and smart quotes for literal content. Avoid replacing existing files."

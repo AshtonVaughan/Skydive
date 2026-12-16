@@ -93,7 +93,7 @@ package enum ActionModality: String, Codable, Sendable, CaseIterable, Comparable
         case .axShortcut:
             return "Use E <id> on a listed element or a K shortcut the app documents."
         case .menuOrPalette:
-            return "Use a MENU bar path or open the command palette (K cmd+shift+p, K f3, or K cmd+/) and type the command name."
+            return "Use a MENU bar path or open the app's command palette (K cmd+shift+p, K f3, or K cmd+/). Never open Help Search during a Save or Open sheet."
         case .zoomAndHolo:
             return "Use ZOOM on the target region for a 2x crop, then click or drag the visually grounded point."
         case .hybridNativeTool:

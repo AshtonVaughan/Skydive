@@ -114,10 +114,14 @@ public enum HybridCommand: Sendable, Equatable, Codable, CustomStringConvertible
             return .remember(scope: String(fields[1]), key: String(fields[2]), value: tail(3))
         case "FORGET" where fields.count == 2: return .forget(key: String(fields[1]))
         case "CHECKLIST" where fields.count >= 3:
-            let op = String(fields[1])
+            let op = String(fields[1]).lowercased()
             let id = String(fields[2])
             if op == "done", fields.count == 3 { return .checklist(op: op, id: id, text: nil) }
-            guard (op == "add" || op == "fail"), fields.count >= 4 else { throw invalid }
+            if op == "active" {
+                let note = fields.count >= 4 ? tail(3) : nil
+                return .checklist(op: op, id: id, text: (note?.isEmpty ?? true) ? nil : note)
+            }
+            guard (op == "add" || op == "fail" || op == "revise"), fields.count >= 4 else { throw invalid }
             return .checklist(op: op, id: id, text: tail(3))
         default: throw invalid
         }
