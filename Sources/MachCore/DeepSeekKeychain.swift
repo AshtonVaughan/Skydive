@@ -29,6 +29,7 @@ package enum DeepSeekKeychain {
     /// `DEEPSEEK_API_KEY` and `OPENROUTER_API_KEY` accounts seamlessly.
     package static func account(for provider: ModelProviderID) -> String {
         switch provider {
+        case .localMLX: return "LOCAL_MLX_API_KEY"
         case .deepseek: return account
         case .openrouter: return "OPENROUTER_API_KEY"
         case .openai: return "OPENAI_API_KEY"

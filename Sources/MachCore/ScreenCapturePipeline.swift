@@ -80,6 +80,13 @@ public actor ScreenCapturePipeline {
         overlayWindowsDidChange()
     }
 
+    /// Defaults to `.none` so screen shares never expose agent HUDs or overlays.
+    /// Set `SLIPSTREAM_RECORDABLE_UI=1` when intentionally recording product demos;
+    /// Slipstream's own ScreenCaptureKit filter still excludes this process.
+    public nonisolated static var preferredWindowSharingType: NSWindow.SharingType {
+        ProcessInfo.processInfo.environment["SLIPSTREAM_RECORDABLE_UI"] == "1" ? .readOnly : .none
+    }
+
     /// Delivered synchronously within this process, including when a panel
     /// is first created during a display capture. Other running agents get
     /// a content-free wakeup to rediscover the list of excluded applications.

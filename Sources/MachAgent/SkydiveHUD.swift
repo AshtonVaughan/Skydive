@@ -216,7 +216,7 @@ private final class HUDPanel: NSPanel {
         level = .floating
         animationBehavior = .none
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
-        sharingType = .none
+        sharingType = ScreenCapturePipeline.preferredWindowSharingType
     }
 
     // When a nonactivating panel borrows focus, its app may not own
@@ -700,7 +700,7 @@ private final class DisplayLinkProxy: NSObject {
 
 @MainActor
 final class SkydiveHUD: NSObject, NSTextFieldDelegate, NSWindowDelegate {
-    private let composer = HUDPanel(title: "Skydive", size: CGSize(width: 276, height: 48), acceptsText: true)
+    private let composer = HUDPanel(title: "Slipstream", size: CGSize(width: 276, height: 48), acceptsText: true)
     private let badge = HUDPanel(title: "Task status", size: CGSize(width: 110, height: 31))
     private let orb = HUDPanel(title: "Voice", size: CGSize(width: VoiceOrb.diameter, height: VoiceOrb.diameter))
     private let glass = HUDGlass(badge: false)

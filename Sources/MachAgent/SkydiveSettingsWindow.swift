@@ -32,7 +32,7 @@ final class SkydiveSettingsWindow: NSWindowController, NSWindowDelegate, NSToolb
             case .controls: 640
             case .memory: 358
             case .skills: 540
-            case .models: 560
+            case .models: 600
             }
         }
     }
@@ -64,7 +64,7 @@ final class SkydiveSettingsWindow: NSWindowController, NSWindowDelegate, NSToolb
         window.isReleasedWhenClosed = false
         window.isRestorable = false
         window.tabbingMode = .disallowed
-        window.sharingType = .none
+        window.sharingType = ScreenCapturePipeline.preferredWindowSharingType
         window.delegate = self
         let toolbar = NSToolbar(identifier: "Skydive.Settings")
         toolbar.delegate = self
@@ -476,6 +476,10 @@ private struct ControlSettings: View {
     let forceLocalOnly: Bool
     private var localRequired: Bool { forceLocalOnly || store.settings.mode == .observe }
     private var offline: Bool { localRequired || store.settings.localOnly }
+    private var hasLocalLoopbackPlanner: Bool {
+        store.settings.mode != .observe &&
+            store.settings.provider.isLocalLoopback(customBaseURL: store.settings.customBaseURL)
+    }
 
     private var activePreset: ProviderPreset {
         ProviderRegistry.preset(for: store.settings.provider)
@@ -510,7 +514,7 @@ private struct ControlSettings: View {
                     ForEach(ModelSpeed.allCases, id: \.self) { speed in Text(speed.rawValue).tag(speed) }
                 }
                 .pickerStyle(.segmented)
-                .disabled(offline)
+                .disabled(offline && !hasLocalLoopbackPlanner)
                 .help("Fast answers directly. Deep gives \(activePreset.displayName) more time to think.")
                 Picker("Cursor speed", selection: $store.settings.cursorSpeed) {
                     ForEach(CursorSpeed.allCases, id: \.self) { speed in
@@ -527,7 +531,9 @@ private struct ControlSettings: View {
                     .disabled(localRequired)
             } footer: {
                 Text(offline
-                     ? "Cloud requests are off. Slipstream uses local controls and on-device recognition."
+                     ? (hasLocalLoopbackPlanner
+                        ? "Local-Only Mode active. Planning runs 100% locally via \(activePreset.displayName) — zero bytes leave your Mac."
+                        : "Cloud requests are off. Slipstream uses local controls and on-device recognition.")
                      : activePreset.privacyDisclosure)
             }
             .toggleStyle(.switch)
@@ -639,18 +645,27 @@ private struct ModelSettings: View {
     @State private var key = ""
     @State private var issue: String?
     @State private var showEndpointOverrides = false
+    @State private var loopbackStatus: (text: String, online: Bool)?
 
     private var preset: ProviderPreset {
         ProviderRegistry.preset(for: store.settings.provider)
     }
 
+    private var isLocalLoopback: Bool {
+        store.settings.provider.isLocalLoopback(customBaseURL: store.settings.customBaseURL)
+    }
+
     private var showsDirectEndpointFields: Bool {
-        store.settings.provider == .ollama || store.settings.provider == .custom
+        store.settings.provider == .localMLX || store.settings.provider == .ollama || store.settings.provider == .custom
     }
 
     private var hasOverrides: Bool {
         !store.settings.customBaseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
             !store.settings.customModelName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private var loopbackTaskID: String {
+        "\(store.settings.provider.rawValue)|\(store.settings.customBaseURL)"
     }
 
     var body: some View {
@@ -696,7 +711,19 @@ private struct ModelSettings: View {
                     }
                 } else {
                     LabeledContent("API key") {
-                        SettingStatus(text: "Not required (local)", granted: true)
+                        SettingStatus(text: "Not required (100% local)", granted: true)
+                    }
+                }
+
+                if isLocalLoopback {
+                    LabeledContent("Loopback status") {
+                        if let status = loopbackStatus {
+                            SettingStatus(text: status.text, granted: status.online)
+                        } else {
+                            Text("Checking…")
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                        }
                     }
                 }
 
@@ -709,8 +736,8 @@ private struct ModelSettings: View {
                 }
 
                 HStack(alignment: .top, spacing: 10) {
-                    Image(systemName: store.settings.provider == .ollama ? "lock.shield.fill" : "hand.raised.square.fill")
-                        .foregroundStyle(store.settings.provider == .ollama ? Color.green : Color.secondary)
+                    Image(systemName: isLocalLoopback ? "lock.shield.fill" : "hand.raised.square.fill")
+                        .foregroundStyle(isLocalLoopback ? Color.green : Color.secondary)
                         .padding(.top, 2)
                         .accessibilityHidden(true)
                     VStack(alignment: .leading, spacing: 3) {
@@ -726,9 +753,9 @@ private struct ModelSettings: View {
 
                 if let issue { Text(issue).foregroundStyle(.red) }
             } header: {
-                Text("Model Provider (BYOK)")
+                Text("Model Provider")
             } footer: {
-                Text("Keys are stored only in your macOS Keychain (\(preset.keychainAccount)). Local-Only Mode and Ollama work without a cloud key.")
+                Text("Local MLX (Apple Silicon) and Ollama run 100% locally with zero API keys. Optional cloud keys are stored only in your macOS Keychain (\(preset.keychainAccount)).")
             }
 
             Section {
@@ -780,6 +807,73 @@ private struct ModelSettings: View {
                 helper.refresh()
                 try? await Task.sleep(for: .seconds(4))
             }
+        }
+        .task(id: loopbackTaskID) {
+            loopbackStatus = nil
+            let provider = store.settings.provider
+            let customBase = store.settings.customBaseURL
+            guard provider.isLocalLoopback(customBaseURL: customBase) else { return }
+            while !Task.isCancelled {
+                let latest = await Self.probeLoopbackStatus(provider: provider, customBaseURL: customBase)
+                if !Task.isCancelled {
+                    loopbackStatus = latest
+                }
+                try? await Task.sleep(for: .seconds(4))
+            }
+        }
+    }
+
+    private static func probeLoopbackStatus(
+        provider: ModelProviderID,
+        customBaseURL: String
+    ) async -> (text: String, online: Bool) {
+        guard let baseURL = ProviderRegistry.resolvedBaseURL(for: provider, customBaseURL: customBaseURL),
+              ProviderRegistry.isLoopbackURL(baseURL) else {
+            return ("Not loopback", false)
+        }
+        let hostPort: String = {
+            let host = baseURL.host ?? "127.0.0.1"
+            if let port = baseURL.port { return "\(host):\(port)" }
+            return host
+        }()
+        let probeURL: URL
+        switch provider {
+        case .localMLX:
+            var comps = URLComponents(url: baseURL, resolvingAgainstBaseURL: false)
+            comps?.path = "/health"
+            probeURL = comps?.url ?? LocalBrainHelper.defaultEndpoint.appending(path: "health")
+        case .ollama:
+            var comps = URLComponents(url: baseURL, resolvingAgainstBaseURL: false)
+            comps?.path = "/api/tags"
+            probeURL = comps?.url ?? URL(string: "http://127.0.0.1:11434/api/tags")!
+        default:
+            probeURL = baseURL.appending(path: "models")
+        }
+        guard ProviderRegistry.isLoopbackURL(probeURL) else {
+            return ("Not loopback", false)
+        }
+        var request = URLRequest(url: probeURL)
+        request.timeoutInterval = 1.0
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 1.0
+        cfg.timeoutIntervalForResource = 1.5
+        cfg.connectionProxyDictionary = [:]
+        let session = URLSession(configuration: cfg)
+        defer { session.finishTasksAndInvalidate() }
+        do {
+            let (data, response) = try await session.data(for: request)
+            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+                return ("Offline · \(hostPort)", false)
+            }
+            if provider == .localMLX,
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let ready = obj["ready"] as? Bool, !ready {
+                return ("Warming up · \(hostPort)", false)
+            }
+            return ("Online · \(hostPort)", true)
+        } catch {
+            return ("Offline · \(hostPort)", false)
         }
     }
 

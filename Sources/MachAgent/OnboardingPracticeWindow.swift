@@ -42,7 +42,7 @@ package final class OnboardingPracticeWindowController: NSObject, NSWindowDelega
         created.isReleasedWhenClosed = false
         created.isRestorable = false
         created.tabbingMode = .disallowed
-        created.sharingType = .none
+        created.sharingType = ScreenCapturePipeline.preferredWindowSharingType
         created.delegate = self
         created.contentView = makeHostingView(settingsStore: settingsStore)
         created.center()
@@ -104,6 +104,7 @@ private struct OnboardingPracticeRootView: View {
 
     @State private var step: OnboardingStep = .practice
     @State private var selectedTier: IntelligenceTier
+    @State private var localProvider: ModelProviderID
     @State private var byokProvider: ModelProviderID
     @State private var apiKeyDraft = ""
     @State private var keyConfigured = false
@@ -116,23 +117,25 @@ private struct OnboardingPracticeRootView: View {
         self.onLaunch = onLaunch
 
         let settings = settingsStore.settings
-        if settings.localOnly || settings.provider == .ollama {
+        if settings.localOnly || settings.provider == .localMLX || settings.provider == .ollama {
             _selectedTier = State(initialValue: .localOnly)
-            _byokProvider = State(initialValue: .openrouter)
-        } else if [.openrouter, .openai, .anthropic].contains(settings.provider) {
+            _localProvider = State(initialValue: settings.provider == .ollama ? .ollama : .localMLX)
+            _byokProvider = State(initialValue: .openai)
+        } else if [.openai, .anthropic, .openrouter, .deepseek].contains(settings.provider) {
             _selectedTier = State(initialValue: .byok)
+            _localProvider = State(initialValue: .localMLX)
             _byokProvider = State(initialValue: settings.provider)
         } else {
-            _selectedTier = State(initialValue: .deepseekFlash)
-            _byokProvider = State(initialValue: .openrouter)
+            _selectedTier = State(initialValue: .localOnly)
+            _localProvider = State(initialValue: .localMLX)
+            _byokProvider = State(initialValue: .openai)
         }
     }
 
     private var activeProvider: ModelProviderID {
         switch selectedTier {
-        case .deepseekFlash: .deepseek
+        case .localOnly: localProvider
         case .byok: byokProvider
-        case .localOnly: .ollama
         }
     }
 
@@ -151,6 +154,7 @@ private struct OnboardingPracticeRootView: View {
                     IntelligencePrivacyStepView(
                         settingsStore: settingsStore,
                         selectedTier: $selectedTier,
+                        localProvider: $localProvider,
                         byokProvider: $byokProvider,
                         apiKeyDraft: $apiKeyDraft,
                         keyConfigured: $keyConfigured,
@@ -264,11 +268,9 @@ private struct OnboardingPracticeRootView: View {
             Spacer()
 
             if step != .intelligence {
-                Button(step == .permissions ? "Continue (Can Finish Later)" : "Continue") {
-                    withAnimation(.easeInOut(duration: 0.18)) {
-                        if let next = OnboardingStep(rawValue: step.rawValue + 1) {
-                            step = next
-                        }
+                Button("Continue") {
+                    if let next = OnboardingStep(rawValue: step.rawValue + 1) {
+                        step = next
                     }
                 }
                 .buttonStyle(.borderedProminent)
@@ -316,15 +318,12 @@ private struct OnboardingPracticeRootView: View {
 
     private func applyTierSelection() {
         switch selectedTier {
-        case .deepseekFlash:
-            settingsStore.settings.provider = .deepseek
-            settingsStore.settings.localOnly = false
+        case .localOnly:
+            settingsStore.settings.provider = localProvider
+            settingsStore.settings.localOnly = true
         case .byok:
             settingsStore.settings.provider = byokProvider
             settingsStore.settings.localOnly = false
-        case .localOnly:
-            settingsStore.settings.provider = .ollama
-            settingsStore.settings.localOnly = true
         }
     }
 }
@@ -968,33 +967,29 @@ private struct PermissionsStepView: View {
 // MARK: - Step 3: Intelligence & Privacy
 
 private enum IntelligenceTier: String, CaseIterable, Identifiable {
-    case deepseekFlash
-    case byok
     case localOnly
+    case byok
 
     var id: String { rawValue }
 
     var title: String {
         switch self {
-        case .deepseekFlash: "DeepSeek V4.1 Flash (Recommended Default)"
-        case .byok: "BYOK (OpenRouter / OpenAI / Anthropic)"
-        case .localOnly: "100% Local (Ollama / Local-Only)"
+        case .localOnly: "100% Local on Apple Silicon (Recommended — Default)"
+        case .byok: "Optional Cloud BYOK (OpenAI / Anthropic / OpenRouter / DeepSeek)"
         }
     }
 
     var subtitle: String {
         switch self {
-        case .deepseekFlash: "Fastest cloud planning with automatic thinking escalation on deepseek-flash."
-        case .byok: "Use your own OpenRouter, OpenAI, or Anthropic key directly — zero proxy."
-        case .localOnly: "Zero cloud traffic. Runs on-device with AX, Vision OCR, and optional local Ollama."
+        case .localOnly: "Local MLX Qwen3.5-9B-4bit or Ollama qwen3.5:9b · Zero bytes leave your Mac · $0 API bills."
+        case .byok: "Opt in with your own cloud API key directly — zero proxy, stored only in macOS Keychain."
         }
     }
 
     var icon: String {
         switch self {
-        case .deepseekFlash: "bolt.fill"
-        case .byok: "key.fill"
         case .localOnly: "lock.laptopcomputer"
+        case .byok: "key.fill"
         }
     }
 }
@@ -1002,6 +997,7 @@ private enum IntelligenceTier: String, CaseIterable, Identifiable {
 private struct IntelligencePrivacyStepView: View {
     @ObservedObject var settingsStore: AppSettingsStore
     @Binding var selectedTier: IntelligenceTier
+    @Binding var localProvider: ModelProviderID
     @Binding var byokProvider: ModelProviderID
     @Binding var apiKeyDraft: String
     @Binding var keyConfigured: Bool
@@ -1009,13 +1005,13 @@ private struct IntelligencePrivacyStepView: View {
     @Binding var keyStatusMessage: String?
     @Binding var keyErrorMessage: String?
 
-    private let byokChoices: [ModelProviderID] = [.openrouter, .openai, .anthropic]
+    private let localChoices: [ModelProviderID] = [.localMLX, .ollama]
+    private let byokChoices: [ModelProviderID] = [.openai, .anthropic, .openrouter, .deepseek]
 
     private var activeProvider: ModelProviderID {
         switch selectedTier {
-        case .deepseekFlash: .deepseek
+        case .localOnly: localProvider
         case .byok: byokProvider
-        case .localOnly: .ollama
         }
     }
 
@@ -1029,7 +1025,7 @@ private struct IntelligencePrivacyStepView: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Intelligence & Privacy")
                         .font(.headline)
-                    Text("Choose how Slipstream plans multi-step goals. API keys live exclusively in macOS Keychain — never in preferences or logs.")
+                    Text("Slipstream defaults to 100% on-device Apple Silicon intelligence with zero cloud traffic and $0 API bills. Cloud BYOK is always optional.")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                 }
@@ -1038,6 +1034,22 @@ private struct IntelligencePrivacyStepView: View {
                     ForEach(IntelligenceTier.allCases) { tier in
                         tierRow(tier)
                     }
+                }
+
+                if selectedTier == .localOnly {
+                    HStack(spacing: 10) {
+                        Text("Local Engine:")
+                            .font(.callout.weight(.medium))
+                        Picker("Local Engine", selection: $localProvider) {
+                            ForEach(localChoices, id: \.self) { provider in
+                                Text(provider == .localMLX ? "Local MLX (Qwen3.5-9B-4bit)" : "Ollama (qwen3.5:9b)")
+                                    .tag(provider)
+                            }
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.segmented)
+                    }
+                    .padding(.top, 2)
                 }
 
                 if selectedTier == .byok {
@@ -1062,7 +1074,7 @@ private struct IntelligencePrivacyStepView: View {
                             .font(.callout.weight(.semibold))
                             .foregroundStyle(selectedTier == .localOnly ? .green : Color.accentColor)
                         Spacer()
-                        Text(selectedTier == .localOnly ? "100% On-Device" : activePreset.displayName)
+                        Text(selectedTier == .localOnly ? "100% On-Device · $0 API bills" : activePreset.displayName)
                             .font(.caption.weight(.semibold))
                             .padding(.horizontal, 8)
                             .padding(.vertical, 3)

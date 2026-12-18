@@ -27,6 +27,7 @@ package func runDoctor(_ options: ArraySlice<String>) async throws {
             mach-agent doctor [--json] [--live-check]
 
             Runs hardware, OS, macOS TCC permission, Accessibility, ScreenCaptureKit,
+            local loopback brain (Local MLX 127.0.0.1:4791 & Ollama 127.0.0.1:11434),
             optional local Holo-3.1-0.8B helper, BYOK/Keychain credential readiness,
             and synthetic coordinate/parser checks. Never prints secret values.
             """)
@@ -114,6 +115,24 @@ package struct DoctorHoloCheck: Codable, Sendable, Equatable {
     package let detail: String
 }
 
+package struct DoctorLocalBrainEndpoint: Codable, Sendable, Equatable {
+    package let provider: String
+    package let endpoint: String
+    package let online: Bool
+    package let ready: Bool
+    package let model: String?
+    package let latencyMs: Double?
+    package let detail: String
+}
+
+package struct DoctorLocalBrainCheck: Codable, Sendable, Equatable {
+    package let status: DoctorCheckStatus
+    package let localOnlyReady: Bool
+    package let localMLX: DoctorLocalBrainEndpoint
+    package let ollama: DoctorLocalBrainEndpoint
+    package let detail: String
+}
+
 package struct DoctorProviderCredentialStatus: Codable, Sendable, Equatable {
     package let provider: String
     package let envVar: String
@@ -154,6 +173,7 @@ package struct DoctorReport: Codable, Sendable, Equatable {
     package let voiceUsageDescriptionsPresent: Bool
     package let functionalAX: DoctorFunctionalAXCheck
     package let screenCaptureKit: DoctorScreenCaptureCheck
+    package let localBrain: DoctorLocalBrainCheck
     package let holoHelper: DoctorHoloCheck
     package let credentials: DoctorCredentialsCheck
     package let syntheticCheck: DoctorSyntheticCheck
@@ -170,6 +190,7 @@ extension DoctorReport {
             .allSatisfy { Bundle.main.object(forInfoDictionaryKey: $0) is String }
         let functionalAX = probeFunctionalAX(liveCheck: liveCheck)
         let screenCaptureKit = await probeScreenCaptureKit(liveCheck: liveCheck)
+        let localBrain = await probeLocalBrain()
         let holoHelper = await probeHoloHelper()
         let credentials = probeCredentials(
             environment: ProcessInfo.processInfo.environment,
@@ -184,6 +205,7 @@ extension DoctorReport {
             voiceUsageDescriptionsPresent: voiceUsageDescriptionsPresent,
             functionalAX: functionalAX,
             screenCaptureKit: screenCaptureKit,
+            localBrain: localBrain,
             holoHelper: holoHelper,
             credentials: credentials,
             syntheticCheck: syntheticCheck,
@@ -196,7 +218,9 @@ extension DoctorReport {
         environment: [String: String],
         keychainConfigured: Bool = false,
         keychainNeedsResave: Bool = false,
-        holoOnline: Bool = false
+        holoOnline: Bool = false,
+        localMLXOnline: Bool = false,
+        ollamaOnline: Bool = false
     ) -> DoctorReport {
         let hardware = probeHardware()
         let permissions: [DoctorPermissionCheck] = [
@@ -231,6 +255,38 @@ extension DoctorReport {
             latencyMs: 3.2,
             detail: "ScreenCaptureKit ready (1 display, 4 shareable windows)."
         )
+        let localMLX = DoctorLocalBrainEndpoint(
+            provider: ModelProviderID.localMLX.rawValue,
+            endpoint: "http://127.0.0.1:4791/health",
+            online: localMLXOnline,
+            ready: localMLXOnline,
+            model: localMLXOnline ? ProviderRegistry.preset(for: .localMLX).defaultFastModel : nil,
+            latencyMs: localMLXOnline ? 1.8 : nil,
+            detail: localMLXOnline
+                ? "Local MLX brain online and ready (mlx-community/Qwen3.5-9B-4bit)."
+                : "Local MLX brain offline on http://127.0.0.1:4791/health (auto-starts when Slipstream launches)."
+        )
+        let ollama = DoctorLocalBrainEndpoint(
+            provider: ModelProviderID.ollama.rawValue,
+            endpoint: "http://127.0.0.1:11434/api/tags",
+            online: ollamaOnline,
+            ready: ollamaOnline,
+            model: ollamaOnline ? ProviderRegistry.preset(for: .ollama).defaultFastModel : nil,
+            latencyMs: ollamaOnline ? 2.4 : nil,
+            detail: ollamaOnline
+                ? "Ollama loopback online (qwen3.5:9b)."
+                : "Ollama loopback offline on http://127.0.0.1:11434/api/tags."
+        )
+        let localReady = localMLX.ready || ollama.ready
+        let localBrain = DoctorLocalBrainCheck(
+            status: localReady ? .pass : .warn,
+            localOnlyReady: localReady,
+            localMLX: localMLX,
+            ollama: ollama,
+            detail: localReady
+                ? "Local-Only brain ready on loopback (\(localMLX.ready ? "Local MLX" : "Ollama")). Zero bytes leave this Mac."
+                : "No local loopback brain currently running on 127.0.0.1:4791 (Local MLX) or 127.0.0.1:11434 (Ollama)."
+        )
         let holo = DoctorHoloCheck(
             optional: true,
             endpoint: "http://127.0.0.1:4790",
@@ -255,6 +311,7 @@ extension DoctorReport {
             voiceUsageDescriptionsPresent: true,
             functionalAX: ax,
             screenCaptureKit: sck,
+            localBrain: localBrain,
             holoHelper: holo,
             credentials: credentials,
             syntheticCheck: synthetic,
@@ -268,6 +325,7 @@ extension DoctorReport {
         voiceUsageDescriptionsPresent: Bool,
         functionalAX: DoctorFunctionalAXCheck,
         screenCaptureKit: DoctorScreenCaptureCheck,
+        localBrain: DoctorLocalBrainCheck,
         holoHelper: DoctorHoloCheck,
         credentials: DoctorCredentialsCheck,
         syntheticCheck: DoctorSyntheticCheck,
@@ -277,6 +335,7 @@ extension DoctorReport {
             hardware.status,
             functionalAX.status,
             screenCaptureKit.status,
+            localBrain.status,
             holoHelper.status,
             credentials.status,
             syntheticCheck.status
@@ -309,6 +368,7 @@ extension DoctorReport {
             voiceUsageDescriptionsPresent: voiceUsageDescriptionsPresent,
             functionalAX: functionalAX,
             screenCaptureKit: screenCaptureKit,
+            localBrain: localBrain,
             holoHelper: holoHelper,
             credentials: credentials,
             syntheticCheck: syntheticCheck,
@@ -526,6 +586,156 @@ extension DoctorReport {
                 shareableWindowCount: nil,
                 latencyMs: elapsed,
                 detail: "ScreenCaptureKit enumeration failed: \(error.localizedDescription)"
+            )
+        }
+    }
+
+    private static func probeLocalBrain() async -> DoctorLocalBrainCheck {
+        async let mlxResult = probeLocalMLXHealth()
+        async let ollamaResult = probeOllamaTags()
+        let (localMLX, ollama) = await (mlxResult, ollamaResult)
+
+        let readyBackends = [
+            localMLX.ready ? "Local MLX (127.0.0.1:4791)" : nil,
+            ollama.ready ? "Ollama (127.0.0.1:11434)" : nil
+        ].compactMap { $0 }
+        let localOnlyReady = !readyBackends.isEmpty
+        let status: DoctorCheckStatus = localOnlyReady ? .pass : .warn
+        let detail: String
+        if localOnlyReady {
+            detail = "Local-Only brain ready via \(readyBackends.joined(separator: " + ")). Zero bytes leave your Mac."
+        } else if localMLX.online || ollama.online {
+            detail = "Local loopback server reachable but model is still loading or not pulled yet."
+        } else {
+            detail = "No local loopback brain running on 127.0.0.1:4791 (Local MLX) or 127.0.0.1:11434 (Ollama); Local MLX auto-starts with Slipstream."
+        }
+        return DoctorLocalBrainCheck(
+            status: status,
+            localOnlyReady: localOnlyReady,
+            localMLX: localMLX,
+            ollama: ollama,
+            detail: detail
+        )
+    }
+
+    private static func probeLocalMLXHealth() async -> DoctorLocalBrainEndpoint {
+        let healthURL = LocalBrainHelper.defaultEndpoint.appending(path: "health")
+        var request = URLRequest(url: healthURL)
+        request.timeoutInterval = 0.75
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 0.75
+        cfg.timeoutIntervalForResource = 1.0
+        cfg.connectionProxyDictionary = [:]
+        let session = URLSession(configuration: cfg)
+        defer { session.finishTasksAndInvalidate() }
+
+        let start = MachClock.nowNanos()
+        do {
+            let (data, response) = try await session.data(for: request)
+            let elapsed = (MachClock.elapsedMs(since: start) * 100).rounded() / 100
+            guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
+                return DoctorLocalBrainEndpoint(
+                    provider: ModelProviderID.localMLX.rawValue,
+                    endpoint: healthURL.absoluteString,
+                    online: false,
+                    ready: false,
+                    model: nil,
+                    latencyMs: elapsed,
+                    detail: "Local MLX brain offline on \(healthURL.absoluteString) (non-200 response)."
+                )
+            }
+            struct HealthPayload: Decodable {
+                let ok: Bool?
+                let ready: Bool?
+                let model: String?
+            }
+            let payload = try? JSONDecoder().decode(HealthPayload.self, from: data)
+            let online = payload?.ok ?? true
+            let ready = online && (payload?.ready ?? true)
+            let modelName = payload?.model ?? ProviderRegistry.preset(for: .localMLX).defaultFastModel
+            return DoctorLocalBrainEndpoint(
+                provider: ModelProviderID.localMLX.rawValue,
+                endpoint: healthURL.absoluteString,
+                online: online,
+                ready: ready,
+                model: modelName,
+                latencyMs: elapsed,
+                detail: ready
+                    ? "Local MLX brain online and ready (\(modelName)) in \(elapsed) ms."
+                    : "Local MLX brain reachable on \(healthURL.absoluteString) but still warming up."
+            )
+        } catch {
+            return DoctorLocalBrainEndpoint(
+                provider: ModelProviderID.localMLX.rawValue,
+                endpoint: healthURL.absoluteString,
+                online: false,
+                ready: false,
+                model: nil,
+                latencyMs: nil,
+                detail: "Local MLX brain offline on \(healthURL.absoluteString) (auto-starts when Slipstream launches)."
+            )
+        }
+    }
+
+    private static func probeOllamaTags() async -> DoctorLocalBrainEndpoint {
+        let tagsURL = URL(string: "http://127.0.0.1:11434/api/tags")!
+        var request = URLRequest(url: tagsURL)
+        request.timeoutInterval = 0.75
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 0.75
+        cfg.timeoutIntervalForResource = 1.0
+        cfg.connectionProxyDictionary = [:]
+        let session = URLSession(configuration: cfg)
+        defer { session.finishTasksAndInvalidate() }
+
+        let start = MachClock.nowNanos()
+        do {
+            let (data, response) = try await session.data(for: request)
+            let elapsed = (MachClock.elapsedMs(since: start) * 100).rounded() / 100
+            guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
+                return DoctorLocalBrainEndpoint(
+                    provider: ModelProviderID.ollama.rawValue,
+                    endpoint: tagsURL.absoluteString,
+                    online: false,
+                    ready: false,
+                    model: nil,
+                    latencyMs: elapsed,
+                    detail: "Ollama loopback offline on \(tagsURL.absoluteString) (non-200 response)."
+                )
+            }
+            struct TagsPayload: Decodable {
+                struct ModelEntry: Decodable { let name: String }
+                let models: [ModelEntry]?
+            }
+            let payload = try? JSONDecoder().decode(TagsPayload.self, from: data)
+            let names = (payload?.models ?? []).map(\.name)
+            let preferred = names.first(where: { $0.localizedCaseInsensitiveContains("qwen3.5") }) ?? names.first
+            let ready = !names.isEmpty
+            let sample = names.prefix(3).joined(separator: ", ")
+            return DoctorLocalBrainEndpoint(
+                provider: ModelProviderID.ollama.rawValue,
+                endpoint: tagsURL.absoluteString,
+                online: true,
+                ready: ready,
+                model: preferred,
+                latencyMs: elapsed,
+                detail: ready
+                    ? "Ollama loopback online (\(names.count) model(s): \(sample)) in \(elapsed) ms."
+                    : "Ollama loopback online on 127.0.0.1:11434 but no models installed (run: ollama pull qwen3.5:9b)."
+            )
+        } catch {
+            return DoctorLocalBrainEndpoint(
+                provider: ModelProviderID.ollama.rawValue,
+                endpoint: tagsURL.absoluteString,
+                online: false,
+                ready: false,
+                model: nil,
+                latencyMs: nil,
+                detail: "Ollama loopback offline on \(tagsURL.absoluteString)."
             )
         }
     }
@@ -767,6 +977,9 @@ extension DoctorReport {
         lines.append("Runtime & Functional Checks:")
         lines.append("  [\(functionalAX.status.symbol)] Accessibility (live): \(functionalAX.detail)")
         lines.append("  [\(screenCaptureKit.status.symbol)] ScreenCaptureKit: \(screenCaptureKit.detail)")
+        lines.append("  [\(localBrain.status.symbol)] Local-Only Brain (MLX / Ollama): \(localBrain.detail)")
+        lines.append("      - Local MLX (127.0.0.1:4791): \(localBrain.localMLX.detail)")
+        lines.append("      - Ollama (127.0.0.1:11434): \(localBrain.ollama.detail)")
         lines.append("  [\(holoHelper.status.symbol)] Local Holo-3.1-0.8B (optional): \(holoHelper.detail)")
         lines.append("  [\(credentials.status.symbol)] Cloud / BYOK Credentials: \(credentials.detail)")
         lines.append("  [\(syntheticCheck.status.symbol)] Synthetic Coordinate & Parser Check: \(syntheticCheck.detail)")

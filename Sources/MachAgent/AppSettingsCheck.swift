@@ -10,7 +10,8 @@ func checkAppSettings() throws {
     defer { try? manager.removeItem(at: folder) }
     let store = AppSettingsStore(file: file)
     guard store.settings.mode == .collaborate, store.settings.modelSpeed == .fast, store.settings.cursorSpeed == .balanced,
-          !store.settings.keepFocus, !store.settings.localOnly, store.settings.customInstructions.isEmpty,
+          !store.settings.keepFocus, store.settings.localOnly, store.settings.provider == .localMLX,
+          store.settings.customInstructions.isEmpty,
           store.saveError == nil else { throw AgentError("Incorrect desktop settings defaults.") }
 
     let instructions = "Prefer “Quarterly” filenames.\nUse metric units."
@@ -18,17 +19,25 @@ func checkAppSettings() throws {
     store.settings.modelSpeed = .deep
     store.settings.cursorSpeed = .deliberate
     store.settings.keepFocus = true
-    store.settings.localOnly = true
+    store.settings.localOnly = false
     store.settings.customInstructions = instructions
     let reloaded = AppSettingsStore(file: file)
     let permissions = try manager.attributesOfItem(atPath: file.path)[.posixPermissions] as? NSNumber
     let stored = try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any]
     guard store.saveError == nil, reloaded.saveError == nil, reloaded.settings == store.settings,
+          !reloaded.settings.localOnly, reloaded.settings.provider == .localMLX,
           permissions?.intValue == 0o600, let stored, Set(stored.keys) == [
               "mode", "modelSpeed", "cursorSpeed", "keepFocus", "localOnly", "customInstructions",
               "ambientTimelineEnabled", "readOnlyNativeToolsEnabled", "autoSkillDistillationEnabled"
           ], try manager.contentsOfDirectory(atPath: folder.path) == ["settings.json"] else {
         throw AgentError("Settings failed to round-trip privately.")
+    }
+
+    store.settings.provider = .deepseek
+    let reloadedRemote = AppSettingsStore(file: file)
+    guard reloadedRemote.saveError == nil, reloadedRemote.settings.provider == .deepseek,
+          !reloadedRemote.settings.localOnly else {
+        throw AgentError("Non-default provider failed to round-trip.")
     }
 
     let context = StructuredDesktopContext(objective: "Save the draft", application: "Fixture",
@@ -51,10 +60,17 @@ func checkAppSettings() throws {
               try messages(" \n ") == plain else { throw AgentError("Custom instructions were misplaced or dropped.") }
     }
 
-    try Data(#"{"localOnly":true}"#.utf8).write(to: file)
-    let partial = AppSettingsStore(file: file)
-    guard partial.settings.localOnly, partial.settings.mode == .collaborate, partial.saveError == nil else {
-        throw AgentError("Missing preferences erased an existing setting.")
+    try Data(#"{"localOnly":false}"#.utf8).write(to: file)
+    let partialFalse = AppSettingsStore(file: file)
+    guard !partialFalse.settings.localOnly, partialFalse.settings.mode == .collaborate,
+          partialFalse.settings.provider == .localMLX, partialFalse.saveError == nil else {
+        throw AgentError("Explicit localOnly=false was not preserved on decode.")
+    }
+    try Data(#"{"mode":"Control"}"#.utf8).write(to: file)
+    let partialDefault = AppSettingsStore(file: file)
+    guard partialDefault.settings.localOnly, partialDefault.settings.mode == .control,
+          partialDefault.settings.provider == .localMLX, partialDefault.saveError == nil else {
+        throw AgentError("Missing preferences erased default local-only settings.")
     }
     let invalid = Data("invalid".utf8)
     try invalid.write(to: file)

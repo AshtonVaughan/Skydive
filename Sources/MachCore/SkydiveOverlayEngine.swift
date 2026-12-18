@@ -19,7 +19,7 @@ private final class GuidePanel: NSPanel {
         isExcludedFromWindowsMenu = true
         isOpaque = false
         ignoresMouseEvents = !interactive
-        sharingType = .none
+        sharingType = ScreenCapturePipeline.preferredWindowSharingType
         backgroundColor = .clear
         hasShadow = false
         animationBehavior = .none

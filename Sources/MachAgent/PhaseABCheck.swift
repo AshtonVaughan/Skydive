@@ -15,9 +15,10 @@ package func checkPhaseABFeatures() async throws {
     try checkTemporalConfirmationGuard()
     try checkActionSafetyAndTickets()
     try checkProviderRegistry()
+    try await checkLocalOnlyNetworkGuardAndThinkStripping()
     try checkAXDispatchOutcome()
     try checkLocalGroundingCoordSpace()
-    print("Phase A & B checks passed for adaptive endpointing, partial voice steering safety, temporal confirmation guard, typed safety policy/tickets, BYOK provider registry, AX outcome classification, and Holo norm_1000/px coordinates.")
+    print("Phase A & B checks passed for adaptive endpointing, partial voice steering safety, temporal confirmation guard, typed safety policy/tickets, Local-Only MLX provider registry & loopback network guard, AX outcome classification, and Holo norm_1000/px coordinates.")
 }
 
 // MARK: - 1. Adaptive Endpointing
@@ -303,8 +304,33 @@ private func checkActionSafetyAndTickets() throws {
 // MARK: - 5. ProviderRegistry
 
 private func checkProviderRegistry() throws {
-    guard ProviderRegistry.defaultProvider == .deepseek else {
-        throw AgentError("ProviderRegistry defaultProvider must be .deepseek.")
+    guard ProviderRegistry.defaultProvider == .localMLX,
+          ModelProviderID.allCases.first == .localMLX else {
+        throw AgentError("ProviderRegistry defaultProvider must be .localMLX and first in ModelProviderID.")
+    }
+
+    let defaults = AppSettings()
+    guard defaults.localOnly == true, defaults.provider == .localMLX else {
+        throw AgentError("AppSettings must default to localOnly=true and provider=.localMLX.")
+    }
+
+    let localMLX = ProviderRegistry.preset(for: .localMLX)
+    guard localMLX.displayName == "Local MLX (Apple Silicon)",
+          localMLX.defaultBaseURL == "http://127.0.0.1:4791/v1",
+          localMLX.defaultFastModel == "mlx-community/Qwen3.5-9B-4bit",
+          localMLX.defaultDeepModel == "mlx-community/Qwen3.5-9B-4bit",
+          !localMLX.requiresAPIKey,
+          localMLX.wireFormat == .openAICompatible,
+          localMLX.keychainAccount == "LOCAL_MLX_API_KEY",
+          localMLX.environmentVariable == "SLIPSTREAM_LOCAL_MLX_KEY" else {
+        throw AgentError("Local MLX preset mismatch.")
+    }
+
+    let ollama = ProviderRegistry.preset(for: .ollama)
+    guard ollama.defaultFastModel == "qwen3.5:9b",
+          ollama.defaultDeepModel == "qwen3.5:9b",
+          !ollama.requiresAPIKey else {
+        throw AgentError("Ollama preset mismatch: expected qwen3.5:9b.")
     }
 
     let deepseek = ProviderRegistry.preset(for: .deepseek)
@@ -314,10 +340,32 @@ private func checkProviderRegistry() throws {
         throw AgentError("DeepSeek preset mismatch: expected deepseek-flash @ https://api.deepseek.com/v1.")
     }
 
-    // Verify all 6 presets exist and contain zero references to DeepSeek Pro.
-    guard ProviderRegistry.allPresets.count == 6,
-          ModelProviderID.allCases.count == 6 else {
-        throw AgentError("ProviderRegistry expected 6 presets, found \(ProviderRegistry.allPresets.count).")
+    // Verify all 7 presets exist and contain zero references to DeepSeek Pro.
+    guard ProviderRegistry.allPresets.count == 7,
+          ModelProviderID.allCases.count == 7 else {
+        throw AgentError("ProviderRegistry expected 7 presets, found \(ProviderRegistry.allPresets.count).")
+    }
+
+    // Verify strict loopback URL & provider classification.
+    guard ProviderRegistry.isLoopbackURL(URL(string: "http://127.0.0.1:4791/v1/chat/completions")!),
+          ProviderRegistry.isLoopbackURL(URL(string: "http://localhost:11434/v1/chat/completions")!),
+          ProviderRegistry.isLoopbackURL(URL(string: "http://[::1]:4791/v1/chat/completions")!),
+          !ProviderRegistry.isLoopbackURL(URL(string: "https://api.deepseek.com/v1/chat/completions")!),
+          !ProviderRegistry.isLoopbackURL(URL(string: "https://127.0.0.1.evil.example/v1/chat/completions")!),
+          !ProviderRegistry.isLoopbackURL(URL(string: "file:///tmp/model")!) else {
+        throw AgentError("ProviderRegistry.isLoopbackURL misclassified a loopback or remote URL.")
+    }
+
+    guard ModelProviderID.localMLX.isLocalLoopback(),
+          ModelProviderID.ollama.isLocalLoopback(),
+          ModelProviderID.custom.isLocalLoopback(customBaseURL: "http://127.0.0.1:8080/v1"),
+          ModelProviderID.custom.isLocalLoopback(customBaseURL: "http://localhost:8080/v1"),
+          !ModelProviderID.custom.isLocalLoopback(customBaseURL: "https://api.example.com/v1"),
+          !ModelProviderID.localMLX.isLocalLoopback(customBaseURL: "https://api.example.com/v1"),
+          !ModelProviderID.deepseek.isLocalLoopback(),
+          !ModelProviderID.openai.isLocalLoopback(),
+          !ModelProviderID.anthropic.isLocalLoopback() else {
+        throw AgentError("ModelProviderID.isLocalLoopback misclassified a provider.")
     }
 
     for preset in ProviderRegistry.allPresets {
@@ -350,6 +398,84 @@ private func checkProviderRegistry() throws {
                 throw AgentError("ProviderRegistry resolved empty model name for \(preset.id.rawValue).")
             }
         }
+    }
+}
+
+private func checkLocalOnlyNetworkGuardAndThinkStripping() async throws {
+    let fromDefaults = DeepSeekCloudBrain.BrainConfig.fromSettings(AppSettings())
+    guard fromDefaults.provider == .localMLX, fromDefaults.enforceLocalOnly == true else {
+        throw AgentError("BrainConfig.fromSettings did not propagate default localOnly=true and provider=.localMLX.")
+    }
+
+    // Remote provider with enforceLocalOnly=true must be blocked before any network call.
+    let context = StructuredDesktopContext(
+        objective: "Open Notes",
+        application: "Finder",
+        window: "Desktop",
+        observationId: "local-guard-test",
+        visibleElements: []
+    )
+    let blockedDeepSeek = DeepSeekCloudBrain(
+        config: .init(provider: .deepseek, enforceLocalOnly: true)
+    )
+    var planBlocked = false
+    do {
+        _ = try await blockedDeepSeek.planTurn(
+            systemPrompt: "Test",
+            history: [],
+            stateJSON: "{}",
+            context: context,
+            model: .flash
+        )
+    } catch {
+        planBlocked = error.localizedDescription.contains("Local-Only Mode blocked a remote request")
+    }
+    guard planBlocked else {
+        throw AgentError("DeepSeekCloudBrain.planTurn did not block remote DeepSeek host when enforceLocalOnly=true.")
+    }
+
+    let blockedCustom = DeepSeekCloudBrain(
+        config: .init(
+            provider: .custom,
+            customBaseURL: "https://remote.example.com/v1",
+            customModelName: "remote-vlm",
+            enforceLocalOnly: true
+        )
+    )
+    var collectBlocked = false
+    do {
+        _ = try await blockedCustom.collect(prompt: "Open Notes", context: context)
+    } catch {
+        collectBlocked = error.localizedDescription.contains("Local-Only Mode blocked a remote request")
+    }
+    guard collectBlocked else {
+        throw AgentError("DeepSeekCloudBrain.collect did not block remote custom host when enforceLocalOnly=true.")
+    }
+
+    // Verify inline and split-chunk <think>...</think> blocks are stripped cleanly.
+    var fullDecoder = ActionDecoder(planning: true)
+    let fullActions = try fullDecoder.receiveFullText(
+        "<think>\nStep 1: inspect screen\n</think>\nOPEN Notes\nDONE Opened Notes",
+        elapsedMs: 12.0
+    )
+    guard fullActions == [.open("Notes"), .completed("Opened Notes")] else {
+        throw AgentError("ActionDecoder failed to strip <think>...</think> from full text: \(fullActions).")
+    }
+
+    var streamDecoder = ActionDecoder(planning: true)
+    let sseLines = [
+        #"data: {"choices":[{"delta":{"content":"<thi"},"finish_reason":null}]}"#,
+        #"data: {"choices":[{"delta":{"content":"nk>internal reasoning\nmore thought</thi"},"finish_reason":null}]}"#,
+        #"data: {"choices":[{"delta":{"content":"nk>OPEN Safari\nDONE Opened Safari"},"finish_reason":null}]}"#,
+        #"data: {"choices":[{"delta":{},"finish_reason":"stop"}]}"#,
+        "data: [DONE]"
+    ]
+    var streamedActions: [DesktopAction] = []
+    for line in sseLines {
+        streamedActions.append(contentsOf: try streamDecoder.receive(line, elapsedMs: 10.0))
+    }
+    guard streamedActions == [.open("Safari"), .completed("Opened Safari")] else {
+        throw AgentError("ActionDecoder failed to strip split-chunk <think>...</think> in SSE stream: \(streamedActions).")
     }
 }
 

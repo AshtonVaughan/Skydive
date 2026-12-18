@@ -1,28 +1,31 @@
 # Slipstream
 
-> Open-source native macOS Apple Silicon computer-use app and stdio MCP server by Ashton Vaughan (MIT License). Your Mac sees the screen, hears you, and acts — with zero-copy ScreenCaptureKit + Metal 4 perception, background Accessibility co-presence, deterministic human takeover, and BYOK or 100% local-only inference.
+> Open-source native macOS Apple Silicon computer-use app and stdio MCP server by Ashton Vaughan (MIT License). **100% Local-Only by default** (`localOnly = true`, Local MLX `Qwen3.5-9B-4bit` on `127.0.0.1:4791` or Ollama `qwen3.5:9b` on `127.0.0.1:11434`, works with Wi-Fi OFF, $0 API bills, hard non-loopback network guard) with zero-copy ScreenCaptureKit + Metal 4 perception, background Accessibility co-presence, deterministic human takeover, and strictly opt-in cloud BYOK.
 
 ## Runtime & Build Facts
 - Platform: macOS Apple Silicon (`arm64`), macOS 15+ base deployment target.
+- Distribution: **5.27 MB** native Apple Silicon `.dmg` (`dist/Slipstream-<ver>-arm64.dmg` + `.sha256`).
 - GPU acceleration: Metal 4 compute paths require macOS 26+ on supported Apple Silicon.
 - Implementation: Native Swift / Apple Silicon, built with the Swift 6 toolchain (`Package.swift` uses `swift-tools-version: 6.0` with Swift 5 language mode targets).
+- Default Privacy Posture: `localOnly = true`, `provider = .localMLX`, hard non-loopback HTTP guard in `DeepSeekCloudBrain` (via `ProviderRegistry.isLoopbackURL(_:)` allowing only `127.0.0.1`, `localhost`, `::1`), and default `NSWindow.SharingType.none` screen-share protection (explicit demo opt-in via `SLIPSTREAM_RECORDABLE_UI=1`).
 - Repository: https://github.com/AshtonVaughan/Slipstream
 - License: MIT (`Copyright (c) 2026 Ashton Vaughan`)
 
 ## Architecture Highlights
+- **100% Local-Only Default:** Boots with `localOnly = true` and `Local MLX` (`mlx-community/Qwen3.5-9B-4bit` via `services/local_brain_server.py` on `http://127.0.0.1:4791/v1`) or `Ollama` (`qwen3.5:9b` on `http://127.0.0.1:11434/v1`), plus optional `Holo-3.1-0.8B` MLX 8-bit fast coordinate grounder (`services/holo_server.py` on `http://127.0.0.1:4790`). Any non-loopback request is hard-rejected while `localOnly = true`.
 - **Perception:** Zero-copy `ScreenCaptureKit` (`SCStream`) to `MTLTexture` + Metal tile diffing (`MetalPerceptionEngine`), `SCContentFilter` overlay isolation (0 overlay pixels leaked to perception), Vision OCR, Accessibility tree (`UniversalAppObserver`), and `PastForward` experience cache.
 - **Work-in-Background AX Mode:** Issues `AXPress` / `AXValue` actions directly on background windows with 0 px cursor theft and 0 focus steals.
 - **Voice & Steering:** On-device Apple Speech Recognition (`SpeechEngine`) with command-aware adaptive endpointing (`280 ms` short commands, `480 ms` standard utterances), `VoiceSteeringClassifier` (partial transcripts limited strictly to non-mutating `hardStop`/`pause`; `.undo` requires finalization), and `TemporalConfirmationGuard` (`utteranceStartedAt >= confirmationPresentedAt`).
 - **Safety & Takeover:** `InputLease` + `InputFence` deterministic epoch-fenced physical takeover (`0.57 ms` p50 halt, 0 post-barrier commits) + double-Escape (`<= 1.0 s`) hard cancel; `ActionSafetyPolicy` typed 4-tier risk classification; `ObservationImage` pre-JPEG opaque-black redaction of `AXSecureTextField` and `AXProtectedContent`.
-- **Click-Through Overlays:** Non-activating floating capsule HUD (`Control+Space`), voice orb (`Control+Option+D`), 120 Hz glowing cursor/ripples, and click-through Teach annotations.
-- **Zero-Key Practice Onboarding:** Interactive local onboarding that lets users test overlays, takeover, and local controls before adding any API key.
+- **Click-Through Overlays & Screen-Share Privacy:** Non-activating floating capsule HUD (`Control+Space`), voice orb (`Control+Option+D`), 120 Hz glowing cursor/ripples, and click-through Teach annotations. Windows default to `NSWindow.SharingType.none` (invisible on Zoom/Meet/recordings); set `SLIPSTREAM_RECORDABLE_UI=1` to enable `.readOnly` for intentional demo recording.
+- **Zero-Key Practice Sandbox:** Interactive local onboarding that lets users test overlays, takeover, and local controls immediately without an API key or network access.
 
 ## CLI Commands (`/Applications/Slipstream.app/Contents/MacOS/Slipstream` or `.build/release/mach-agent`)
 - `hud` (default): Launch floating translucent capsule HUD, menu bar controls, and Settings (`Cmd+,`).
 - `mcp [--print-config [claude|codex|cursor|gemini|all]]`: Run native stdio JSON-RPC 2.0 MCP server, or print ready-to-paste client configs.
-- `doctor [--json] [--live-check]`: Inspect Apple Silicon hardware, macOS/Metal 4 readiness, TCC permissions, live AX/ScreenCaptureKit, local Holo status, and BYOK Keychain/env configuration (never prints secrets).
+- `doctor [--json] [--live-check]`: Inspect Apple Silicon hardware, macOS/Metal 4 readiness, TCC permissions, live AX/ScreenCaptureKit, local MLX/Holo/Ollama status, and optional BYOK Keychain/env configuration (never prints secrets).
 - `react [--window-title <title>] [--duration <s>] [--fps 60..120] [--dry-run]`: Low-latency Metal 4 visual reflex loop (requires macOS 26+).
-- `self-test`: Run built-in synthetic perception, coordinate, safety policy, takeover, voice, overlay, persistence, and MCP/doctor verification checks (requires macOS 26+ for Metal 4 checks).
+- `self-test`: Run built-in synthetic perception, coordinate, safety policy, takeover, voice, overlay, persistence, loopback-guard, and MCP/doctor verification checks (requires macOS 26+ for Metal 4 checks).
 - `complete-goal --goal <text> [--execute] [--local-only]`: Multi-step goal planner/executor (previews unless `--execute`).
 - `route --prompt <text> [--execute] [--local-only] [--share-screen]`: Single-step hybrid router.
 - `assist --prompt <text> [--local-only]`: Preview-only guided action.
@@ -37,30 +40,33 @@
 - `desktop_list_apps`: Enumerate running GUI applications and windows.
 - `desktop_stop`: Fast-path same-pipe preemption that cancels in-flight MCP calls and revokes active observation tokens.
 
-## BYOK & Local Providers (`Sources/MachCore/ProviderRegistry.swift`)
-- `deepseek` (default): `deepseek-flash` (`https://api.deepseek.com/v1`, `DEEPSEEK_API_KEY`)
-- `openrouter`: `deepseek/deepseek-flash` (`https://openrouter.ai/api/v1`, `OPENROUTER_API_KEY`)
-- `openai`: `gpt-4.1-mini` / `gpt-4.1` (`https://api.openai.com/v1`, `OPENAI_API_KEY`)
-- `anthropic`: `claude-haiku-4-5-20251001` / `claude-sonnet-4-5-20250929` (`https://api.anthropic.com/v1`, `ANTHROPIC_API_KEY`)
-- `ollama` (Local-Only, 0 egress): `qwen2.5vl:7b` / `qwen2.5vl:32b` (`http://127.0.0.1:11434/v1`)
-- `custom`: User-configured OpenAI-compatible endpoint
-- Optional local visual grounder: `services/holo_server.py` (Holo-3.1-0.8B MLX 8-bit on `http://127.0.0.1:4790`)
+## Local-First & Optional BYOK Providers (`Sources/MachCore/ProviderRegistry.swift`)
+- `localMLX` (**Default, Local-Only, 0 egress, $0**): `mlx-community/Qwen3.5-9B-4bit` (`http://127.0.0.1:4791/v1`, served by `services/local_brain_server.py`)
+- `ollama` (**Local-Only, 0 egress, $0**): `qwen3.5:9b` (`http://127.0.0.1:11434/v1`)
+- Optional local visual grounder (**0 egress, $0**): `services/holo_server.py` (Holo-3.1-0.8B MLX 8-bit on `http://127.0.0.1:4790`)
+- `deepseek` (Opt-in BYOK; requires disabling Local-Only): `deepseek-flash` (`https://api.deepseek.com/v1`, `DEEPSEEK_API_KEY`)
+- `openrouter` (Opt-in BYOK; requires disabling Local-Only): `deepseek/deepseek-flash` (`https://openrouter.ai/api/v1`, `OPENROUTER_API_KEY`)
+- `openai` (Opt-in BYOK; requires disabling Local-Only): `gpt-4.1-mini` / `gpt-4.1` (`https://api.openai.com/v1`, `OPENAI_API_KEY`)
+- `anthropic` (Opt-in BYOK; requires disabling Local-Only): `claude-haiku-4-5-20251001` / `claude-sonnet-4-5-20250929` (`https://api.anthropic.com/v1`, `ANTHROPIC_API_KEY`)
+- `custom`: User-configured OpenAI-compatible endpoint (loopback allowed in Local-Only; remote hosts require disabling Local-Only)
 
 ## Verified M6 Benchmark Artifacts (`benchmarks/`)
 Measurements are separated by workload class (Mac18,5, Apple M6, 24 GB, 1920x1080 @ 75 Hz):
-- **Visual Reaction Grid (Reflex Layer):** `12.87 ms` mean, `4,500 hits/min`, 0 misses (`benchmarks/officialA-v1-seed101.json`); generalized grid w/ distractors `12.82 ms` mean, `4,498 hits/min`, 0 misses (`benchmarks/officialB-v1-seed7.json`). Frame-bound at 75 Hz; agent compute ~2.3 ms.
+- **Visual Reaction Grid (Reflex Layer, 100% Local):** `12.87 ms` mean, `4,500 hits/min`, 0 misses (`benchmarks/officialA-v1-seed101.json`); generalized grid w/ distractors `12.82 ms` mean, `4,498 hits/min`, 0 misses (`benchmarks/officialB-v1-seed7.json`). Frame-bound at 75 Hz; agent compute ~2.3 ms.
 - **Real-App Speed Workflows:** `2.98 s` Finder->Calculator, `5.69 s` 3-step Wizard, `8.69 s` 6-step Webmail, `124 ms` local overlay recolor. Multi-app scripted reference suite: 5/5 tasks, 0 misclicks (`benchmarks/realapps-reference-v1.json`; reference driver, not an OSWorld score).
-- **Held-Out Semantic Grounding (24 trials, 1280x720):** DeepSeek V4.1 Flash `91.7%` (22/24) @ `761 ms` first action; Holo-3.1-0.8B MLX single-pass `83.3%` (20/24) @ `329 ms` p50 (`benchmarks/officialC-v4-24trials-seed42.json`).
+- **Held-Out Semantic Grounding (24 trials, 1280x720):** Local Holo-3.1-0.8B MLX single-pass `83.3%` (20/24) @ `329 ms` p50; Opt-in DeepSeek V4.1 Flash `91.7%` (22/24) @ `761 ms` first action (`benchmarks/officialC-v4-24trials-seed42.json`).
 - **UX Safety Guard:** 4/4 sections pass — takeover halt `0.57 ms` p50 (0 post-barrier commits), double-Escape <=1 s hard cancel, `0` overlay pixels captured via `SCContentFilter`, Background AX `50/50` with `0 px` cursor movement (`benchmarks/ux-guard-v1.json`).
 
-## Key Documentation & Scripts
-- [README.md](README.md): Overview, benchmarks, quickstart, and MCP setup.
-- [SECURITY.md](SECURITY.md): Privacy model, "What leaves your Mac", redaction, InputLease, and MCP safety boundary.
+## Key Documentation, Services & Scripts
+- [README.md](README.md): Overview, product screenshots, local-only setup, benchmarks, and MCP setup.
+- [SECURITY.md](SECURITY.md): 100% Local-Only default, hard non-loopback HTTP guard, `NSWindow.SharingType.none`, redaction, InputLease, and MCP safety boundary.
 - [LICENSE](LICENSE): MIT License.
+- [services/local_brain_server.py](services/local_brain_server.py): Warm loopback MLX-VLM OpenAI-compatible server (`mlx-community/Qwen3.5-9B-4bit` on `127.0.0.1:4791`).
+- [services/holo_server.py](services/holo_server.py): Optional local Holo-3.1-0.8B MLX 8-bit coordinate grounder (`127.0.0.1:4790`).
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): Capture, Metal perception, routing, and safety architecture.
 - [docs/BENCHMARK-RESULTS.md](docs/BENCHMARK-RESULTS.md): Full M6 benchmark tables, caveats, and artifacts.
-- [docs/MODEL-COMPARISON.md](docs/MODEL-COMPARISON.md): DeepSeek vs. local Holo grounding comparison.
+- [docs/MODEL-COMPARISON.md](docs/MODEL-COMPARISON.md): Local Holo vs. opt-in cloud grounding comparison.
 - [docs/CRITICAL-REVIEW.md](docs/CRITICAL-REVIEW.md): Honest limitations and measurement caveats.
 - [scripts/build-app.sh](scripts/build-app.sh): Build and bottom-up sign `Slipstream.app`.
-- [scripts/build-dmg.sh](scripts/build-dmg.sh): Build release `dist/Slipstream-<ver>-arm64.dmg` + `.sha256` (+ optional notarization).
+- [scripts/build-dmg.sh](scripts/build-dmg.sh): Build release `dist/Slipstream-<ver>-arm64.dmg` (5.27 MB) + `.sha256` (+ optional notarization).
 - [scripts/install.sh](scripts/install.sh): 1-line Apple Silicon macOS installer.

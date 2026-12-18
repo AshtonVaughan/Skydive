@@ -75,14 +75,14 @@ final class CursorCanvas {
         fps = Double(native)
         panel = CursorPanel(contentRect: screen.frame, styleMask: [.borderless, .nonactivatingPanel],
                             backing: .buffered, defer: false)
-        panel.title = "Skydive Cursor"
+        panel.title = "Slipstream Cursor"
         panel.level = .screenSaver
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
         panel.ignoresMouseEvents = true
         panel.backgroundColor = .clear
         panel.isOpaque = false
         panel.hasShadow = false
-        panel.sharingType = .none
+        panel.sharingType = ScreenCapturePipeline.preferredWindowSharingType
         panel.isReleasedWhenClosed = false
         panel.isExcludedFromWindowsMenu = true
         panel.hidesOnDeactivate = false

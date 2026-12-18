@@ -22,14 +22,14 @@ package struct AppSettings: Codable, Equatable, Sendable {
     package var mode = OperatingMode.collaborate
     package var modelSpeed = ModelSpeed.fast
     package var cursorSpeed = CursorSpeed.balanced
-    package var localOnly = false
+    package var localOnly = true
     package var keepFocus = false
     package var customInstructions = ""
     package var ambientTimelineEnabled = true
     package var readOnlyNativeToolsEnabled = true
     package var autoSkillDistillationEnabled = true
     package var voiceRepliesEnabled = true
-    package var provider: ModelProviderID = .deepseek
+    package var provider: ModelProviderID = .localMLX
     package var customBaseURL: String = ""
     package var customModelName: String = ""
     package var completedOnboarding: Bool = false
@@ -89,7 +89,7 @@ package struct AppSettings: Codable, Equatable, Sendable {
         if !voiceRepliesEnabled {
             try container.encode(voiceRepliesEnabled, forKey: .voiceRepliesEnabled)
         }
-        if provider != .deepseek {
+        if provider != ProviderRegistry.defaultProvider {
             try container.encode(provider, forKey: .provider)
         }
         if !customBaseURL.isEmpty {

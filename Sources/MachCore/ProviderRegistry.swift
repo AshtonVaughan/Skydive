@@ -1,14 +1,29 @@
 import Foundation
 
-/// Supported model providers for BYOK inference routing.
-/// Default remains DeepSeek (`deepseek-flash`, `https://api.deepseek.com/v1`).
+/// Supported model providers for local and BYOK inference routing.
+/// Default is Local MLX (`mlx-community/Qwen3.5-9B-4bit`, `http://127.0.0.1:4791/v1`).
 package enum ModelProviderID: String, CaseIterable, Codable, Sendable {
+    case localMLX
     case deepseek
     case openrouter
     case openai
     case anthropic
     case ollama
     case custom
+
+    /// Returns `true` when this provider resolves to a local loopback endpoint
+    /// (`127.0.0.1`, `localhost`, or `::1`) for `.localMLX`, `.ollama`, or `.custom`.
+    package func isLocalLoopback(customBaseURL: String = "") -> Bool {
+        switch self {
+        case .localMLX, .ollama, .custom:
+            guard let url = ProviderRegistry.resolvedBaseURL(for: self, customBaseURL: customBaseURL) else {
+                return false
+            }
+            return ProviderRegistry.isLoopbackURL(url)
+        case .deepseek, .openrouter, .openai, .anthropic:
+            return false
+        }
+    }
 }
 
 /// Wire protocol family used when serializing chat/vision requests.
@@ -80,14 +95,27 @@ package struct ModelRoleRouting: Equatable, Codable, Sendable {
     }
 }
 
-/// Registry of built-in BYOK model provider presets and resolution helpers.
+/// Registry of built-in local and BYOK model provider presets and resolution helpers.
 package enum ProviderRegistry {
-    package static let defaultProvider: ModelProviderID = .deepseek
+    package static let defaultProvider: ModelProviderID = .localMLX
 
     package static let allPresets: [ProviderPreset] = ModelProviderID.allCases.map(preset(for:))
 
     package static func preset(for id: ModelProviderID) -> ProviderPreset {
         switch id {
+        case .localMLX:
+            return ProviderPreset(
+                id: .localMLX,
+                displayName: "Local MLX (Apple Silicon)",
+                defaultBaseURL: "http://127.0.0.1:4791/v1",
+                defaultFastModel: "mlx-community/Qwen3.5-9B-4bit",
+                defaultDeepModel: "mlx-community/Qwen3.5-9B-4bit",
+                requiresAPIKey: false,
+                privacyDisclosure: "Runs 100% locally on your Apple Silicon GPU via MLX (127.0.0.1:4791). Zero bytes leave your Mac.",
+                wireFormat: .openAICompatible,
+                keychainAccount: "LOCAL_MLX_API_KEY",
+                environmentVariable: "SLIPSTREAM_LOCAL_MLX_KEY"
+            )
         case .deepseek:
             return ProviderPreset(
                 id: .deepseek,
@@ -145,8 +173,8 @@ package enum ProviderRegistry {
                 id: .ollama,
                 displayName: "Ollama (Local)",
                 defaultBaseURL: "http://127.0.0.1:11434/v1",
-                defaultFastModel: "qwen2.5vl:7b",
-                defaultDeepModel: "qwen2.5vl:32b",
+                defaultFastModel: "qwen3.5:9b",
+                defaultDeepModel: "qwen3.5:9b",
                 requiresAPIKey: false,
                 privacyDisclosure: "Runs locally on your Mac via Ollama (127.0.0.1). No screen data leaves this device.",
                 wireFormat: .openAICompatible,
@@ -167,6 +195,18 @@ package enum ProviderRegistry {
                 environmentVariable: "CUSTOM_API_KEY"
             )
         }
+    }
+
+    /// Returns `true` strictly for http/https URLs targeting local loopback interfaces
+    /// (`127.0.0.1`, `localhost`, or `::1`).
+    package static func isLoopbackURL(_ url: URL) -> Bool {
+        guard let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let rawHost = url.host?.lowercased(), !rawHost.isEmpty else {
+            return false
+        }
+        let host = rawHost.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        return host == "127.0.0.1" || host == "localhost" || host == "::1"
     }
 
     /// Resolves the base URL for `id`, applying `customBaseURL` override when non-empty.

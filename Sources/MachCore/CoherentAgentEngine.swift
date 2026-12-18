@@ -20,7 +20,7 @@ package struct GoalConfiguration: Sendable {
     package var autoDistillSkills = true
     package var backgroundOnly = false
     package var operatingMode: OperatingMode = .collaborate
-    package var provider: ModelProviderID = .deepseek
+    package var provider: ModelProviderID = ProviderRegistry.defaultProvider
     package var customBaseURL = ""
     package var customModelName = ""
     package var onStatus: (@MainActor @Sendable (String) -> Void)?
@@ -306,6 +306,9 @@ package final class CoherentAgentEngine {
     private let started = MachClock.nowNanos()
 
     private var activeSession: ConversationSession? { options.memoryStore?.session ?? options.session }
+    private var allowsPlannerBrain: Bool {
+        !options.localOnly || options.provider.isLocalLoopback(customBaseURL: options.customBaseURL)
+    }
 
     private init(goal: String, options: GoalConfiguration, router: AdaptiveRouter, input: NativeInputController,
                  onStep: @escaping @Sendable (AgentStep) -> Void,
@@ -319,7 +322,8 @@ package final class CoherentAgentEngine {
             config: DeepSeekCloudBrain.BrainConfig(
                 provider: options.provider,
                 customBaseURL: options.customBaseURL,
-                customModelName: options.customModelName
+                customModelName: options.customModelName,
+                enforceLocalOnly: options.localOnly
             )
         )
         let conv = options.memoryStore?.session ?? options.session
@@ -782,7 +786,7 @@ package final class CoherentAgentEngine {
                 }
                 consecutiveAuditRejections = 0
                 if turn.action == .done {
-                    if turn.detail == nil && !options.localOnly && bareDoneRetries < 2 {
+                    if turn.detail == nil && allowsPlannerBrain && bareDoneRetries < 2 {
                         bareDoneRetries += 1
                         lastEscalationPrompt = "You returned bare DONE without taking action or explaining. Do NOT return bare DONE. The frontmost app may just be where the user was before asking you — take the first concrete safe action now (OPEN <app>, OPEN_URL <url>, CLICK_LABEL <label>, FILL_LABEL, MENU, WEB_SEARCH, or ANALYZE_SCREEN), or reply with DONE followed by a clear explanation."
                         _ = ladder.recordFailure(action: turn.action, targetSignature: "bare-done",
@@ -1180,12 +1184,12 @@ package final class CoherentAgentEngine {
                     memory.flagStuck()
                 }
                 if proof.modalAppeared && turn.model == nil && memory.plan.contains(where: { $0.status == "pending" }) {
-                    if options.localOnly { return .unresolved }
+                    if !allowsPlannerBrain { return .unresolved }
                     planning = true
                 }
                 if turn.model == nil && !memory.stuck { memory.advanceLocal() }
                 if !cloudOwned && !planning && !memory.stuck && memory.subgoal.isEmpty { return .dispatched }
-                if memory.stuck && options.localOnly { return .noProgress }
+                if memory.stuck && !allowsPlannerBrain { return .noProgress }
                 if budgetStatus == .exhaustedNoProgress { return .noProgress }
                 if !memory.stuck, let nextAction = turn.tail.first,
                    PipelinedBatchPolicy.shouldContinueBatch(after: turn.action, with: nextAction,
@@ -1205,7 +1209,7 @@ package final class CoherentAgentEngine {
                 lease = replacement
                 retry = true
             } catch let blocked as InputGuardBlocked
-                where !sent && !input.everDispatched(stepLease) && !input.aborted && !options.localOnly {
+                where !sent && !input.everDispatched(stepLease) && !input.aborted && allowsPlannerBrain {
                 let current = (try? DesktopStateEngine.frontmostOrDesktop()) ?? context
                 let disposition = modalPolicy.classify(previous: context, current: current,
                                                        snapshot: observed.snapshot, occludingPID: blocked.occludingPID)
@@ -1234,7 +1238,7 @@ package final class CoherentAgentEngine {
                     if recovery.reconciled { retry = true } else { next = before }
                 }
             } catch DesktopStateEngine.Failure.staleWindow
-                where !sent && !input.everDispatched(stepLease) && !input.aborted && !options.localOnly {
+                where !sent && !input.everDispatched(stepLease) && !input.aborted && allowsPlannerBrain {
                 let current = try DesktopStateEngine.frontmostOrDesktop()
                 if let pinned, pinned.appPID != current.appPID || pinned.windowID != current.windowID {
                     outcome = "Destination changed outside pinned window"
@@ -1346,13 +1350,13 @@ package final class CoherentAgentEngine {
             reason = PlanningPolicy.initialReason(goal: memory.objective, apps: snapshot.runningApps)
         }
         let skipLocal = (cloudPlanSubgoal == memory.subgoal) || (cloudOwned && memory.plan.count <= 1) || (planning && snapshot.modal)
-        if !skipLocal && (reason == nil || options.localOnly) {
+        if !skipLocal && (reason == nil || !allowsPlannerBrain) {
             if var local = try await localTurn(observed) {
                 local.latencyMs = MachClock.elapsedMs(since: start)
                 return local
             }
         }
-        guard !options.localOnly else {
+        guard allowsPlannerBrain else {
             return Turn(action: .done, tier: "unresolved", latencyMs: MachClock.elapsedMs(since: start),
                         detail: "No confident local action")
         }

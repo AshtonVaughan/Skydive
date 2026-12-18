@@ -287,6 +287,8 @@ package struct ActionDecoder {
     }
 
     private var pending = ""
+    private var insideThinkBlock = false
+    private var thinkTagBuffer = ""
     private var count = 0
     private var stepCount = 0
     private var finishedNormally = false
@@ -339,7 +341,7 @@ package struct ActionDecoder {
             // A role, empty content, or reasoning_content is not an action token.
             guard let token = chunk.choices.first?.delta.content, !token.isEmpty else { return [] }
             if ttftMs == nil { ttftMs = elapsedMs }
-            pending.append(token)
+            appendFilteredText(token)
         }
 
         let result = try drainLines(isFinal: false)
@@ -354,7 +356,7 @@ package struct ActionDecoder {
         guard !ended else { throw CloudError.invalidStream }
         if !text.isEmpty {
             if ttftMs == nil { ttftMs = elapsedMs }
-            pending.append(text)
+            appendFilteredText(text)
         }
         if truncated {
             truncatedAtLength = true
@@ -364,7 +366,63 @@ package struct ActionDecoder {
         return try finalizeStream(fromEOF: false)
     }
 
+    /// Strips inline `<think>...</think>` reasoning blocks across arbitrary token boundaries
+    /// (for local Qwen3.5 / Ollama reasoning models that emit think tags inside `content`).
+    private mutating func appendFilteredText(_ text: String) {
+        thinkTagBuffer.append(text)
+        while !thinkTagBuffer.isEmpty {
+            if insideThinkBlock {
+                if let closeRange = thinkTagBuffer.range(of: "</think>", options: .caseInsensitive) {
+                    thinkTagBuffer.removeSubrange(..<closeRange.upperBound)
+                    insideThinkBlock = false
+                } else {
+                    if thinkTagBuffer.count > 7 {
+                        thinkTagBuffer.removeFirst(thinkTagBuffer.count - 7)
+                    }
+                    return
+                }
+            } else {
+                if let openRange = thinkTagBuffer.range(of: "<think>", options: .caseInsensitive) {
+                    pending.append(contentsOf: thinkTagBuffer[..<openRange.lowerBound])
+                    thinkTagBuffer.removeSubrange(..<openRange.upperBound)
+                    insideThinkBlock = true
+                } else {
+                    let tailKeep = Self.matchingTagPrefixLength(in: thinkTagBuffer, tag: "<think>")
+                    if tailKeep > 0 {
+                        let safeEnd = thinkTagBuffer.index(thinkTagBuffer.endIndex, offsetBy: -tailKeep)
+                        pending.append(contentsOf: thinkTagBuffer[..<safeEnd])
+                        thinkTagBuffer.removeSubrange(..<safeEnd)
+                    } else {
+                        pending.append(thinkTagBuffer)
+                        thinkTagBuffer.removeAll(keepingCapacity: true)
+                    }
+                    return
+                }
+            }
+        }
+    }
+
+    private mutating func flushFilteredText() {
+        if !insideThinkBlock && !thinkTagBuffer.isEmpty {
+            pending.append(thinkTagBuffer)
+        }
+        thinkTagBuffer.removeAll(keepingCapacity: false)
+    }
+
+    private static func matchingTagPrefixLength(in text: String, tag: String) -> Int {
+        let lower = text.lowercased()
+        let maxLen = min(lower.count, tag.count - 1)
+        guard maxLen > 0 else { return 0 }
+        for len in stride(from: maxLen, through: 1, by: -1) {
+            if lower.hasSuffix(tag.prefix(len)) {
+                return len
+            }
+        }
+        return 0
+    }
+
     private mutating func finalizeStream(fromEOF: Bool) throws -> [DesktopAction] {
+        flushFilteredText()
         if !pending.isEmpty {
             pending.append("\n")
         }
@@ -758,24 +816,28 @@ public struct DeepSeekCloudBrain: Sendable {
         package var provider: ModelProviderID
         package var customBaseURL: String
         package var customModelName: String
+        package var enforceLocalOnly: Bool
 
         package static let `default` = BrainConfig()
 
         package init(
             provider: ModelProviderID = .deepseek,
             customBaseURL: String = "",
-            customModelName: String = ""
+            customModelName: String = "",
+            enforceLocalOnly: Bool = false
         ) {
             self.provider = provider
             self.customBaseURL = customBaseURL
             self.customModelName = customModelName
+            self.enforceLocalOnly = enforceLocalOnly
         }
 
         package static func fromSettings(_ settings: AppSettings) -> BrainConfig {
             BrainConfig(
                 provider: settings.provider,
                 customBaseURL: settings.customBaseURL,
-                customModelName: settings.customModelName
+                customModelName: settings.customModelName,
+                enforceLocalOnly: settings.localOnly
             )
         }
     }
@@ -793,13 +855,23 @@ public struct DeepSeekCloudBrain: Sendable {
     package init(
         provider: ModelProviderID = .deepseek,
         customBaseURL: String = "",
-        customModelName: String = ""
+        customModelName: String = "",
+        enforceLocalOnly: Bool = false
     ) {
         self.config = BrainConfig(
             provider: provider,
             customBaseURL: customBaseURL,
-            customModelName: customModelName
+            customModelName: customModelName,
+            enforceLocalOnly: enforceLocalOnly
         )
+    }
+
+    package static func enforceLoopbackIfNeeded(endpoint: URL, enforceLocalOnly: Bool) throws {
+        if enforceLocalOnly && !ProviderRegistry.isLoopbackURL(endpoint) {
+            throw CloudError.invalidConfiguration(
+                "Local-Only Mode blocked a remote request to \(endpoint.host ?? endpoint.absoluteString). Switch to Local MLX or Ollama, or disable Local-Only Mode in Settings."
+            )
+        }
     }
 
     package static func fromSettings(_ settings: AppSettings) -> DeepSeekCloudBrain {
@@ -888,6 +960,13 @@ public struct DeepSeekCloudBrain: Sendable {
               (try? JSONSerialization.jsonObject(with: Data(stateJSON.utf8))) is [String: Any]
         else { throw CloudError.invalidContext }
 
+        if config.enforceLocalOnly,
+           let preflightEndpoint = ProviderRegistry.resolvedEndpoint(
+               for: config.provider, customBaseURL: config.customBaseURL
+           ) {
+            try Self.enforceLoopbackIfNeeded(endpoint: preflightEndpoint, enforceLocalOnly: true)
+        }
+
         let resolved = try await Self.resolveCredentials(for: config)
         let speed: ModelSpeed = model.thinkingEnabled ? .deep : .fast
         let modelID = ProviderRegistry.resolvedModel(
@@ -903,6 +982,7 @@ public struct DeepSeekCloudBrain: Sendable {
             let name = ProviderRegistry.preset(for: resolved.provider).displayName
             throw CloudError.invalidConfiguration("Set a valid Base URL for \(name) in Settings.")
         }
+        try Self.enforceLoopbackIfNeeded(endpoint: endpoint, enforceLocalOnly: config.enforceLocalOnly)
 
         let images = [crop?.jpeg, zoomCrop?.jpeg].compactMap { $0 }
         let preset = ProviderRegistry.preset(for: resolved.provider)
@@ -924,6 +1004,7 @@ public struct DeepSeekCloudBrain: Sendable {
             request: request,
             wireFormat: preset.wireFormat,
             planning: true,
+            enforceLocalOnly: config.enforceLocalOnly,
             context: context,
             imageRect: rect
         ) { action in
@@ -1005,6 +1086,7 @@ public struct DeepSeekCloudBrain: Sendable {
         request: URLRequest,
         wireFormat: ProviderWireFormat,
         planning: Bool,
+        enforceLocalOnly: Bool = false,
         context: StructuredDesktopContext?,
         imageRect: CGRect?,
         emit: (DesktopAction) -> Void
@@ -1018,6 +1100,7 @@ public struct DeepSeekCloudBrain: Sendable {
                     request: request,
                     wireFormat: wireFormat,
                     planning: planning,
+                    enforceLocalOnly: enforceLocalOnly,
                     context: context,
                     imageRect: imageRect
                 ) { action in
@@ -1041,11 +1124,16 @@ public struct DeepSeekCloudBrain: Sendable {
         request: URLRequest,
         wireFormat: ProviderWireFormat,
         planning: Bool,
+        enforceLocalOnly: Bool = false,
         context: StructuredDesktopContext?,
         imageRect: CGRect?,
         emit: (DesktopAction) -> Void
     ) async throws -> Timing {
         try Task.checkCancellation()
+        guard let endpoint = request.url else {
+            throw CloudError.invalidConfiguration("Request is missing a target URL.")
+        }
+        try enforceLoopbackIfNeeded(endpoint: endpoint, enforceLocalOnly: enforceLocalOnly)
         let start = MachClock.nowNanos()
         if wireFormat == .anthropic {
             let (data, response) = try await session.data(for: request)
@@ -1122,6 +1210,7 @@ public struct DeepSeekCloudBrain: Sendable {
             request: request,
             wireFormat: wireFormat,
             planning: stateJSON != nil,
+            enforceLocalOnly: config.enforceLocalOnly,
             context: context,
             imageRect: crop?.pixelRect,
             emit: emit
@@ -1409,7 +1498,7 @@ public struct DeepSeekCloudBrain: Sendable {
     ) throws -> URLRequest {
         var request = URLRequest(url: endpoint)
         request.httpMethod = "POST"
-        request.timeoutInterval = planningModel.thinkingEnabled ? 60 : 25
+        request.timeoutInterval = ProviderRegistry.isLoopbackURL(endpoint) ? 90 : (planningModel.thinkingEnabled ? 60 : 25)
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         switch wireFormat {
         case .anthropic:
@@ -1503,6 +1592,12 @@ public struct DeepSeekCloudBrain: Sendable {
     private static func buildRequest(prompt: String, context: StructuredDesktopContext?,
                                      crop: Crop?, model: PlanningModel, stateJSON: String?, sessionJSON: String?,
                                      config: BrainConfig, customInstructions: String) async throws -> (URLRequest, ProviderWireFormat) {
+        if config.enforceLocalOnly,
+           let preflightEndpoint = ProviderRegistry.resolvedEndpoint(
+               for: config.provider, customBaseURL: config.customBaseURL
+           ) {
+            try enforceLoopbackIfNeeded(endpoint: preflightEndpoint, enforceLocalOnly: true)
+        }
         let resolved = try await resolveCredentials(for: config)
         let preset = ProviderRegistry.preset(for: resolved.provider)
         let speed: ModelSpeed = model.thinkingEnabled ? .deep : .fast
@@ -1517,6 +1612,7 @@ public struct DeepSeekCloudBrain: Sendable {
         ) else {
             throw CloudError.invalidConfiguration("Set a valid Base URL for \(preset.displayName) in Settings.")
         }
+        try enforceLoopbackIfNeeded(endpoint: endpoint, enforceLocalOnly: config.enforceLocalOnly)
         let (instruction, task) = try buildPromptComponents(
             prompt: prompt, context: context, hasImage: crop != nil,
             stateJSON: stateJSON, sessionJSON: sessionJSON, customInstructions: customInstructions

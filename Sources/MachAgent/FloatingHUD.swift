@@ -50,6 +50,7 @@ private final class FloatingHUD: NSObject, NSApplicationDelegate {
     private let bundled: Bool
     private let store: AppSettingsStore
     private let helper = HoloHelper()
+    private let localBrainHelper = LocalBrainHelper()
     private var preferences: AppSettings
     private var observer: AnyCancellable?
     private var settingsWindow: SkydiveSettingsWindow?
@@ -61,6 +62,7 @@ private final class FloatingHUD: NSObject, NSApplicationDelegate {
     private var mode: OperatingMode { preferences.mode }
     private var deep: Bool { preferences.modelSpeed == .deep }
     private var localOnly: Bool { options.localOnly || preferences.localOnly || mode == .observe }
+    private var shouldRunLocalBrain: Bool { preferences.provider == .localMLX && mode != .observe }
     private let automaticThinking: Bool
     private var router = AdaptiveRouter()
     private let memoryStore = MemoryStore.live()
@@ -288,11 +290,15 @@ private final class FloatingHUD: NSObject, NSApplicationDelegate {
         }
         helper.setSuspended(mode == .observe)
         helper.launchIfNeeded()
+        localBrainHelper.setSuspended(!shouldRunLocalBrain)
+        if shouldRunLocalBrain {
+            localBrainHelper.launchIfNeeded()
+        }
         hud.show(focus: bundled && mode != .observe)
         updateMenu()
         let screenOK = CGPreflightScreenCaptureAccess()
         let accessOK = AXIsProcessTrusted()
-        Self.log("launch bundled=\(bundled) mode=\(mode.rawValue) screen=\(screenOK) ax=\(accessOK) autoThinking=\(automaticThinking)")
+        Self.log("launch bundled=\(bundled) mode=\(mode.rawValue) provider=\(preferences.provider.rawValue) localOnly=\(localOnly) screen=\(screenOK) ax=\(accessOK) autoThinking=\(automaticThinking)")
         if let message = store.saveError { feedback(message, holdSeconds: 6) }
         else if bundled && SkydiveMenus.shouldShowOnboardingOnLaunch(settings: store.settings) {
             SkydiveMenus.showOnboardingIfNeeded(settingsStore: store)
@@ -312,6 +318,7 @@ private final class FloatingHUD: NSObject, NSApplicationDelegate {
         quitting = true
         observer?.cancel()
         helper.shutdown()
+        localBrainHelper.shutdown()
         settingsWindow?.close()
         stop()
         folding?.cancel()
@@ -402,7 +409,8 @@ private final class FloatingHUD: NSObject, NSApplicationDelegate {
 
     private func apply(_ value: AppSettings) {
         let changedMode = mode != value.mode
-        if changedMode || preferences.localOnly != value.localOnly {
+        let changedProvider = preferences.provider != value.provider
+        if changedMode || preferences.localOnly != value.localOnly || changedProvider {
             stop()
         }
         preferences = value
@@ -410,6 +418,10 @@ private final class FloatingHUD: NSObject, NSApplicationDelegate {
         speech?.setAdaptiveEndpointing(value.adaptiveVoiceEndpointing)
         cursor.cursorSpeed = value.cursorSpeed
         helper.setSuspended(mode == .observe)
+        localBrainHelper.setSuspended(!shouldRunLocalBrain)
+        if shouldRunLocalBrain {
+            localBrainHelper.launchIfNeeded()
+        }
         if value.ambientTimelineEnabled { memoryStore.timeline.start() } else { memoryStore.timeline.stop() }
         if changedMode {
             hud.show()
@@ -1120,6 +1132,9 @@ private final class FloatingHUD: NSObject, NSApplicationDelegate {
     }
 
     private func run(_ goal: String, input: NativeInputController, owner: pid_t?, router: AdaptiveRouter) async throws -> (message: String, isError: Bool) {
+        if shouldRunLocalBrain {
+            localBrainHelper.launchIfNeeded()
+        }
         var config = options.configuration
         config.execute = true
         config.cursorSpeed = cursor.cursorSpeed
