@@ -677,8 +677,15 @@ package final class CoherentAgentEngine {
                     turn.latencyMs = MachClock.elapsedMs(since: start)
                 }
                 let stepIntent = turn.intent(in: observed.snapshot)
+                let resolvedModelName = turn.model.map {
+                    ProviderRegistry.resolvedModel(
+                        for: options.provider,
+                        speed: $0.thinkingEnabled ? .deep : .fast,
+                        customModelName: options.customModelName
+                    )
+                }
                 let record = AgentStep(step: number, app: context.appName, window: context.title,
-                    action: turn.action.safeDescription, intent: stepIntent, tier: turn.tier, model: turn.model?.modelName,
+                    action: turn.action.safeDescription, intent: stepIntent, tier: turn.tier, model: resolvedModelName,
                     thinking: turn.model?.thinkingEnabled ?? false, escalation: turn.reason,
                     resolvedLocally: turn.model == nil && turn.tier != "unresolved" && turn.tier != "observation",
                     latencyMs: turn.latencyMs, ttftMs: turn.ttftMs ?? turn.decision?.ttftMs,
