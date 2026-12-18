@@ -28,7 +28,7 @@ final class SkydiveSettingsWindow: NSWindowController, NSWindowDelegate, NSToolb
 
         var height: CGFloat {
             switch self {
-            case .permissions: 458
+            case .permissions: 492
             case .controls: 542
             case .memory: 358
             case .skills: 540
@@ -268,6 +268,8 @@ private struct PermissionSettings: View {
 
     @State private var states = Self.currentPermissions()
     @State private var dictationAvailable = Self.checkDictationAvailable()
+    @State private var nativeSpeechStatus = SpeechEngine.supportsNativeSpeechAnalyzer ? "checking" : "unsupported"
+    @State private var downloadingModel = false
     @State private var requesting = false
     @State private var issue: String?
 
@@ -294,24 +296,58 @@ private struct PermissionSettings: View {
             Section {
                 permission(.microphone)
                 permission(.speech)
-                if states[.speech] == .allowed && !dictationAvailable {
-                    HStack(spacing: 12) {
-                        Image(systemName: "keyboard").frame(width: 20).foregroundStyle(.orange)
-                            .accessibilityHidden(true)
-                        SettingStatus(text: "Enable Dictation in Keyboard Settings", granted: false)
-                        Spacer()
-                        Button("Open Keyboard Settings") {
-                            issue = nil
-                            let urls = [
-                                "x-apple.systempreferences:com.apple.Keyboard-Settings.extension",
-                                "x-apple.systempreferences:com.apple.preference.keyboard"
-                            ].compactMap(URL.init(string:))
-                            if !urls.contains(where: { NSWorkspace.shared.open($0) }) {
-                                issue = "Open Keyboard in System Settings and turn on Dictation."
+                if states[.speech] == .allowed {
+                    if nativeSpeechStatus == "installed" {
+                        HStack(spacing: 12) {
+                            Image(systemName: "cpu")
+                                .frame(width: 20)
+                                .foregroundStyle(.green)
+                                .accessibilityHidden(true)
+                            Text("On-Device Speech")
+                            Spacer()
+                            SettingStatus(text: "On-device ready", granted: true)
+                        }
+                        .frame(minHeight: 30)
+                    } else if nativeSpeechStatus == "downloading" || downloadingModel {
+                        HStack(spacing: 12) {
+                            ProgressView()
+                                .controlSize(.small)
+                                .frame(width: 20)
+                            Text("Downloading on-device speech model…")
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            if !dictationAvailable {
+                                Button("Open Keyboard Settings", action: openKeyboardSettings)
                             }
                         }
+                        .frame(minHeight: 30)
+                    } else if !dictationAvailable && nativeSpeechStatus != "checking" {
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(spacing: 12) {
+                                Image(systemName: nativeSpeechStatus == "supported" ? "arrow.down.circle" : "keyboard")
+                                    .frame(width: 20)
+                                    .foregroundStyle(.orange)
+                                    .accessibilityHidden(true)
+                                SettingStatus(
+                                    text: nativeSpeechStatus == "supported"
+                                        ? "On-device model not installed (or enable Dictation)"
+                                        : "Enable Dictation in Keyboard Settings",
+                                    granted: false
+                                )
+                                Spacer()
+                            }
+                            HStack(spacing: 8) {
+                                Spacer()
+                                if nativeSpeechStatus == "supported" {
+                                    Button("Download On-Device Model", action: downloadNativeModel)
+                                        .disabled(downloadingModel)
+                                }
+                                Button("Open Keyboard Settings", action: openKeyboardSettings)
+                            }
+                        }
+                        .padding(.vertical, 2)
                     }
-                    .frame(minHeight: 30)
                 }
             } header: {
                 Text("Voice input")
@@ -324,10 +360,14 @@ private struct PermissionSettings: View {
         .task {
             while !Task.isCancelled {
                 refresh()
+                await refreshNativeSpeech()
                 try? await Task.sleep(for: .seconds(2))
             }
         }
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in refresh() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            refresh()
+            Task { await refreshNativeSpeech() }
+        }
     }
 
     private func refresh() {
@@ -335,6 +375,39 @@ private struct PermissionSettings: View {
         if latest != states { states = latest }
         let available = Self.checkDictationAvailable()
         if available != dictationAvailable { dictationAvailable = available }
+    }
+
+    private func refreshNativeSpeech() async {
+        let status = await SpeechEngine.nativeSpeechStatus()
+        if status != nativeSpeechStatus { nativeSpeechStatus = status }
+    }
+
+    private func downloadNativeModel() {
+        guard !downloadingModel else { return }
+        issue = nil
+        downloadingModel = true
+        Task {
+            defer { downloadingModel = false }
+            do {
+                _ = try await SpeechEngine.installNativeSpeechModel()
+                await refreshNativeSpeech()
+                refresh()
+            } catch {
+                issue = error.localizedDescription
+                await refreshNativeSpeech()
+            }
+        }
+    }
+
+    private func openKeyboardSettings() {
+        issue = nil
+        let urls = [
+            "x-apple.systempreferences:com.apple.Keyboard-Settings.extension",
+            "x-apple.systempreferences:com.apple.preference.keyboard"
+        ].compactMap(URL.init(string:))
+        if !urls.contains(where: { NSWorkspace.shared.open($0) }) {
+            issue = "Open Keyboard in System Settings and turn on Dictation."
+        }
     }
 
     private func permission(_ item: Permission) -> some View {

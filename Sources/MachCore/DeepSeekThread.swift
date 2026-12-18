@@ -162,10 +162,12 @@ package final class DeepSeekThread: Sendable {
     }
 
     /// The first attached image defines the coordinate system. An optional
-    /// second image supplies detail only. Buffer the entire plan until [DONE].
+    /// second image supplies detail only. Buffer the entire plan until [DONE],
+    /// while optionally notifying `onAction` at raw TTFT as each action streams in.
     package func sendTurn(stateJSON: String, crop: DeepSeekCloudBrain.Crop? = nil,
                           zoomCrop: DeepSeekCloudBrain.Crop? = nil, context: StructuredDesktopContext,
-                          model: PlanningModel = .flash) async throws -> DeepSeekCloudBrain.Reply {
+                          model: PlanningModel = .flash,
+                          onAction: (@Sendable (DesktopAction) -> Void)? = nil) async throws -> DeepSeekCloudBrain.Reply {
         try Task.checkCancellation()
         guard context.visibleElements.allSatisfy({ context.element($0.id) != nil }),
               (try? JSONSerialization.jsonObject(with: Data(stateJSON.utf8))) is [String: Any]
@@ -201,6 +203,7 @@ package final class DeepSeekThread: Sendable {
                         let resolved = try DeepSeekCloudBrain.resolveModelAction(action, context: context, imageRect: rect)
                         if firstActionMs == nil { firstActionMs = MachClock.elapsedMs(since: start) }
                         actions.append(resolved)
+                        onAction?(resolved)
                     }
                     if decoder.ended {
                         guard let ttft = decoder.ttftMs, let firstActionMs else { throw Failure.invalidStream }
@@ -214,6 +217,7 @@ package final class DeepSeekThread: Sendable {
                         let resolved = try DeepSeekCloudBrain.resolveModelAction(action, context: context, imageRect: rect)
                         if firstActionMs == nil { firstActionMs = MachClock.elapsedMs(since: start) }
                         actions.append(resolved)
+                        onAction?(resolved)
                     }
                     if decoder.ended, let ttft = decoder.ttftMs, let firstActionMs {
                         let timing = DeepSeekCloudBrain.Timing(ttftMs: ttft, firstActionMs: firstActionMs,

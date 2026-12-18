@@ -5,17 +5,58 @@ import MachShared
 import Speech
 import Synchronization
 
-/// One local recognizer at a time. Live input is full duplex: it endpoints each
-/// utterance on ~1150 ms of trailing silence, then immediately starts a fresh
-/// recognition task (also before the recognizer's ~1 minute request limit), so
-/// voice mode stays alive across long sessions. File input needs no
-/// microphone permission.
+/// One local recognizer at a time. Live input is full duplex: on macOS 26+ it
+/// prefers on-device streaming `SpeechAnalyzer` + `SpeechTranscriber` (working
+/// even when macOS Keyboard → Dictation is off, with no 60-second limit), and
+/// falls back cleanly to `SFSpeechRecognizer` for audio-file tests or before
+/// on-device assets are installed. Utterances endpoint on ~1150 ms of trailing
+/// silence. File input needs no microphone permission.
 public final class SpeechEngine: Sendable {
     private let locale: Locale
     private let onAbort: @Sendable () -> Void
     private let onInterrupt: @Sendable (Double) -> Void
     private let onAudioLevel: (@Sendable (Float) -> Void)?
     private let current = Mutex<SpeechSession?>(nil)
+    private static let nativeDownloadInFlight = Atomic(false)
+
+    /// Returns true when the current macOS runtime supports native on-device
+    /// `SpeechAnalyzer` + `SpeechTranscriber`.
+    public static var supportsNativeSpeechAnalyzer: Bool {
+        if #available(macOS 26.0, *) {
+            return SpeechTranscriber.isAvailable
+        }
+        return false
+    }
+
+    /// Reports on-device `SpeechAnalyzer` asset readiness for `locale`:
+    /// `"installed"`, `"downloading"`, `"supported"`, or `"unsupported"`.
+    public static func nativeSpeechStatus(locale: Locale = .current) async -> String {
+        guard #available(macOS 26.0, *), SpeechTranscriber.isAvailable else {
+            return "unsupported"
+        }
+        switch await probeNativeSpeech(locale: locale) {
+        case .installed: return "installed"
+        case .downloading: return "downloading"
+        case .supported: return "supported"
+        case .unsupported: return "unsupported"
+        }
+    }
+
+    /// Requests download and installation of the on-device `SpeechTranscriber`
+    /// asset for `locale`. Returns `true` when installed, `false` if unsupported.
+    @discardableResult
+    public static func installNativeSpeechModel(locale: Locale = .current) async throws -> Bool {
+        guard #available(macOS 26.0, *), SpeechTranscriber.isAvailable else { return false }
+        guard let resolvedLocale = await resolveNativeLocale(for: locale) else { return false }
+        let transcriber = SpeechTranscriber(locale: resolvedLocale, preset: .progressiveTranscription)
+        let currentStatus = await AssetInventory.status(forModules: [transcriber])
+        if currentStatus == .installed { return true }
+        if currentStatus == .unsupported { return false }
+        if let request = try await AssetInventory.assetInstallationRequest(supporting: [transcriber]) {
+            try await request.downloadAndInstall()
+        }
+        return await AssetInventory.status(forModules: [transcriber]) == .installed
+    }
 
     /// onInterrupt reports milliseconds from the first matching recognizer
     /// callback through synchronous abort, excluding acoustic and decoding delay.
@@ -113,34 +154,148 @@ public final class SpeechEngine: Sendable {
         }
         do {
             try Task.checkCancellation()
-            try await Self.authorize(microphone: file == nil, session: session)
+            if let file {
+                try await Self.authorizeSpeech(session: session)
+                try Task.checkCancellation()
+                try session.startLegacy(locale: locale, file: file, chunkMs: chunkMs)
+                return
+            }
+
+            try await Self.authorizeMicrophone(session: session)
             try Task.checkCancellation()
-            try session.start(locale: locale, file: file, chunkMs: chunkMs)
+            guard !session.cancelled.load(ordering: .acquiring) else { throw CancellationError() }
+
+            if #available(macOS 26.0, *), SpeechTranscriber.isAvailable {
+                switch await Self.probeNativeSpeech(locale: locale) {
+                case .installed(let resolvedLocale):
+                    do {
+                        try await session.startNative(locale: resolvedLocale, chunkMs: chunkMs)
+                        return
+                    } catch is CancellationError {
+                        throw CancellationError()
+                    } catch SpeechFailure.noInput {
+                        throw SpeechFailure.noInput
+                    } catch {
+                        if Self.legacyOnDeviceAvailable(locale: locale) {
+                            try await Self.authorizeSpeech(session: session)
+                            try Task.checkCancellation()
+                            try session.startLegacy(locale: locale, file: nil, chunkMs: chunkMs)
+                            return
+                        }
+                        throw error
+                    }
+                case .supported(let resolvedLocale):
+                    Self.triggerBackgroundNativeDownload(locale: resolvedLocale)
+                    if Self.legacyOnDeviceAvailable(locale: locale) {
+                        try await Self.authorizeSpeech(session: session)
+                        try Task.checkCancellation()
+                        try session.startLegacy(locale: locale, file: nil, chunkMs: chunkMs)
+                        return
+                    }
+                    throw SpeechFailure.downloadingNativeModel
+                case .downloading:
+                    if Self.legacyOnDeviceAvailable(locale: locale) {
+                        try await Self.authorizeSpeech(session: session)
+                        try Task.checkCancellation()
+                        try session.startLegacy(locale: locale, file: nil, chunkMs: chunkMs)
+                        return
+                    }
+                    throw SpeechFailure.downloadingNativeModel
+                case .unsupported:
+                    break
+                }
+            }
+
+            try await Self.authorizeSpeech(session: session)
+            try Task.checkCancellation()
+            try session.startLegacy(locale: locale, file: nil, chunkMs: chunkMs)
         } catch {
             release(session)
             throw error
         }
     }
 
-    private static func authorize(microphone: Bool, session: SpeechSession) async throws {
+    private enum NativeProbe: Sendable {
+        case installed(Locale)
+        case downloading(Locale)
+        case supported(Locale)
+        case unsupported
+    }
+
+    @available(macOS 26.0, *)
+    private static func resolveNativeLocale(for locale: Locale) async -> Locale? {
+        if let equivalent = await SpeechTranscriber.supportedLocale(equivalentTo: locale) {
+            return equivalent
+        }
+        if let language = locale.language.languageCode?.identifier {
+            let supported = await SpeechTranscriber.supportedLocales
+            if let match = supported.first(where: { $0.language.languageCode?.identifier == language }) {
+                return match
+            }
+        }
+        return nil
+    }
+
+    @available(macOS 26.0, *)
+    private static func probeNativeSpeech(locale: Locale) async -> NativeProbe {
+        guard let resolvedLocale = await resolveNativeLocale(for: locale) else {
+            return .unsupported
+        }
+        let transcriber = SpeechTranscriber(locale: resolvedLocale, preset: .progressiveTranscription)
+        switch await AssetInventory.status(forModules: [transcriber]) {
+        case .installed: return .installed(resolvedLocale)
+        case .downloading: return .downloading(resolvedLocale)
+        case .supported: return .supported(resolvedLocale)
+        case .unsupported: return .unsupported
+        @unknown default: return .unsupported
+        }
+    }
+
+    @available(macOS 26.0, *)
+    private static func triggerBackgroundNativeDownload(locale: Locale) {
+        guard !nativeDownloadInFlight.exchange(true, ordering: .acquiringAndReleasing) else { return }
+        Task.detached(priority: .utility) {
+            defer { nativeDownloadInFlight.store(false, ordering: .releasing) }
+            let transcriber = SpeechTranscriber(locale: locale, preset: .progressiveTranscription)
+            guard let request = try? await AssetInventory.assetInstallationRequest(supporting: [transcriber]) else {
+                return
+            }
+            try? await request.downloadAndInstall()
+        }
+    }
+
+    private static func legacyOnDeviceAvailable(locale: Locale) -> Bool {
+        let auth = SFSpeechRecognizer.authorizationStatus()
+        guard auth == .authorized || auth == .notDetermined else { return false }
+        guard let usage = Bundle.main.object(forInfoDictionaryKey: "NSSpeechRecognitionUsageDescription") as? String,
+              !usage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+        guard let recognizer = SFSpeechRecognizer(locale: locale) else { return false }
+        return recognizer.isAvailable && recognizer.supportsOnDeviceRecognition
+    }
+
+    private static func requireUsageDescription(_ key: String) throws {
         // A SwiftPM host can lack a usage string. Requesting permission in
         // that process would terminate it before Swift could report an error.
-        var keys = ["NSSpeechRecognitionUsageDescription"]
-        if microphone { keys.append("NSMicrophoneUsageDescription") }
-        for key in keys {
-            guard let value = Bundle.main.object(forInfoDictionaryKey: key) as? String,
-                  !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            else { throw SpeechFailure.metadata(key) }
-        }
+        guard let value = Bundle.main.object(forInfoDictionaryKey: key) as? String,
+              !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else { throw SpeechFailure.metadata(key) }
+    }
 
+    private static func authorizeSpeech(session: SpeechSession) async throws {
+        try requireUsageDescription("NSSpeechRecognitionUsageDescription")
         var speech = SFSpeechRecognizer.authorizationStatus()
         if speech == .notDetermined {
             speech = await withCheckedContinuation { continuation in
                 SFSpeechRecognizer.requestAuthorization { continuation.resume(returning: $0) }
             }
         }
+        try Task.checkCancellation()
+        guard !session.cancelled.load(ordering: .acquiring) else { throw CancellationError() }
         guard speech == .authorized else { throw SpeechFailure.permission("Speech Recognition") }
-        guard microphone else { return }
+    }
+
+    private static func authorizeMicrophone(session: SpeechSession) async throws {
+        try requireUsageDescription("NSMicrophoneUsageDescription")
         try Task.checkCancellation()
         guard !session.cancelled.load(ordering: .acquiring) else { throw CancellationError() }
         switch AVCaptureDevice.authorizationStatus(for: .audio) {
@@ -150,6 +305,107 @@ public final class SpeechEngine: Sendable {
         default: break
         }
         throw SpeechFailure.permission("Microphone")
+    }
+}
+
+/// Type-erased bridge so `SpeechSession` can hold a macOS 26+ `SpeechAnalyzer`
+/// pipeline while keeping the package's macOS 15 deployment target.
+private protocol NativeAnalyzerHandle: AnyObject, Sendable {
+    func yield(_ buffer: AVAudioPCMBuffer) throws
+    func requestFinalization()
+    func stop(cancel: Bool)
+}
+
+/// All mutable converter/task fields are confined to `SpeechSession.work`.
+@available(macOS 26.0, *)
+private final class NativeSpeechAnalyzerHandle: NativeAnalyzerHandle, @unchecked Sendable {
+    private let analyzer: SpeechAnalyzer
+    private let analyzerFormat: AVAudioFormat
+    private let continuation: AsyncStream<AnalyzerInput>.Continuation
+    private var converter: AVAudioConverter?
+    private var resultsTask: Task<Void, Never>?
+
+    init(analyzer: SpeechAnalyzer,
+         analyzerFormat: AVAudioFormat,
+         continuation: AsyncStream<AnalyzerInput>.Continuation) {
+        self.analyzer = analyzer
+        self.analyzerFormat = analyzerFormat
+        self.continuation = continuation
+    }
+
+    func setResultsTask(_ task: Task<Void, Never>) {
+        resultsTask = task
+    }
+
+    func yield(_ inputBuffer: AVAudioPCMBuffer) throws {
+        guard let converted = try convert(inputBuffer) else { return }
+        continuation.yield(AnalyzerInput(buffer: converted))
+    }
+
+    func requestFinalization() {
+        let analyzer = self.analyzer
+        Task {
+            try? await analyzer.finalize(through: nil)
+        }
+    }
+
+    func stop(cancel: Bool) {
+        converter = nil
+        continuation.finish()
+        let task = resultsTask
+        resultsTask = nil
+        let analyzer = self.analyzer
+        if cancel {
+            task?.cancel()
+            Task {
+                await analyzer.cancelAndFinishNow()
+            }
+        } else {
+            Task {
+                try? await analyzer.finalizeAndFinishThroughEndOfInput()
+                task?.cancel()
+            }
+        }
+    }
+
+    private func convert(_ inputBuffer: AVAudioPCMBuffer) throws -> AVAudioPCMBuffer? {
+        let sourceFormat = inputBuffer.format
+        if sourceFormat == analyzerFormat {
+            return inputBuffer
+        }
+        let activeConverter: AVAudioConverter
+        if let existing = converter,
+           existing.inputFormat == sourceFormat,
+           existing.outputFormat == analyzerFormat {
+            activeConverter = existing
+        } else {
+            guard let created = AVAudioConverter(from: sourceFormat, to: analyzerFormat) else {
+                throw SpeechFailure.noInput
+            }
+            converter = created
+            activeConverter = created
+        }
+        let ratio = analyzerFormat.sampleRate / sourceFormat.sampleRate
+        let estimatedFrames = max(1, AVAudioFrameCount((Double(inputBuffer.frameLength) * ratio).rounded(.up)) + 64)
+        guard let outputBuffer = AVAudioPCMBuffer(pcmFormat: analyzerFormat, frameCapacity: estimatedFrames) else {
+            return nil
+        }
+        var provided = false
+        var conversionError: NSError?
+        let status = activeConverter.convert(to: outputBuffer, error: &conversionError) { _, outStatus in
+            if provided {
+                outStatus.pointee = .noDataNow
+                return nil
+            }
+            provided = true
+            outStatus.pointee = .haveData
+            return inputBuffer
+        }
+        if status == .error, let conversionError {
+            throw conversionError
+        }
+        guard outputBuffer.frameLength > 0 else { return nil }
+        return outputBuffer
     }
 }
 
@@ -182,6 +438,10 @@ private final class SpeechSession: @unchecked Sendable {
     private static let maxRestarts = 5
 
     private var stopped = false
+    private var nativeHandle: (any NativeAnalyzerHandle)?
+    private var pendingNativeFinal: String?
+    private var lastVadFallbackText: String?
+    private var lastVadFallbackNs: UInt64 = 0
     private var recognizer: SFSpeechRecognizer?
     private var task: SFSpeechRecognitionTask?
     private var request: SFSpeechAudioBufferRecognitionRequest?
@@ -217,7 +477,100 @@ private final class SpeechSession: @unchecked Sendable {
         work.setSpecific(key: workKey, value: ())
     }
 
-    func start(locale: Locale, file: AVAudioFile?, chunkMs: Int) throws {
+    @available(macOS 26.0, *)
+    func startNative(locale: Locale, chunkMs: Int) async throws {
+        guard !cancelled.load(ordering: .acquiring) else { throw CancellationError() }
+        let transcriber = SpeechTranscriber(locale: locale, preset: .progressiveTranscription)
+        guard let analyzerFormat = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [transcriber]) else {
+            throw SpeechFailure.unavailable(locale.identifier)
+        }
+        try Task.checkCancellation()
+        guard !cancelled.load(ordering: .acquiring) else { throw CancellationError() }
+
+        let options = SpeechAnalyzer.Options(priority: .userInteractive, modelRetention: .lingering)
+        let analyzer = SpeechAnalyzer(modules: [transcriber], options: options)
+        let context = AnalysisContext()
+        context.contextualStrings[.general] = SpeechEngine.phrases
+        try? await analyzer.setContext(context)
+        try await analyzer.prepareToAnalyze(in: analyzerFormat)
+
+        try Task.checkCancellation()
+        guard !cancelled.load(ordering: .acquiring) else {
+            await analyzer.cancelAndFinishNow()
+            throw CancellationError()
+        }
+
+        let (inputSequence, inputContinuation) = AsyncStream<AnalyzerInput>.makeStream(
+            bufferingPolicy: .bufferingNewest(128)
+        )
+        let handle = NativeSpeechAnalyzerHandle(
+            analyzer: analyzer,
+            analyzerFormat: analyzerFormat,
+            continuation: inputContinuation
+        )
+
+        let resultsTask = Task { [weak self] in
+            do {
+                for try await result in transcriber.results {
+                    guard let session = self else { break }
+                    let received = MachClock.nowNanos()
+                    let text = String(result.text.characters)
+                    let isFinal = result.isFinal
+                    session.work.async { [weak session] in
+                        guard let session, !session.stopped else { return }
+                        session.receiveNative(text, final: isFinal, received: received)
+                    }
+                }
+            } catch is CancellationError {
+                // Expected during stop()
+            } catch {
+                guard let session = self else { return }
+                session.work.async { [weak session] in
+                    guard let session, !session.stopped else { return }
+                    session.terminate(error)
+                }
+            }
+        }
+        handle.setResultsTask(resultsTask)
+
+        do {
+            try await analyzer.start(inputSequence: inputSequence)
+        } catch {
+            handle.stop(cancel: true)
+            throw error
+        }
+
+        try work.sync {
+            guard !stopped else {
+                handle.stop(cancel: true)
+                throw CancellationError()
+            }
+            self.chunkMs = chunkMs
+            self.streamingFile = false
+            self.startedNs = MachClock.nowNanos()
+            self.changedNs = self.startedNs
+            self.finishingNs = nil
+            self.pendingNativeFinal = nil
+            self.lastVadFallbackText = nil
+            self.silenceMs = 0
+            self.voicedRun = 0
+            self.transcript = ""
+            self.interrupted = false
+            self.restarts = 0
+            self.nativeHandle = handle
+            do {
+                let pump = try setupMicrophoneGraph()
+                timer = pump
+                pump.resume()
+            } catch {
+                self.nativeHandle = nil
+                handle.stop(cancel: true)
+                throw error
+            }
+        }
+    }
+
+    func startLegacy(locale: Locale, file: AVAudioFile?, chunkMs: Int) throws {
         try work.sync {
             guard !stopped else { throw CancellationError() }
             guard let recognizer = SFSpeechRecognizer(locale: locale),
@@ -413,6 +766,48 @@ private final class SpeechSession: @unchecked Sendable {
         return false
     }
 
+    private static func normalizeForDedup(_ text: String) -> String {
+        text.lowercased()
+            .split(whereSeparator: { !$0.isLetter && !$0.isNumber })
+            .joined(separator: " ")
+    }
+
+    private func receiveNative(_ rawText: String, final: Bool, received: UInt64) {
+        let text = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !text.isEmpty && !interrupted && SpeechEngine.isInterruption(text) {
+            interrupted = true
+            onAbort()
+            onInterrupt(MachClock.elapsedMs(since: received))
+            guard !stopped else { return }
+        }
+        if final {
+            let words = text.isEmpty ? (pendingNativeFinal ?? transcript) : text
+            finishingNs = nil
+            pendingNativeFinal = nil
+            transcript = ""
+            silenceMs = 0
+            voicedRun = 0
+            interrupted = false
+            changedNs = received
+            guard !words.isEmpty else { return }
+            if let previous = lastVadFallbackText,
+               MachClock.elapsedMs(since: lastVadFallbackNs) < 3000,
+               Self.normalizeForDedup(words) == Self.normalizeForDedup(previous) {
+                lastVadFallbackText = nil
+                return
+            }
+            lastVadFallbackText = nil
+            deliverFinal(words)
+        } else if !text.isEmpty, text != transcript {
+            changedNs = received
+            transcript = text
+            restarts = 0
+            delivery.async { [self] in
+                if !cancelled.load(ordering: .acquiring) { onPartial(text) }
+            }
+        }
+    }
+
     private func deliverFinal(_ text: String) {
         guard !text.isEmpty else { return }
         restarts = 0
@@ -422,6 +817,10 @@ private final class SpeechSession: @unchecked Sendable {
     }
 
     private func readMicrophone(_ ring: AudioRing) {
+        if let nativeHandle {
+            readMicrophoneNative(ring, handle: nativeHandle)
+            return
+        }
         guard readyForAudio() else { return }
         guard audio?.isRunning == true else { terminate(SpeechFailure.noInput); return }
         do {
@@ -454,6 +853,56 @@ private final class SpeechSession: @unchecked Sendable {
                         finishSegment()
                     }
                     break
+                }
+            }
+        } catch { terminate(error) }
+    }
+
+    private func readMicrophoneNative(_ ring: AudioRing, handle: any NativeAnalyzerHandle) {
+        guard !stopped else { return }
+        guard audio?.isRunning == true else { terminate(SpeechFailure.noInput); return }
+        do {
+            while let buffer = try ring.read() {
+                let rms = measure(buffer)
+                try handle.yield(buffer)
+                let voiced = rms > max(0.006, noiseFloor * 3)
+                if voiced {
+                    voicedRun += 1
+                    silenceMs = 0
+                    noiseFloor += (rms - noiseFloor) * 0.0005
+                } else {
+                    voicedRun = 0
+                    silenceMs += chunkMs
+                    noiseFloor += (rms - noiseFloor) * (rms < noiseFloor ? 0.2 : 0.02)
+                }
+                noiseFloor = min(max(noiseFloor, 0.0005), 0.018)
+
+                if let finishingNs {
+                    if MachClock.elapsedMs(since: finishingNs) > 1500 {
+                        let words = pendingNativeFinal ?? transcript
+                        self.finishingNs = nil
+                        pendingNativeFinal = nil
+                        if transcript == words { transcript = "" }
+                        silenceMs = 0
+                        voicedRun = 0
+                        interrupted = false
+                        if !words.isEmpty {
+                            lastVadFallbackText = words
+                            lastVadFallbackNs = MachClock.nowNanos()
+                            deliverFinal(words)
+                        }
+                    }
+                    continue
+                }
+
+                let stableMs = MachClock.elapsedMs(since: changedNs)
+                let endpoint = !transcript.isEmpty
+                    && ((silenceMs >= Self.endSilenceMs && stableMs >= Self.settleMs)
+                        || (stableMs >= Self.stableFallbackMs && silenceMs >= 200))
+                if endpoint {
+                    finishingNs = MachClock.nowNanos()
+                    pendingNativeFinal = transcript
+                    handle.requestFinalization()
                 }
             }
         } catch { terminate(error) }
@@ -536,6 +985,10 @@ private final class SpeechSession: @unchecked Sendable {
         timer?.cancel()
         timer = nil
         teardownMicrophoneGraph()
+        let handle = nativeHandle
+        nativeHandle = nil
+        pendingNativeFinal = nil
+        handle?.stop(cancel: error != nil)
         if finishingNs == nil { request?.endAudio() }
         if error != nil { task?.cancel() }
         task = nil
@@ -615,9 +1068,9 @@ private final class AudioRing: @unchecked Sendable {
     }
 }
 
-private enum SpeechFailure: LocalizedError {
+private enum SpeechFailure: LocalizedError, Equatable {
     case metadata(String), permission(String), unavailable(String)
-    case dictationDisabled, busy, invalidFile, noInput, noSpeech, timeout, overrun
+    case dictationDisabled, downloadingNativeModel, busy, invalidFile, noInput, noSpeech, timeout, overrun
 
     var errorDescription: String? {
         switch self {
@@ -625,6 +1078,7 @@ private enum SpeechFailure: LocalizedError {
         case .permission(let service): return "Enable \(service) in System Settings → Privacy & Security."
         case .unavailable(let locale): return "On-device recognition unavailable for \(locale). Check Dictation language assets."
         case .dictationDisabled: return "Dictation is disabled in macOS System Settings → Keyboard → Dictation."
+        case .downloadingNativeModel: return "Downloading on-device speech model (or enable Dictation in System Settings → Keyboard)."
         case .busy: return "Stop the current speech session before starting another."
         case .invalidFile: return "Expected a nonempty local audio file and a chunk size between 1 and 1000 ms."
         case .noInput: return "No usable microphone input. Check the selected input device."

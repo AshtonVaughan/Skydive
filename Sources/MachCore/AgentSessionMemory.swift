@@ -140,6 +140,18 @@ package struct PostActionVerification: Codable, Sendable {
             case .blenderPy:
                 syntheticVerified = true
                 outcome = "Blender script executed"
+            case .clickLabel(let label):
+                syntheticVerified = true
+                outcome = "Clicked \(label)"
+            case .fillLabel(let label, _):
+                syntheticVerified = true
+                outcome = "Filled \(label)"
+            case .selectLabel(let label, let option):
+                syntheticVerified = true
+                outcome = "Selected \(option) in \(label)"
+            case .waitFor(let label, _):
+                syntheticVerified = true
+                outcome = "Observed \(label)"
             }
         default:
             if case .open(let name) = action {

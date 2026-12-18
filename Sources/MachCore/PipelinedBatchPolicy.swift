@@ -14,7 +14,7 @@ import MachShared
 /// but nothing is ever pipelined after it and it is never appended to a batch.
 package enum PipelinedBatchPolicy {
     /// Upper bound on actions dispatched for one cloud turn.
-    package static let maxBatch = 4
+    package static let maxBatch = 8
 
     /// Roles that accept typed text without a fresh planner decision.
     package static let editableRoles: Set<String> = [
@@ -99,19 +99,57 @@ package enum PipelinedBatchPolicy {
             return "Image coordinates expire with their frame"
         case .hybrid(let command):
             switch command {
-            case .remember, .forget, .checklist: return nil
-            default: return "Native tool needs a fresh observation"
+            case .remember, .forget, .checklist, .clickLabel, .fillLabel, .selectLabel, .waitFor:
+                return nil
+            default:
+                return "Native tool needs a fresh observation"
             }
         }
     }
 
-    /// May this action open a batch and still be followed by keyboard input?
+    private static func isOverlay(_ action: DesktopAction) -> Bool {
+        switch action {
+        case .card, .arrow, .circle, .highlight, .recolor, .clearOverlay: return true
+        default: return false
+        }
+    }
+
+    private static func isSemanticReflex(_ action: DesktopAction) -> Bool {
+        switch action {
+        case .hybrid(.clickLabel), .hybrid(.fillLabel), .hybrid(.selectLabel), .hybrid(.waitFor): return true
+        default: return false
+        }
+    }
+
+    private static func isNavigationOpener(_ action: DesktopAction) -> Bool {
+        switch action {
+        case .open, .hybrid(.openURL): return true
+        default: return false
+        }
+    }
+
+    private static func isAllowedAfterNavigation(_ action: DesktopAction) -> Bool {
+        if isSemanticReflex(action) || isOverlay(action) { return true }
+        switch action {
+        case .wait, .hybrid(.remember), .hybrid(.forget), .hybrid(.checklist): return true
+        default: return false
+        }
+    }
+
+    /// May this action open a batch?
     private static func opensBatch(_ action: DesktopAction) -> Bool {
         switch action {
-        case .element, .click, .doubleClick, .type, .wait,
+        case .element, .click, .doubleClick, .type, .wait, .open,
              .card, .arrow, .circle, .highlight, .recolor, .clearOverlay,
              .pasteClipboard, .undo:
             return true
+        case .hybrid(let command):
+            switch command {
+            case .openURL, .clickLabel, .fillLabel, .selectLabel, .waitFor:
+                return true
+            default:
+                return false
+            }
         case .shortcut: return fenceReason(for: action) == nil
         default: return false
         }
@@ -133,8 +171,12 @@ package enum PipelinedBatchPolicy {
             return batch
         }
         guard opensBatch(first) else { return batch }
+        let navigated = isNavigationOpener(first)
         for action in actions.dropFirst() {
             guard batch.count < maxBatch, fenceReason(for: action) == nil else { break }
+            // After OPEN or OPEN_URL, only frame-independent semantic reflex, wait,
+            // overlay, or memory/checklist directives may follow — never raw coordinates or focus-bound typing.
+            if navigated && !isAllowedAfterNavigation(action) { break }
             batch.append(action)
         }
         // A trailing wait buys nothing without a following action, except
@@ -171,6 +213,21 @@ package enum PipelinedBatchPolicy {
         if case .tile = prior, case .tile = next {
             return leaseValid && !after.modal && !after.secureFocus && after.openMenuItems.isEmpty
         }
+        if isOverlay(prior) && isOverlay(next) {
+            return true
+        }
+        if isSemanticReflex(next) {
+            return leaseValid && !after.secureFocus && opensBatch(prior)
+        }
+        if isNavigationOpener(prior) || isSemanticReflex(prior) {
+            switch next {
+            case .wait, .card, .arrow, .circle, .highlight, .recolor, .clearOverlay,
+                 .hybrid(.remember), .hybrid(.forget), .hybrid(.checklist):
+                return leaseValid && !after.secureFocus
+            default:
+                break
+            }
+        }
         guard leaseValid, fenceReason(for: next) == nil, opensBatch(prior),
               before.pid == after.pid, !after.modal, !after.secureFocus, after.openMenuItems.isEmpty
         else { return false }
@@ -185,7 +242,8 @@ package enum PipelinedBatchPolicy {
             after.appName.caseInsensitiveCompare("Calculator") == .orderedSame
 
         switch next {
-        case .wait, .card, .arrow, .circle, .highlight, .recolor, .clearOverlay:
+        case .wait, .card, .arrow, .circle, .highlight, .recolor, .clearOverlay,
+             .hybrid(.remember), .hybrid(.forget), .hybrid(.checklist):
             return true
         case .pasteClipboard, .undo:
             return true
@@ -211,7 +269,8 @@ package enum PipelinedBatchPolicy {
                 return landed(prior, before: before, after: after)
             case .element, .click, .doubleClick:
                 return after.axChanged(from: before) || field != nil
-            case .shortcut, .wait:
+            case .shortcut, .wait,
+                 .hybrid(.clickLabel), .hybrid(.fillLabel), .hybrid(.selectLabel), .hybrid(.waitFor):
                 return true
             default:
                 return false

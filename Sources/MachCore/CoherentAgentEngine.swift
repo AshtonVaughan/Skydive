@@ -1,5 +1,6 @@
 import AppKit
 import MachShared
+import Synchronization
 
 package struct GoalConfiguration: Sendable {
     package var maxSteps = 40
@@ -37,6 +38,10 @@ package enum GoalStop: String, Codable, Sendable {
 package struct PlanningPolicy {
     package static func initialReason(goal: String, apps: [String]) -> String? {
         let text = goal.lowercased()
+        // Keep teaching/overlay drawing and straightforward single-app URL/reflex tasks on fast Flash;
+        // escalate to Thinking automatically if stuck, ambiguous, or genuinely multi-app/cross-document.
+        let overlayKeywords = ["overlay", "overlays", "annotation", "annotations", "teach me", "draw two", "draw a ", "recolor"]
+        if overlayKeywords.contains(where: text.contains) { return nil }
         let parts = GoalPlan(goal).clauses
         let words = text.split(whereSeparator: \.isWhitespace)
         let names = apps.filter { app in
@@ -44,15 +49,15 @@ package struct PlanningPolicy {
             let escaped = NSRegularExpression.escapedPattern(for: app.lowercased())
             return text.range(of: #"\b"# + escaped + #"\b"#, options: .regularExpression) != nil
         }
-        let switching = ["switch to ", " in another ", " across ", "launch ", "open ", "paste into "]
-        if names.count >= 2 || (switching.contains(where: text.contains) &&
+        let crossAppSwitching = ["switch to ", " in another ", " across ", "paste into "]
+        if names.count >= 2 || (crossAppSwitching.contains(where: text.contains) &&
             (parts.count > 1 || words.count >= 7 || text.contains(" and "))) ||
             (text.contains("copy") && text.contains("paste")) ||
             (text.contains(" from ") && (text.contains(" into ") || text.contains(" to "))) {
             return "Multi-app planning"
         }
-        if parts.count >= 3 || (parts.count > 1 && text.contains(" in ")) || words.count >= 20 ||
-            [" if ", " unless ", " until ", " except ", " compare ", " where ", " without "].contains(where: text.contains) {
+        if words.count >= 45 ||
+            [" unless ", " except ", " compare "].contains(where: text.contains) {
             return "Multiple constraints"
         }
         return nil
@@ -141,6 +146,28 @@ private extension DesktopAction {
         if case .wait = self { return true }
         return false
     }
+
+    var isOverlayCommand: Bool {
+        switch self {
+        case .card, .arrow, .circle, .highlight, .recolor, .clearOverlay: return true
+        default: return false
+        }
+    }
+
+    var isSemanticReflex: Bool {
+        guard case .hybrid(let command) = self else { return false }
+        switch command {
+        case .clickLabel, .fillLabel, .selectLabel, .waitFor: return true
+        default: return false
+        }
+    }
+
+    var isCompletion: Bool {
+        switch self {
+        case .completed, .done: return true
+        default: return false
+        }
+    }
 }
 
 private struct Turn {
@@ -213,6 +240,10 @@ private struct Turn {
             case .deckBuild: return "Designing presentation…"
             case .videoOp(let op, _, _, _, _): return "Video \(op)…"
             case .blenderPy: return "Running Blender script…"
+            case .clickLabel(let label): return "Clicking \(String(label.prefix(48)))"
+            case .fillLabel(let label, _): return "Filling \(String(label.prefix(48)))"
+            case .selectLabel(let label, let option): return "Selecting \(String(option.prefix(28))) in \(String(label.prefix(28)))"
+            case .waitFor(let label, _): return "Waiting for \(String(label.prefix(48)))…"
             }
         case .wait: return "Waiting…"
         case .ask: return "Checking value…"
@@ -248,6 +279,7 @@ package final class CoherentAgentEngine {
     private var lastInterventionNote: String?
     private var consecutiveAuditRejections = 0
     private var consecutiveSubcontextRetries = 0
+    private var bareDoneRetries = 0
     private var recentActionSignatures: [String] = []
     private var toolOutputs: [String] = []
     private var lastThreadInput: (summary: String, stateJSON: String, crop: Data?, zoom: Data?, lines: [String])?
@@ -563,6 +595,10 @@ package final class CoherentAgentEngine {
         var before = try await observe()
         var number = 1
         while budget.status == .continue {
+            if pending == nil && before.isLightweight {
+                await before.close()
+                before = try await observe()
+            }
             proposal = lease
             let stepLease = lease
             let observed = before
@@ -642,6 +678,11 @@ package final class CoherentAgentEngine {
                 }
                 metaTurns = 0
                 if case .completed(let summary) = turn.action {
+                    bareDoneRetries = 0
+                    if !turn.postDirectives.isEmpty {
+                        let post = try await applyDirectives(turn.postDirectives, context: context, stepLease: stepLease)
+                        if post.milestoneCompleted { milestoneCompletedThisStep = true }
+                    }
                     // Mandatory Final Goal Audit: verify checklist, files on disk,
                     // unsaved indicators and grounded live/tool evidence before DONE.
                     input.showIntent("Verifying result…", under: stepLease)
@@ -691,6 +732,25 @@ package final class CoherentAgentEngine {
                 }
                 consecutiveAuditRejections = 0
                 if turn.action == .done {
+                    if turn.detail == nil && !options.localOnly && bareDoneRetries < 2 {
+                        bareDoneRetries += 1
+                        lastEscalationPrompt = "You returned bare DONE without taking action or explaining. Do NOT return bare DONE. The frontmost app may just be where the user was before asking you — take the first concrete safe action now (OPEN <app>, OPEN_URL <url>, CLICK_LABEL <label>, FILL_LABEL, MENU, WEB_SEARCH, or ANALYZE_SCREEN), or reply with DONE followed by a clear explanation."
+                        _ = ladder.recordFailure(action: turn.action, targetSignature: "bare-done",
+                                                 pid: context.appPID, windowID: context.windowID,
+                                                 diagnosis: "returned bare DONE without action or explanation",
+                                                 snapshot: before.snapshot)
+                        outcome = "Retrying after empty completion…"
+                        if let pendingThread = lastThreadInput {
+                            thread?.commitTurn(userSummary: "\(context.appName): Bare DONE rejected — take a concrete action or explain",
+                                               stateJSON: pendingThread.stateJSON,
+                                               imageJPEG: pendingThread.crop, zoomJPEG: pendingThread.zoom,
+                                               assistantLines: pendingThread.lines)
+                            lastThreadInput = nil
+                        }
+                        memory.flagStuck()
+                        await publishChecklist()
+                        continue
+                    }
                     outcome = turn.detail ?? "No verified completion or safe action"
                     return memory.stuck ? .noProgress : .unresolved
                 }
@@ -778,10 +838,14 @@ package final class CoherentAgentEngine {
                 }
                 if let destination { await uncover(destination) }
                 try check()
-                if !turn.action.isWait && options.cursorSpeed != .instant {
-                    if let destination { await input.previewIntent(at: destination, under: stepLease) }
-                    try await Task.sleep(for: .seconds(options.cursorSpeed.glideDuration))
-                    try check()
+                if let destination, !turn.action.isWait, !turn.action.isOverlayCommand,
+                   options.cursorSpeed != .instant {
+                    await input.previewIntent(at: destination, under: stepLease)
+                    let previewBeat = min(0.035, options.cursorSpeed.glideDuration * 0.25)
+                    if previewBeat > 0 {
+                        try await Task.sleep(for: .seconds(previewBeat))
+                        try check()
+                    }
                 }
                 if case .open = turn.action, pinned != nil {
                     throw InputGuardBlocked(reason: "App activation is outside the pinned window.")
@@ -847,6 +911,7 @@ package final class CoherentAgentEngine {
                     continue
                 }
                 consecutiveSubcontextRetries = 0
+                bareDoneRetries = 0
                 recentActionSignatures.append(turn.action.safeDescription)
                 if recentActionSignatures.count > 12 { recentActionSignatures.removeFirst() }
                 let cycleDetected: Bool = {
@@ -855,7 +920,127 @@ package final class CoherentAgentEngine {
                     if n >= 6 && recentActionSignatures[(n - 3)...].elementsEqual(recentActionSignatures[(n - 6)..<(n - 3)]) { return true }
                     return false
                 }()
-                let settleProfile = AdaptiveSettle.profile(for: turn.action)
+                // Fast Path A: Zero-settle overlay batches — execute back-to-back overlays
+                // in < 5 ms without AdaptiveSettle or redundant re-observation.
+                if turn.action.isOverlayCommand, let nextAction = turn.tail.first,
+                   nextAction.isOverlayCommand || nextAction.isCompletion,
+                   input.valid(stepLease) {
+                    waitMs = 0
+                    let overlayOutcome: String
+                    switch turn.action {
+                    case .recolor: overlayOutcome = "Overlay recolored"
+                    case .clearOverlay: overlayOutcome = "Overlays cleared"
+                    default: overlayOutcome = "Overlay displayed"
+                    }
+                    let proof = PostActionVerification(visualDeltaPct: 0, axChanged: false,
+                                                       eventObserved: true, verifiedOutcome: overlayOutcome)
+                    verification = proof
+                    outcome = dispatchOutcome.toolResult?.summary ?? overlayOutcome
+                    if let pendingThread = lastThreadInput {
+                        thread?.commitTurn(userSummary: "\(context.appName): \(outcome)",
+                                           stateJSON: pendingThread.stateJSON,
+                                           imageJPEG: pendingThread.crop, zoomJPEG: pendingThread.zoom,
+                                           assistantLines: pendingThread.lines)
+                        lastThreadInput = nil
+                    }
+                    memory.observe(turn.action, pid: context.appPID, window: context.windowID,
+                                   verification: proof, point: destination)
+                    ladder.recordProgress()
+                    lastEscalationPrompt = nil
+                    lastAuditCorrection = nil
+                    let budgetStatus = budget.recordStep(madeProgress: true, milestoneCompleted: milestoneCompletedThisStep)
+                    if budgetStatus == .exhaustedNoProgress { return .noProgress }
+                    pending = Turn(action: nextAction, tier: turn.tier, model: turn.model, reason: turn.reason,
+                                   postDirectives: turn.postDirectives, tail: Array(turn.tail.dropFirst()))
+                    continue
+                }
+                // Fast Path B: Semantic reflex batching — skip heavy full observe() + JPEG encode
+                // between OPEN/OPEN_URL/reflex steps; only run one full observe() after the batch ends.
+                let startsReflexBatch: Bool = {
+                    switch turn.action {
+                    case .open, .hybrid(.openURL), .hybrid(.focusWindow): return true
+                    default: return false
+                    }
+                }()
+                if (startsReflexBatch || turn.action.isSemanticReflex || turn.action.isWait),
+                   let nextAction = turn.tail.first,
+                   (nextAction.isSemanticReflex || (turn.action.isSemanticReflex && nextAction.isWait)),
+                   input.valid(stepLease) {
+                    if startsReflexBatch {
+                        try await Task.sleep(for: .milliseconds(150))
+                        try check()
+                        waitMs = 150
+                    } else if turn.action.isWait {
+                        waitMs = MachClock.elapsedMs(since: dispatchStart)
+                    } else {
+                        let settleProfile = AdaptiveSettle.fastProfile(for: turn.action)
+                        if settleProfile.firstChangeTimeoutMs == 0 {
+                            waitMs = 0
+                        } else {
+                            let ctxSnapshot = context
+                            let settled = try await AdaptiveSettle.waitUntilSettled(
+                                stream: before.capture.stream,
+                                baselineSequence: before.capture.frame.sequence,
+                                afterNs: dispatchEnd,
+                                profile: settleProfile,
+                                transitioned: {
+                                    !DesktopStateEngine.isCurrent(ctxSnapshot)
+                                        && (try? DesktopStateEngine.frontmostOrDesktop()) != ctxSnapshot
+                                }
+                            )
+                            waitMs = settled.waitedMs
+                        }
+                    }
+                    try check()
+                    let toolSucceeded = dispatchOutcome.toolResult?.ok ?? true
+                    let reflexOutcome = dispatchOutcome.toolResult?.summary ?? "Reflex step dispatched"
+                    let proof = PostActionVerification(visualDeltaPct: 0, axChanged: toolSucceeded,
+                                                       eventObserved: true, verifiedOutcome: reflexOutcome)
+                    verification = proof
+                    outcome = reflexOutcome
+                    if let pendingThread = lastThreadInput {
+                        thread?.commitTurn(userSummary: "\(context.appName): \(reflexOutcome)",
+                                           stateJSON: pendingThread.stateJSON,
+                                           imageJPEG: pendingThread.crop, zoomJPEG: pendingThread.zoom,
+                                           assistantLines: pendingThread.lines)
+                        lastThreadInput = nil
+                    }
+                    memory.observe(turn.action, pid: context.appPID, window: context.windowID,
+                                   verification: proof, point: destination)
+                    if toolSucceeded {
+                        ladder.recordProgress()
+                        lastEscalationPrompt = nil
+                        lastAuditCorrection = nil
+                    }
+                    let budgetStatus = budget.recordStep(madeProgress: toolSucceeded,
+                                                         milestoneCompleted: milestoneCompletedThisStep)
+                    if budgetStatus == .exhaustedNoProgress { return .noProgress }
+                    if toolSucceeded && input.valid(stepLease) {
+                        let currentFrontmost = try? DesktopStateEngine.frontmostOrDesktop()
+                        if let currentFrontmost, currentFrontmost != before.context {
+                            if let light = try? await GoalObservation.openLightweight(
+                                windowTitle: pinned == nil ? options.windowTitle : nil,
+                                observer: observer, capturePool: capturePool
+                            ) {
+                                await before.close()
+                                before = light
+                                scene = light
+                            } else {
+                                await before.close()
+                                before = try await observe()
+                                next = before
+                            }
+                        }
+                        pending = Turn(action: nextAction, tier: turn.tier, model: turn.model, reason: turn.reason,
+                                       postDirectives: turn.postDirectives, tail: Array(turn.tail.dropFirst()))
+                    } else {
+                        await before.close()
+                        before = try await observe()
+                        next = before
+                    }
+                    continue
+                }
+                let settleProfile = AdaptiveSettle.fastProfile(for: turn.action)
                 let event: Bool
                 if settleProfile.firstChangeTimeoutMs == 0 {
                     event = true
@@ -1037,6 +1222,64 @@ package final class CoherentAgentEngine {
         return budget.status == .exhaustedNoProgress ? .noProgress : .maxSteps
     }
 
+    private final class AtomicFlag: Sendable {
+        let value = Atomic(false)
+    }
+
+    private static func isOverlayTeachingGoal(_ goal: String) -> Bool {
+        let lower = goal.lowercased()
+        let cues = [
+            "overlay", "without clicking", "don't click", "do not click", "annotate",
+            "draw an arrow", "draw a circle", "point to ", "point at ", "point out ",
+            "circle the ", "highlight the ", "teach me", "show me where", "card ", "arrow "
+        ]
+        return cues.contains(where: lower.contains)
+    }
+
+    private static func selectExecutionBatch(from afterDirectives: [DesktopAction]) -> [DesktopAction] {
+        guard let first = afterDirectives.first else { return [] }
+        // Multi-overlay teaching batch: keep all consecutive overlay commands plus optional trailing DONE.
+        if first.isOverlayCommand {
+            var batch = [first]
+            for action in afterDirectives.dropFirst() {
+                if action.isOverlayCommand && batch.count < 12 {
+                    batch.append(action)
+                } else if action.isCompletion {
+                    batch.append(action)
+                    break
+                } else {
+                    break
+                }
+            }
+            return batch
+        }
+        // Semantic reflex batch: OPEN / OPEN_URL / FOCUS_WINDOW or reflex step followed by up to 8 reflex steps.
+        let opensReflex: Bool = {
+            switch first {
+            case .open, .hybrid(.openURL), .hybrid(.focusWindow): return true
+            default: return first.isSemanticReflex
+            }
+        }()
+        if opensReflex {
+            var batch = [first]
+            for action in afterDirectives.dropFirst() {
+                guard batch.count < 8 else { break }
+                if action.isSemanticReflex || action.isWait {
+                    batch.append(action)
+                } else {
+                    break
+                }
+            }
+            while batch.count > 1, batch.last?.isWait == true {
+                batch.removeLast()
+            }
+            if batch.count > 1 || first.isSemanticReflex {
+                return batch
+            }
+        }
+        return PipelinedBatchPolicy.selectBatch(afterDirectives)
+    }
+
     private func propose(_ observed: GoalObservation) async throws -> Turn {
         if let next = pending {
             pending = nil
@@ -1044,8 +1287,9 @@ package final class CoherentAgentEngine {
         }
         let start = MachClock.nowNanos()
         let snapshot = observed.snapshot
+        let overlayTeaching = Self.isOverlayTeachingGoal(memory.objective)
         var reason = (memory.stuck || ladder.forceThinking) ? "Recovery after ineffective or repeated actions" : nil
-        if reason == nil && memory.ledger.isEmpty {
+        if reason == nil && memory.ledger.isEmpty && !overlayTeaching {
             reason = PlanningPolicy.initialReason(goal: memory.objective, apps: snapshot.runningApps)
         }
         let skipLocal = (cloudPlanSubgoal == memory.subgoal) || (cloudOwned && memory.plan.count <= 1) || (planning && snapshot.modal)
@@ -1061,7 +1305,8 @@ package final class CoherentAgentEngine {
         }
         let available = snapshot.elements.filter { !$0.menu }.count
         let newWindow = !snapshots.dropLast().contains { $0.pid == snapshot.pid && $0.windowID == snapshot.windowID }
-        if reason == nil, (newWindow && available >= 160) || (available < 2 && snapshot.ocr.count < 3) || snapshot.modal {
+        if reason == nil && !overlayTeaching,
+           (newWindow && available >= 160) || (available < 2 && snapshot.ocr.count < 3) || snapshot.modal {
             reason = "Dense, modal or unfamiliar interface"
         }
         if reason == nil && lastAuditCorrection != nil {
@@ -1129,21 +1374,48 @@ package final class CoherentAgentEngine {
         let zoomCrop = pendingZoomCrop
         pendingZoomCrop = nil
 
+        let firstActionShown = AtomicFlag()
+        let snapForPreview = snapshot
+        let onStatusCallback = options.onStatus
+        let onPhaseCallback = options.onPhase
+        let onStreamedAction: @Sendable (DesktopAction) -> Void = { streamed in
+            switch streamed {
+            case .note, .hybrid(.checklist), .hybrid(.remember), .hybrid(.forget), .done, .completed:
+                return
+            case .plan(let summary):
+                if !firstActionShown.value.load(ordering: .acquiring) {
+                    Task { @MainActor in onStatusCallback?(summary) }
+                }
+                return
+            default:
+                break
+            }
+            if !firstActionShown.value.exchange(true, ordering: .acquiringAndReleasing) {
+                let previewIntent = Turn(action: streamed, tier: "cloud").intent(in: snapForPreview)
+                Task { @MainActor in
+                    onPhaseCallback?("acting")
+                    onStatusCallback?(previewIntent)
+                }
+            }
+        }
+
         let reply: DeepSeekCloudBrain.Reply
         do {
             reply = try await thread!.sendTurn(stateJSON: enrichedJSON, crop: observed.crop,
-                                               zoomCrop: zoomCrop, context: context, model: model)
+                                               zoomCrop: zoomCrop, context: context, model: model,
+                                               onAction: onStreamedAction)
         } catch {
             try check()
             let msg = error.localizedDescription
             guard msg.contains("invalid action") || msg.contains("malformed") || msg.contains("stream") || msg.contains("complete reply") || msg.contains("Invalid arguments") else { throw error }
             var retryPayload = turnPayload
-            retryPayload["formatHint"] = "Your previous reply had an invalid command line (\(msg)). Output ONE valid plain-text command per line (e.g. OPEN TextEdit, MENU File > Save…, K CMD+S, T text, C x y, CHECKLIST done id, or DONE summary)."
+            retryPayload["formatHint"] = "Your previous reply had an invalid command line (\(msg)). Output ONE valid plain-text command per line (e.g. OPEN TextEdit, OPEN_URL https://..., CLICK_LABEL Submit, FILL_LABEL Email | user@example.com, MENU File > Save…, K CMD+S, T text, C x y, CHECKLIST done id, or DONE summary)."
             let retryData = try JSONSerialization.data(withJSONObject: retryPayload, options: [.sortedKeys, .withoutEscapingSlashes])
             let retryJSON = String(decoding: retryData, as: UTF8.self)
             let fallback: PlanningModel = model.thinkingEnabled ? .flash : .thinking
             reply = try await thread!.sendTurn(stateJSON: retryJSON, crop: observed.crop,
-                                               zoomCrop: zoomCrop, context: context, model: fallback)
+                                               zoomCrop: zoomCrop, context: context, model: fallback,
+                                               onAction: onStreamedAction)
         }
         try check()
         guard try DesktopStateEngine.frontmostOrDesktop() == observed.context else {
@@ -1164,7 +1436,7 @@ package final class CoherentAgentEngine {
         }
         let directives = reply.actions.prefix(while: isDirective)
         let afterDirectives = Array(reply.actions.dropFirst(directives.count))
-        let actions = PipelinedBatchPolicy.selectBatch(afterDirectives)
+        let actions = Self.selectExecutionBatch(from: afterDirectives)
         // Preserve trailing CHECKLIST done / NOTE / REMEMBER / FORGET directives emitted after actions in the same reply.
         let postDirectives = afterDirectives.dropFirst(actions.count).filter(isDirective)
         let rawFirst = actions.first ?? directives.last ?? .done

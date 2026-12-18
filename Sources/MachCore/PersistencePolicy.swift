@@ -130,7 +130,9 @@ package enum ActionModality: String, Codable, Sendable, CaseIterable, Comparable
                  .writeFile, .patchFile, .organizeFiles, .undoOrganize, .webRead, .webSearch,
                  .analyzeScreen, .mailDraft, .deckBuild, .videoOp, .blenderPy:
                 return .hybridNativeTool
-            case .remember, .forget, .checklist: return nil
+            case .clickLabel, .fillLabel, .selectLabel:
+                return .axShortcut
+            case .remember, .forget, .checklist, .waitFor: return nil
             }
         case .card, .arrow, .circle, .highlight, .recolor, .clearOverlay, .wait, .note, .plan, .completed, .done:
             return nil

@@ -244,16 +244,59 @@ package final class UniversalAppObserver: Sendable {
         let masked: [CGRect]
     }
 
+    private static func isBrowserContext(_ context: DesktopContext) -> Bool {
+        let bundle = context.appBundleId.lowercased()
+        let name = context.appName.lowercased()
+        return ["safari", "chrome", "brave", "edgemac", "firefox", "thebrowser"].contains {
+            bundle.contains($0) || name.contains($0)
+        }
+    }
+
+    /// Guarantee browser address bars (Smart Search Field / Address and Search)
+    /// and top toolbar navigation buttons (Back, Forward, Reload, New Tab) stay
+    /// in top-ranked AX slots even on dense web pages.
+    private static func browserChromePriority(_ node: Node, in context: DesktopContext) -> CGFloat? {
+        guard !node.focused else { return nil }
+        let inTopToolbar = node.item.frame.midY <= context.frame.minY + 130
+        guard inTopToolbar else { return nil }
+        let labels = ([node.item.text] + node.item.alternateLabels).map { $0.lowercased() }
+        let role = node.item.role
+        let isAddressRole = role == kAXTextFieldRole || role == kAXComboBoxRole || role == kAXSearchFieldSubrole
+        if isAddressRole && labels.contains(where: { label in
+            label.contains("smart search") || label.contains("address") ||
+            label.contains("search or enter website") || label.contains("location") || label.contains("url")
+        }) {
+            return -500
+        }
+        let isToolbarButton = role == kAXButtonRole || role == kAXMenuButtonRole || role == kAXPopUpButtonRole
+        if isToolbarButton {
+            let navLabels = ["back", "forward", "reload", "refresh", "stop", "new tab",
+                             "show sidebar", "hide sidebar", "share", "show tab overview", "downloads"]
+            if labels.contains(where: { label in
+                navLabels.contains(where: { label == $0 || label.hasPrefix($0 + " ") })
+            }) {
+                let xOrder = max(0, node.item.frame.minX - context.frame.minX) * 0.01
+                return -300 + xOrder
+            }
+        }
+        return nil
+    }
+
     package func summarize(_ discovery: Discovery, context: DesktopContext, words: [TrackedObject],
                            fingerprint: String) -> Result {
         let focus = discovery.focused
         let target = focus?.item.activationPoint ?? CGEvent(source: nil)?.location ??
             CGPoint(x: context.frame.midX, y: context.frame.midY)
-        func distance(_ node: Node) -> CGFloat {
+        let prioritizeBrowser = Self.isBrowserContext(context)
+        func score(_ node: Node) -> CGFloat {
+            if node.focused { return -1000 }
+            if prioritizeBrowser, let chromeScore = Self.browserChromePriority(node, in: context) {
+                return chromeScore
+            }
             let p = node.item.activationPoint
-            return node.focused ? -1 : hypot(target.x - p.x, target.y - p.y)
+            return hypot(target.x - p.x, target.y - p.y)
         }
-        let controls = discovery.controls.filter { $0.enabled && !$0.secure }.sorted { distance($0) < distance($1) }
+        let controls = discovery.controls.filter { $0.enabled && !$0.secure }.sorted { score($0) < score($1) }
         let menus = (discovery.items + discovery.bars).filter(\.enabled)
         let capacity = max(1, 60 - min(menus.count, discovery.items.isEmpty ? 12 : 50))
         let ranked = Array((Array(controls.prefix(capacity)) + menus + Array(controls.dropFirst(capacity))).prefix(60))

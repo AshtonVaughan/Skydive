@@ -7,10 +7,11 @@ package enum BuiltInSkills {
                              "go to folder", "quick look", "tile", "tiling", "arrange windows", "split screen"],
             windowTitlePatterns: ["Save As", "Go to Folder"],
             entrypoints: [
-                "Read the foreground title and sheet. Use FOCUS_WINDOW for an existing window and MENU for an enabled command.",
+                "Read the foreground title and sheet. Use FOCUS_WINDOW for an existing window, MENU for an enabled command, or CLICK_LABEL / FILL_LABEL / SELECT_LABEL for predictable dialog controls.",
                 "K CMD+O opens a file. K CMD+S saves. Expand a collapsed sheet to see the destination and file type."
             ],
             recipes: [
+                "Batch predictable dialog/form steps in ONE turn with CLICK_LABEL / FILL_LABEL / SELECT_LABEL / WAIT_FOR instead of round-tripping per click.",
                 "K CMD+SHIFT+G → type the parent path → RETURN → wait for the path sheet to close. Verify the folder before selecting a file.",
                 "For Save As, focus the name field → CMD+A → type the basename → check format and automatic suffix → Save once.",
                 "In Finder select one item → SPACE for Quick Look → SPACE to close. TILE <app> left and TILE <other> right separately."
@@ -35,10 +36,10 @@ package enum BuiltInSkills {
             windowTitlePatterns: ["Safari", "Google Chrome", "New Tab", "Start Page"],
             entrypoints: [
                 "For facts use WEB_SEARCH if available, then WEB_READ on the best primary URL. For a known page go straight to WEB_READ.",
-                "For visual work use LIST_TABS to reuse the right page or OPEN_URL for a known address. Fallback CMD+T → CMD+L → query → RETURN."
+                "For interactive web flows batch OPEN_URL + CLICK_LABEL / FILL_LABEL / SELECT_LABEL / WAIT_FOR (up to 8 steps) in ONE turn so the local reflex loop executes them back-to-back."
             ],
             recipes: [
-                "Read full-page text once and locate the relevant passage by heading. Refine the search with exact terms, site and date if needed.",
+                "Use LIST_TABS to reuse an open page or OPEN_URL + CLICK_LABEL / FILL_LABEL / SELECT_LABEL to drive multi-step tabs, filters, forms and replies in a single turn.",
                 "For dynamic or truncated content inspect the loaded result panel. CMD+F finds a phrase, ESC returns focus. Check the tab before interacting."
             ],
             pitfalls: [
@@ -171,12 +172,12 @@ package enum BuiltInSkills {
                              "checklist", "write a note", "rtf"],
             windowTitlePatterns: ["TextEdit", ".rtf", ".txt", "All iCloud"],
             entrypoints: [
-                "Select the Notes account and folder or activate TextEdit. K CMD+N creates the document. Inspect the caret before typing."
+                "Select the Notes account and folder or activate TextEdit. K CMD+N creates the document; use CLICK_LABEL / FILL_LABEL for named folders, fields or Save dialog buttons in a single reflex turn."
             ],
             recipes: [
-                "Notes autosaves. Put the title on line one, RETURN for body, then use Format for headings or a checklist. For appends locate the exact note first and move the caret to its end.",
-                "For .txt check Format first. K CMD+SHIFT+T toggles rich/plain text. Type in the document, then K CMD+S → K CMD+SHIFT+G → T /full/folder/path → K RETURN.",
-                "Wait for Go to Folder to close → verify parent → focus Save As → K CMD+A → T filename.txt → Save once → verify with READ_TOOL ls."
+                "Notes autosaves. Put the title on line one, RETURN for body, then use Format for headings or a checklist. For appends locate the exact note first via CLICK_LABEL and move the caret to its end.",
+                "For .txt check Format first (or WRITE_FILE directly when creating a plain file on disk). K CMD+SHIFT+T toggles rich/plain text. Type in the document, then K CMD+S → K CMD+SHIFT+G → T /full/folder/path → K RETURN.",
+                "Wait for Go to Folder to close → verify parent → FILL_LABEL Save As | filename.txt → CLICK_LABEL Save → verify with READ_TOOL ls."
             ],
             pitfalls: [
                 "Plain text drops formatting. Check automatic .txt suffixes and smart quotes for literal content. Avoid replacing existing files."
@@ -409,12 +410,12 @@ package enum BuiltInSkills {
                              "overlay", "overlays", "without clicking", "don't click", "annotate the screen"],
             windowTitlePatterns: ["Live Teaching"],
             entrypoints: [
-                "Only for live instruction. Teach without clicking, typing or changing the app. Locate the visible target on the current image. Use 0–1000 image coordinates.",
-                "Place CARD id x y text in empty space. Draw ARROW id x1 y1 x2 y2 from its edge toward the control."
+                "Only for live instruction. Teach without clicking, typing or changing the app. Locate visible targets on the current image using 0–1000 image coordinates.",
+                "Emit ALL CARD / ARROW / CIRCLE / HIGHLIGHT overlays together in ONE turn followed by DONE summary so they appear instantaneously with zero round-trips."
             ],
             recipes: [
-                "Use CIRCLE id x y w h for a control or HIGHLIGHT id x y w h color for a region. Explain one action and let the user perform it.",
-                "If the control is hidden, point to its parent menu first. Wait for it to open and locate the new item on the fresh frame.",
+                "Place CARD id x y text in empty space and pair it with ARROW id x1 y1 x2 y2, CIRCLE id x y w h, or HIGHLIGHT id x y w h color in the same turn, ending with DONE.",
+                "If a control is hidden, point to its parent menu first. Wait for it to open and locate the new item on the fresh frame.",
                 "Reuse stable single-word IDs. RECOLOR id color marks progress. CLEAR_OVERLAY before a new scene or when finished."
             ],
             pitfalls: [

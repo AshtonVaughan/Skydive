@@ -25,13 +25,17 @@ public enum HybridCommand: Sendable, Equatable, Codable, CustomStringConvertible
     case deckBuild(outputPath: String, theme: String, title: String, slidesSpec: String)
     case videoOp(op: String, input: String, output: String?, startSec: Double?, durationSec: Double?)
     case blenderPy(script: String)
+    case clickLabel(String)
+    case fillLabel(label: String, text: String)
+    case selectLabel(label: String, option: String)
+    case waitFor(label: String, timeoutMs: Int)
 
     public static let hybridVerbs: Set<String> = [
         "MENU", "ZOOM", "FOCUS_WINDOW", "OPEN_URL", "LIST_TABS", "READ_CLIPBOARD",
         "SET_CLIPBOARD", "READ_TOOL", "RUN_CMD", "REMEMBER", "FORGET", "CHECKLIST",
         "WRITE_FILE", "PATCH_FILE", "ORGANIZE_FILES", "UNDO_ORGANIZE", "WEB_READ",
         "WEB_SEARCH", "WATCH_SCREEN", "ANALYZE_SCREEN", "MAIL_DRAFT", "DECK_BUILD",
-        "VIDEO_OP", "BLENDER_PY"
+        "VIDEO_OP", "BLENDER_PY", "CLICK_LABEL", "FILL_LABEL", "SELECT_LABEL", "WAIT_FOR"
     ]
 
     static let readKinds: Set<String> = [
@@ -40,14 +44,15 @@ public enum HybridCommand: Sendable, Equatable, Codable, CustomStringConvertible
 
     public var isMutating: Bool {
         switch self {
-        case .runCmd, .setClipboard, .menu, .openURL, .writeFile, .patchFile, .undoOrganize, .mailDraft, .deckBuild, .blenderPy:
+        case .runCmd, .setClipboard, .menu, .openURL, .writeFile, .patchFile, .undoOrganize, .mailDraft, .deckBuild, .blenderPy,
+             .clickLabel, .fillLabel, .selectLabel:
             return true
         case .organizeFiles(_, _, let dryRun):
             return !dryRun
         case .videoOp(let op, _, _, _, _):
             return op.lowercased() != "probe"
         case .zoom, .focusWindow, .listTabs, .readClipboard, .readTool, .remember, .forget, .checklist,
-             .webRead, .webSearch, .watchScreen, .analyzeScreen:
+             .webRead, .webSearch, .watchScreen, .analyzeScreen, .waitFor:
             return false
         }
     }
@@ -95,6 +100,21 @@ public enum HybridCommand: Sendable, Equatable, Codable, CustomStringConvertible
             if let dur { parts.append(String(dur)) }
             return parts.joined(separator: " ")
         case let .blenderPy(script): return "BLENDER_PY \(script)"
+        case let .clickLabel(label): return "CLICK_LABEL \(label)"
+        case let .fillLabel(label, text): return "FILL_LABEL \(label) | \(text)"
+        case let .selectLabel(label, option): return "SELECT_LABEL \(label) | \(option)"
+        case let .waitFor(label, timeoutMs): return "WAIT_FOR \(label) \(timeoutMs)"
+        }
+    }
+
+    public var safeDescription: String {
+        switch self {
+        case .setClipboard: return "SET_CLIPBOARD [redacted]"
+        case let .writeFile(path, _): return "WRITE_FILE \(path) [redacted]"
+        case let .patchFile(path, _, _): return "PATCH_FILE \(path) [redacted]"
+        case let .mailDraft(to, subject, _): return "MAIL_DRAFT \(to) | \(subject) | [redacted]"
+        case let .fillLabel(label, _): return "FILL_LABEL \(label) | [redacted]"
+        default: return description
         }
     }
 
@@ -292,8 +312,55 @@ public enum HybridCommand: Sendable, Equatable, Codable, CustomStringConvertible
             return .videoOp(op: op, input: input, output: output, startSec: start, durationSec: dur)
         case "BLENDER_PY" where fields.count >= 2:
             return .blenderPy(script: tail(1))
+        case "CLICK_LABEL" where fields.count >= 2:
+            let label = stripOuterQuotes(tail(1))
+            guard !label.isEmpty else { throw invalid }
+            return .clickLabel(label)
+        case "FILL_LABEL" where fields.count >= 2:
+            let raw = tail(1)
+            guard let bar = raw.firstIndex(of: "|") else { throw invalid }
+            let label = stripOuterQuotes(String(raw[..<bar]).trimmingCharacters(in: .whitespaces))
+            let afterBar = raw[raw.index(after: bar)...]
+            let text = afterBar.hasPrefix(" ") ? String(afterBar.dropFirst()) : String(afterBar)
+            guard !label.isEmpty, !text.isEmpty else { throw invalid }
+            return .fillLabel(label: label, text: text)
+        case "SELECT_LABEL" where fields.count >= 2:
+            let raw = tail(1)
+            guard let bar = raw.firstIndex(of: "|") else { throw invalid }
+            let label = stripOuterQuotes(String(raw[..<bar]).trimmingCharacters(in: .whitespaces))
+            let option = stripOuterQuotes(String(raw[raw.index(after: bar)...]).trimmingCharacters(in: .whitespaces))
+            guard !label.isEmpty, !option.isEmpty else { throw invalid }
+            return .selectLabel(label: label, option: option)
+        case "WAIT_FOR" where fields.count >= 2:
+            let raw = tail(1)
+            guard !raw.isEmpty else { throw invalid }
+            var label = raw
+            var timeoutMs = 1500
+            if let lastSpace = raw.lastIndex(where: \.isWhitespace) {
+                let candidateTimeout = String(raw[raw.index(after: lastSpace)...]).trimmingCharacters(in: .whitespaces)
+                let candidateLabel = String(raw[..<lastSpace]).trimmingCharacters(in: .whitespaces)
+                if !candidateLabel.isEmpty,
+                   candidateTimeout.allSatisfy({ $0.isASCII && $0.isNumber }),
+                   let parsed = Int(candidateTimeout), parsed >= 50 {
+                    label = candidateLabel
+                    timeoutMs = min(5000, max(200, parsed))
+                }
+            }
+            label = stripOuterQuotes(label)
+            guard !label.isEmpty else { throw invalid }
+            return .waitFor(label: label, timeoutMs: timeoutMs)
         default: throw invalid
         }
+    }
+
+    private static func stripOuterQuotes(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespaces)
+        guard trimmed.count >= 2, let first = trimmed.first, let last = trimmed.last,
+              (first == "\"" && last == "\"") || (first == "'" && last == "'") else {
+            return trimmed
+        }
+        let inner = String(trimmed.dropFirst().dropLast()).trimmingCharacters(in: .whitespaces)
+        return inner.contains(first) ? trimmed : inner
     }
 
     /// Shared by the parser and the native opener, including direct calls that bypass parsing.

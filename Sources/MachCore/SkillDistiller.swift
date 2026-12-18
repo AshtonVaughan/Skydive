@@ -388,6 +388,10 @@ package enum SkillDistiller {
             case .deckBuild(_, let theme, _, _): return "DECK_BUILD {path} | \(theme) | {title} | {slides}"
             case .videoOp(let op, _, _, _, _): return "VIDEO_OP \(op) {input} {output}"
             case .blenderPy: return "BLENDER_PY {script}"
+            case .clickLabel: return "CLICK_LABEL {target}"
+            case .fillLabel: return "FILL_LABEL {target} | {value}"
+            case .selectLabel: return "SELECT_LABEL {target} | {option}"
+            case .waitFor: return "WAIT_FOR {target}"
             }
         case .wait, .done, .completed, .plan, .note, .ask, .type: return nil
         }

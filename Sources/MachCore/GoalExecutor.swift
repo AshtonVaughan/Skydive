@@ -204,8 +204,17 @@ extension GoalObservation {
                   allowReadTools: Bool = true,
                   approveCommand: (@MainActor @Sendable (String) async -> Bool)? = nil) async throws -> DispatchOutcome {
         try Task.checkCancellation()
-        guard !input.aborted, try DesktopStateEngine.frontmostOrDesktop() == context else {
-            throw DesktopStateEngine.Failure.staleWindow
+        guard !input.aborted else { throw DesktopStateEngine.Failure.staleWindow }
+        let isSemanticReflex: Bool = {
+            switch action {
+            case .hybrid(.clickLabel), .hybrid(.fillLabel), .hybrid(.selectLabel), .hybrid(.waitFor): return true
+            default: return false
+            }
+        }()
+        if !isSemanticReflex {
+            guard try DesktopStateEngine.frontmostOrDesktop() == context else {
+                throw DesktopStateEngine.Failure.staleWindow
+            }
         }
         let pid = context.appPID, id = context.windowID, frame = context.frame
         let window: CGWindowID? = id == 0 ? nil : id
@@ -584,6 +593,38 @@ extension GoalObservation {
                     approved: trackedApproval != nil, approval: trackedApproval ?? { _ in false }
                 )
                 return toolOutcome(result)
+            case let .clickLabel(label):
+                let lease = input.lease()
+                let liveContext = (try? DesktopStateEngine.frontmostOrDesktop()) ?? context
+                let result = try await LocalReflexExecutor.clickLabel(
+                    label, context: liveContext, stream: capture.stream,
+                    input: input, lease: lease, holoMode: holoMode
+                )
+                return DispatchOutcome(sent: result.ok, toolResult: result)
+            case let .fillLabel(label, text):
+                let lease = input.lease()
+                let liveContext = (try? DesktopStateEngine.frontmostOrDesktop()) ?? context
+                let result = try await LocalReflexExecutor.fillLabel(
+                    label, text: text, context: liveContext, stream: capture.stream,
+                    input: input, lease: lease, holoMode: holoMode
+                )
+                return DispatchOutcome(sent: result.ok, toolResult: result)
+            case let .selectLabel(label, option):
+                let lease = input.lease()
+                let liveContext = (try? DesktopStateEngine.frontmostOrDesktop()) ?? context
+                let result = try await LocalReflexExecutor.selectLabel(
+                    label, option: option, context: liveContext, stream: capture.stream,
+                    input: input, lease: lease, holoMode: holoMode
+                )
+                return DispatchOutcome(sent: result.ok, toolResult: result)
+            case let .waitFor(label, timeoutMs):
+                let lease = input.lease()
+                let liveContext = (try? DesktopStateEngine.frontmostOrDesktop()) ?? context
+                let result = try await LocalReflexExecutor.waitFor(
+                    label, timeoutMs: timeoutMs, context: liveContext, stream: capture.stream,
+                    input: input, lease: lease
+                )
+                return DispatchOutcome(sent: result.ok, toolResult: result)
             }
         default: return ok(false)
         }

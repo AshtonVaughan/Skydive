@@ -222,6 +222,189 @@ public actor AdaptiveRouter {
         return nil
     }
 
+    /// Detect direct single-intent reflex commands (e.g. `"click Save Draft"`,
+    /// `"press Reply"`, `"type Hello into Search"`, `"fill Name with Ashton"`)
+    /// so single-step prompts can resolve locally via AX/OCR/Holo without a cloud round-trip.
+    public nonisolated static func localReflex(for prompt: String) -> HybridCommand? {
+        let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.contains(where: \.isNewline),
+              !isQuit(trimmed), !isOverlayRequest(trimmed), !visualTarget(trimmed),
+              shortcut(for: trimmed) == nil else { return nil }
+
+        let lower = trimmed.lowercased()
+        if containsCompoundConnectorOutsideQuotes(lower) { return nil }
+
+        func stripQuotes(_ raw: String) -> String {
+            var s = raw.trimmingCharacters(in: .whitespaces)
+            if s.count >= 2,
+               let first = s.first, let last = s.last,
+               (first == "\"" && last == "\"") || (first == "'" && last == "'") || (first == "“" && last == "”") {
+                let inner = String(s.dropFirst().dropLast())
+                if !inner.contains(last) { s = inner }
+            }
+            return s.trimmingCharacters(in: .whitespaces)
+        }
+
+        func cleanTarget(_ raw: String, suffixes: [String]) -> String {
+            var s = stripQuotes(raw)
+            if s.lowercased().hasPrefix("the ") { s = String(s.dropFirst(4)).trimmingCharacters(in: .whitespaces) }
+            for suffix in suffixes {
+                if s.lowercased().hasSuffix(suffix) {
+                    s = String(s.dropLast(suffix.count)).trimmingCharacters(in: .whitespaces)
+                    break
+                }
+            }
+            return stripQuotes(s)
+        }
+
+        let fieldSuffixes = [" text field", " input field", " search box", " search field", " text box", " field", " box", " input", " dropdown", " menu"]
+        let clickSuffixes = [" button", " link", " checkbox", " tab", " menu item", " icon"]
+
+        // 1. "type <text> into/in <label>" or "enter <text> into/in <label>"
+        for prefix in ["type ", "enter "] {
+            if lower.hasPrefix(prefix) {
+                let body = String(trimmed.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces)
+                if let (textPart, labelPart) = splitLastOutsideQuotes(body, separators: [" into ", " in "]) {
+                    let text = stripQuotes(textPart)
+                    let label = cleanTarget(labelPart, suffixes: fieldSuffixes)
+                    if !text.isEmpty && !label.isEmpty {
+                        return .fillLabel(label: label, text: text)
+                    }
+                }
+                return nil
+            }
+        }
+
+        // 2. "fill [in] <label> with <text>" or "set <label> to <text>"
+        for (prefix, separators) in [
+            ("fill in ", [" with ", " to "]),
+            ("fill ", [" with ", " to "]),
+            ("set ", [" to "])
+        ] {
+            if lower.hasPrefix(prefix) {
+                let body = String(trimmed.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces)
+                if let (labelPart, textPart) = splitFirstOutsideQuotes(body, separators: separators) {
+                    let label = cleanTarget(labelPart, suffixes: fieldSuffixes)
+                    let text = stripQuotes(textPart)
+                    if !label.isEmpty && !text.isEmpty {
+                        return .fillLabel(label: label, text: text)
+                    }
+                }
+                return nil
+            }
+        }
+
+        // 3. "select/choose <option> from/in <label>"
+        for prefix in ["select ", "choose "] {
+            if lower.hasPrefix(prefix) {
+                let body = String(trimmed.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces)
+                if let (optionPart, labelPart) = splitLastOutsideQuotes(body, separators: [" from ", " in "]) {
+                    let option = stripQuotes(optionPart)
+                    let label = cleanTarget(labelPart, suffixes: fieldSuffixes)
+                    if !option.isEmpty && !label.isEmpty {
+                        return .selectLabel(label: label, option: option)
+                    }
+                }
+                return nil
+            }
+        }
+
+        // 4. "wait for <label>"
+        if lower.hasPrefix("wait for ") {
+            let label = cleanTarget(String(trimmed.dropFirst(9)), suffixes: clickSuffixes)
+            if !label.isEmpty { return .waitFor(label: label, timeoutMs: 1500) }
+            return nil
+        }
+
+        // 5. Direct single-step click: "click [on] <label>", "press <label>", "tap <label>"
+        for prefix in ["click on ", "click ", "press ", "tap "] {
+            if lower.hasPrefix(prefix) {
+                let label = cleanTarget(String(trimmed.dropFirst(prefix.count)), suffixes: clickSuffixes)
+                if !label.isEmpty { return .clickLabel(label) }
+                return nil
+            }
+        }
+
+        return nil
+    }
+
+    private nonisolated static func containsCompoundConnectorOutsideQuotes(_ lower: String) -> Bool {
+        let connectors = [" and then ", ", then ", " then ", " and ", " followed by ", " until ", " if ", " unless ", ";"]
+        var quote: Character?
+        var idx = lower.startIndex
+        while idx < lower.endIndex {
+            let ch = lower[idx]
+            if let q = quote {
+                if ch == q { quote = nil }
+            } else {
+                if ch == "\"" || ch == "“" { quote = ch == "“" ? "”" : ch }
+                else if ch == "'", idx == lower.startIndex || lower[lower.index(before: idx)].isWhitespace { quote = ch }
+                else {
+                    let slice = lower[idx...]
+                    if connectors.contains(where: { slice.hasPrefix($0) }) { return true }
+                }
+            }
+            idx = lower.index(after: idx)
+        }
+        return false
+    }
+
+    private nonisolated static func splitFirstOutsideQuotes(_ text: String, separators: [String]) -> (String, String)? {
+        let lower = text.lowercased()
+        var quote: Character?
+        var idx = text.startIndex
+        var lowerIdx = lower.startIndex
+        while idx < text.endIndex && lowerIdx < lower.endIndex {
+            let ch = text[idx]
+            if let q = quote {
+                if ch == q { quote = nil }
+            } else {
+                if ch == "\"" || ch == "“" { quote = ch == "“" ? "”" : ch }
+                else if ch == "'", idx == text.startIndex || text[text.index(before: idx)].isWhitespace { quote = ch }
+                else {
+                    for sep in separators where lower[lowerIdx...].hasPrefix(sep) {
+                        let left = String(text[..<idx])
+                        let after = text.index(idx, offsetBy: sep.count, limitedBy: text.endIndex) ?? text.endIndex
+                        let right = String(text[after...])
+                        return (left, right)
+                    }
+                }
+            }
+            idx = text.index(after: idx)
+            lowerIdx = lower.index(after: lowerIdx)
+        }
+        return nil
+    }
+
+    private nonisolated static func splitLastOutsideQuotes(_ text: String, separators: [String]) -> (String, String)? {
+        let lower = text.lowercased()
+        var quote: Character?
+        var idx = text.startIndex
+        var lowerIdx = lower.startIndex
+        var match: (String, String)?
+        while idx < text.endIndex && lowerIdx < lower.endIndex {
+            let ch = text[idx]
+            if let q = quote {
+                if ch == q { quote = nil }
+            } else {
+                if ch == "\"" || ch == "“" { quote = ch == "“" ? "”" : ch }
+                else if ch == "'", idx == text.startIndex || text[text.index(before: idx)].isWhitespace { quote = ch }
+                else {
+                    for sep in separators where lower[lowerIdx...].hasPrefix(sep) {
+                        let left = String(text[..<idx])
+                        let after = text.index(idx, offsetBy: sep.count, limitedBy: text.endIndex) ?? text.endIndex
+                        let right = String(text[after...])
+                        match = (left, right)
+                        break
+                    }
+                }
+            }
+            idx = text.index(after: idx)
+            lowerIdx = lower.index(after: lowerIdx)
+        }
+        return match
+    }
+
     /// Preserve literal labels first. Only strip natural-language decoration
     /// after a targeting verb, so "Close" and "Click Close" are distinct.
     private static func labels(for prompt: String) -> [String] {
@@ -470,6 +653,63 @@ public actor AdaptiveRouter {
         }
 
         if state.observedContext != context { state.invalidate() }
+        let reflex = turn?.compound == true ? nil : Self.localReflex(for: prompt)
+        if let reflex {
+            switch reflex {
+            case .waitFor:
+                return Proposal(tier: .accessibility, action: .hybrid(reflex), confidence: 0.9,
+                                detail: "Local reflex wait", context: context)
+            case let .fillLabel(label, _), let .selectLabel(label, _):
+                let intent: LocalReflexExecutor.TargetIntent = {
+                    if case .fillLabel = reflex { return .fill }
+                    return .select
+                }()
+                if let axHit = try await LocalReflexExecutor.probe(
+                    label: label, intent: intent, context: context, frame: nil, holoMode: mode, allowHolo: false
+                ) {
+                    try check(id)
+                    return Proposal(tier: .accessibility, action: .hybrid(reflex),
+                                    confidence: min(1.0, Double(axHit.score) / 100.0),
+                                    detail: "Local reflex AX (\(axHit.role))", context: context)
+                }
+                let probeCapture: SemanticCapture?
+                if let scene { probeCapture = scene.capture }
+                else { probeCapture = try? await SemanticCapture.open(context) }
+                let stopProbe = scene == nil
+                let probed: LocalReflexExecutor.ProbeMatch?
+                do {
+                    if let probeCapture {
+                        let read = FrameRead(frame: probeCapture.frame)
+                        probed = try await LocalReflexExecutor.probe(
+                            label: label, intent: intent, context: context,
+                            frame: read.frame, holoMode: mode, allowHolo: localOnly || share
+                        )
+                    } else {
+                        probed = nil
+                    }
+                    if stopProbe, let stream = probeCapture?.stream { await stream.stop() }
+                } catch {
+                    if stopProbe, let stream = probeCapture?.stream { await stream.stop() }
+                    throw error
+                }
+                try check(id)
+                if let probed {
+                    let routeTier: RouteTier = switch probed.tier {
+                    case .ax: .accessibility
+                    case .ocr: .ocr
+                    case .holo: .holo
+                    }
+                    return Proposal(tier: routeTier, action: .hybrid(reflex),
+                                    confidence: min(1.0, Double(probed.score) / 100.0),
+                                    detail: "Local reflex \(probed.tier.rawValue)", context: context)
+                }
+                if localOnly {
+                    return .unresolved("No matched target for \"\(label)\"")
+                }
+            default:
+                break
+            }
+        }
         if let experience = try await reuse(prompt, in: context, id: id, observed: scene?.capture.frame) {
             return experience
         }
@@ -505,6 +745,16 @@ public actor AdaptiveRouter {
                     return .target(target, tier: .accessibility, context: context)
                 }
             }
+            if case let .clickLabel(reflexLabel) = reflex,
+               let axHit = try await LocalReflexExecutor.probe(
+                   label: reflexLabel, intent: .click, context: context,
+                   frame: nil, holoMode: mode, allowHolo: false
+               ), axHit.score >= 55 {
+                try check(id)
+                return Proposal(tier: .accessibility, action: .hybrid(.clickLabel(reflexLabel)),
+                                confidence: min(1.0, Double(axHit.score) / 100.0),
+                                detail: "Local reflex AX (\(axHit.role))", context: context)
+            }
         }
 
         // Pixel acquisition happens only after the local semantic tiers miss.
@@ -534,6 +784,18 @@ public actor AdaptiveRouter {
                         transferred = true
                     }
                     return proposal
+                }
+            }
+            if case let .clickLabel(reflexLabel) = reflex {
+                var bestWordScore = 0
+                for word in words {
+                    let s = LocalReflexExecutor.score(label: reflexLabel, candidate: word.text, role: "OCR", intent: .click)
+                    if s > bestWordScore { bestWordScore = s }
+                }
+                if bestWordScore >= 55 {
+                    return Proposal(tier: .ocr, action: .hybrid(.clickLabel(reflexLabel)),
+                                    confidence: min(1.0, Double(bestWordScore) / 100.0),
+                                    detail: "Local reflex OCR", context: context)
                 }
             }
             controls.append(contentsOf: words.filter { $0.routingConfidence >= 0.72 })
@@ -808,11 +1070,40 @@ public actor AdaptiveRouter {
             guard try input.click(at: CGPoint(x: x, y: y), newCommand: true, expectedPID: context.appPID,
                                   expectedWindowID: context.windowID, expectedWindowFrame: context.frame,
                                   targetLabel: decision.targetLabel) else { return false }
+        case let .hybrid(.clickLabel(label)):
+            let lease = input.lease()
+            let result = try await LocalReflexExecutor.clickLabel(
+                label, context: context, stream: nil,
+                input: input, lease: lease, holoMode: decision.holoMode ?? .defaultMode
+            )
+            guard result.ok else { return false }
+        case let .hybrid(.fillLabel(label, text)):
+            let lease = input.lease()
+            let result = try await LocalReflexExecutor.fillLabel(
+                label, text: text, context: context, stream: nil,
+                input: input, lease: lease, holoMode: decision.holoMode ?? .defaultMode
+            )
+            guard result.ok else { return false }
+        case let .hybrid(.selectLabel(label, option)):
+            let lease = input.lease()
+            let result = try await LocalReflexExecutor.selectLabel(
+                label, option: option, context: context, stream: nil,
+                input: input, lease: lease, holoMode: decision.holoMode ?? .defaultMode
+            )
+            guard result.ok else { return false }
+        case let .hybrid(.waitFor(label, timeoutMs)):
+            let lease = input.lease()
+            let result = try await LocalReflexExecutor.waitFor(
+                label, timeoutMs: timeoutMs, context: context, stream: nil,
+                input: input, lease: lease
+            )
+            guard result.ok else { return false }
         // Extended actions require a fresh goal observation and the coherent
         // engine's verification loop. Never accept them on a legacy route.
         default: return false
         }
         if case .type = action { previousAction = "T [redacted]" }
+        else if case let .hybrid(command) = action { previousAction = command.safeDescription }
         else { previousAction = action.description }
         return true
     }

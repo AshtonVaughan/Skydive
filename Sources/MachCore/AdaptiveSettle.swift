@@ -1,5 +1,6 @@
 import Foundation
 import MachShared
+import Synchronization
 
 package struct SettleProfile: Sendable {
     package let firstChangeTimeoutMs: Int
@@ -32,8 +33,44 @@ package enum AdaptiveSettle {
         }
     }
 
+    /// Tightened v5 GPU-assisted settle budgets for interactive execution.
+    package static func fastProfile(for action: DesktopAction) -> SettleProfile {
+        switch action {
+        case .hybrid(.openURL):
+            return SettleProfile(firstChangeTimeoutMs: 250, settleQuietMs: 45)
+        case .open, .tile, .hybrid(.focusWindow):
+            return SettleProfile(firstChangeTimeoutMs: 300, settleQuietMs: 40)
+        case .click, .doubleClick, .rightClick, .element, .drag, .hybrid(.menu):
+            return SettleProfile(firstChangeTimeoutMs: 120, settleQuietMs: 32)
+        case .shortcut(let chord):
+            let canonical = PipelinedBatchPolicy.normalizedChord(chord)
+            if canonical.contains("CMD+SHIFT") || PipelinedBatchPolicy.windowSpawningChords.contains(canonical) {
+                return SettleProfile(firstChangeTimeoutMs: 220, settleQuietMs: 32)
+            }
+            return SettleProfile(firstChangeTimeoutMs: 140, settleQuietMs: 32)
+        case .type, .pasteClipboard, .undo, .scroll, .scrollAt, .ask:
+            return SettleProfile(firstChangeTimeoutMs: 70, settleQuietMs: 25)
+        case .hybrid(.clickLabel), .hybrid(.fillLabel), .hybrid(.selectLabel):
+            return SettleProfile(firstChangeTimeoutMs: 80, settleQuietMs: 25)
+        case .hybrid(.waitFor):
+            return SettleProfile(firstChangeTimeoutMs: 0, settleQuietMs: 0)
+        case .wait, .card, .arrow, .circle, .highlight, .recolor, .clearOverlay,
+             .screenshot, .hybrid, .note, .plan, .completed, .done:
+            return SettleProfile(firstChangeTimeoutMs: 0, settleQuietMs: 0)
+        }
+    }
+
+    private struct FrameSnapshot: @unchecked Sendable {
+        let frame: CapturedFrame
+    }
+
+    private final class SequenceBox: Sendable {
+        let value: Atomic<UInt64>
+        init(_ initial: UInt64) { self.value = Atomic(initial) }
+    }
+
     private enum Signal: Sendable {
-        case frame(sequence: UInt64, time: UInt64)
+        case frame(FrameSnapshot)
         case transition(UInt64)
         case stopped(Error)
         case timeout
@@ -46,8 +83,10 @@ package enum AdaptiveSettle {
             (frame.displayToCaptureMs ?? 0) < Double(frame.captureNs - afterNs) / 1e6
     }
 
-    /// Measure the first-change budget from dispatch. Further changes restart
-    /// the quiet interval, capped at one quiet interval beyond that budget.
+    /// Measure the first-change budget from dispatch. Further visual changes
+    /// restart the quiet interval, capped at one quiet interval beyond that budget.
+    /// Exits early as soon as a visual change is observed and 2 consecutive
+    /// 60 FPS frames (~32 ms) show GPU delta < 0.001.
     package static func waitUntilSettled(
         stream: ScreenCapturePipeline, baselineSequence: UInt64, afterNs: UInt64,
         profile: SettleProfile, transitioned: @escaping @Sendable () -> Bool
@@ -61,10 +100,14 @@ package enum AdaptiveSettle {
         let limit = deadline + quiet
         var sequence = baselineSequence
         var lastChange: UInt64?
+        var previousFrame = stream.latest
+        var visualChangeObserved = false
+        var consecutiveQuietFrames = 0
         // Dispatch itself can span the first change and its quiet interval.
-        if let frame = stream.latest, frame.captureNs <= deadline,
+        if let frame = previousFrame, frame.captureNs <= deadline,
            isNew(frame, baseline: baselineSequence, afterNs: afterNs) {
             sequence = frame.sequence
+            visualChangeObserved = true
             lastChange = frame.captureNs
             deadline = frame.captureNs + quiet
         }
@@ -77,12 +120,16 @@ package enum AdaptiveSettle {
         let frames = DispatchSource.makeTimerSource(queue: queue)
         let transitions = DispatchSource.makeTimerSource(queue: queue)
         let timeout = DispatchSource.makeTimerSource(flags: .strict, queue: queue)
+        let lastYielded = SequenceBox(sequence)
         frames.setEventHandler {
             do {
                 // Retained snapshots need no pixel synchronization or dequeue.
                 guard let frame = try stream.latest ?? stream.nextFrame(timeoutMs: 0),
                       isNew(frame, baseline: baselineSequence, afterNs: afterNs) else { return }
-                sink.yield(.frame(sequence: frame.sequence, time: frame.captureNs))
+                let prev = lastYielded.value.load(ordering: .relaxed)
+                guard frame.sequence > prev else { return }
+                lastYielded.value.store(frame.sequence, ordering: .relaxed)
+                sink.yield(.frame(FrameSnapshot(frame: frame)))
             } catch {
                 sink.yield(.stopped(error))
             }
@@ -113,10 +160,22 @@ package enum AdaptiveSettle {
             try Task.checkCancellation()
             let time: UInt64
             switch signal {
-            case let .frame(newSequence, captured):
-                guard newSequence > sequence else { continue }
-                sequence = newSequence
-                time = captured
+            case let .frame(snapshot):
+                let frame = snapshot.frame
+                guard frame.sequence > sequence else { continue }
+                sequence = frame.sequence
+                let delta = previousFrame.flatMap { ObservationImage.measuredDelta(frame, from: $0) }
+                previousFrame = frame
+                if let delta, delta < 0.001 {
+                    if visualChangeObserved || lastChange != nil {
+                        consecutiveQuietFrames += 1
+                        if consecutiveQuietFrames >= 2 { break polling }
+                    }
+                    continue
+                }
+                visualChangeObserved = true
+                consecutiveQuietFrames = 0
+                time = frame.captureNs
             case let .transition(detected):
                 // A persistent change of focus is a single transition.
                 transitions.cancel()

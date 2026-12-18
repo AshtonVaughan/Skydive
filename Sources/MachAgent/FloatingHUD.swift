@@ -667,6 +667,7 @@ private final class FloatingHUD: NSObject, NSApplicationDelegate {
     private static func isSafeStandardAction(_ action: String) -> Bool {
         let safePrefixes = [
             "Clicking ", "Double-clicking ", "Right-clicking ", "Opening ", "Typing", "Pressing ",
+            "Filling ", "Selecting ", "Waiting ",
             "Dragging ", "Scrolling", "Showing ", "Pointing", "Circling ", "Highlighting ",
             "Recoloring ", "Clearing ", "Tiling ", "Capturing ", "Pasting", "Undoing",
             "Menu: ", "Zooming", "Focusing ", "Opening URL", "Reading ", "Updating ", "Inspecting ",

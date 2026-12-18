@@ -1,4 +1,6 @@
 import AppKit
+import CoreImage
+import ImageIO
 import Metal
 import MachShared
 import Synchronization
@@ -16,6 +18,7 @@ final class GoalObservation {
     private let changes = GoalChanges()
     private let selection: String?
     private let ownsStream: Bool
+    let isLightweight: Bool
     var focusHandle: AXUIElement? { tree.focus?.handle }
     var focusedNode: UniversalAppObserver.Node? { tree.focus }
 
@@ -52,7 +55,8 @@ final class GoalObservation {
     }
 
     private init(context: DesktopContext, tree: UniversalAppObserver.Result, words: [TrackedObject],
-                 capture: SemanticCapture, crop: DeepSeekCloudBrain.Crop, ownsStream: Bool = true) {
+                 capture: SemanticCapture, crop: DeepSeekCloudBrain.Crop, ownsStream: Bool = true,
+                 isLightweight: Bool = false) {
         self.context = context
         self.selection = Self.selectionOf(tree.focus)
         self.controls = tree.controls
@@ -61,6 +65,7 @@ final class GoalObservation {
         self.crop = crop
         self.tree = tree
         self.ownsStream = ownsStream
+        self.isLightweight = isLightweight
     }
 
     func visualDeltaPct(from before: GoalObservation) -> Double {
@@ -120,14 +125,124 @@ final class GoalObservation {
         var errorDescription: String? { "The focused window does not match --window-title." }
     }
 
+    private struct SendableFrame: @unchecked Sendable {
+        let frame: CapturedFrame
+    }
+
+    private struct SendableDiscovery: @unchecked Sendable {
+        let value: UniversalAppObserver.Discovery
+    }
+
+    private static let cloudCIContext: CIContext = {
+        if let device = MTLCreateSystemDefaultDevice() {
+            return CIContext(mtlDevice: device, options: [.cacheIntermediates: false])
+        }
+        return CIContext(options: [.cacheIntermediates: false])
+    }()
+
+    /// Fast 1024px / 0.62-quality GPU JPEG crop for cloud vision prefill (~45% smaller upload)
+    /// while preserving original capture pixelRect so 0...1000 coordinates map with pixel accuracy.
+    static func fastCloudCrop(_ frame: CapturedFrame, masking secure: [CGRect],
+                              maxDimension: CGFloat = 1024, quality: CGFloat = 0.62) throws -> DeepSeekCloudBrain.Crop {
+        let bounds = frame.contentPixels.integral.intersection(CGRect(
+            x: 0, y: 0, width: frame.texture.width, height: frame.texture.height
+        ))
+        let input = CIImage(cvPixelBuffer: frame.pixelBuffer)
+        guard !bounds.isEmpty, input.extent.contains(bounds),
+              let space = CGColorSpace(name: CGColorSpace.sRGB) else {
+            throw DesktopStateEngine.Failure.offDisplay
+        }
+        let screen = frame.screenFrame
+        let masks = secure.map { rect in
+            CGRect(x: (rect.minX - screen.minX) * bounds.width / screen.width,
+                   y: (screen.maxY - rect.maxY) * bounds.height / screen.height,
+                   width: rect.width * bounds.width / screen.width,
+                   height: rect.height * bounds.height / screen.height)
+        }
+        let ciRect = CGRect(x: bounds.minX, y: input.extent.height - bounds.maxY,
+                            width: bounds.width, height: bounds.height)
+        var image = input.cropped(to: ciRect)
+            .transformed(by: .init(translationX: -ciRect.minX, y: -ciRect.minY))
+        for mask in masks {
+            let rect = mask.insetBy(dx: -2, dy: -2).integral.intersection(image.extent)
+            if !rect.isEmpty { image = CIImage(color: .black).cropped(to: rect).composited(over: image) }
+        }
+        let maxSide = max(image.extent.width, image.extent.height)
+        if maxSide > maxDimension {
+            let factor = maxDimension / maxSide
+            let width = max(1, (image.extent.width * factor).rounded())
+            let height = max(1, (image.extent.height * factor).rounded())
+            let sy = height / bounds.height
+            image = image.clampedToExtent().applyingFilter("CILanczosScaleTransform", parameters: [
+                kCIInputScaleKey: sy, kCIInputAspectRatioKey: width / bounds.width / sy
+            ]).cropped(to: CGRect(x: 0, y: 0, width: width, height: height))
+        }
+        let qualityKey = CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String)
+        guard let data = cloudCIContext.jpegRepresentation(of: image, colorSpace: space,
+                                                           options: [qualityKey: quality]) else {
+            throw DesktopStateEngine.Failure.offDisplay
+        }
+        return .init(jpeg: data, pixelRect: bounds)
+    }
+
+    /// Lightweight observation for intermediate semantic-reflex batch steps:
+    /// re-binds to the current frontmost window and warm SCK stream without running
+    /// a full AX tree walk, Vision OCR, or JPEG encode.
+    static func openLightweight(windowTitle: String? = nil,
+                                observer: UniversalAppObserver = UniversalAppObserver(),
+                                capturePool: FastCapturePool) async throws -> GoalObservation {
+        try Task.checkCancellation()
+        let context = try DesktopStateEngine.frontmostOrDesktop()
+        if let windowTitle, windowTitle.isEmpty || context.windowID == 0 ||
+            !context.title.localizedCaseInsensitiveContains(windowTitle) { throw TitleMismatch() }
+        let acquired = try await capturePool.acquire(context: context, fps: 60)
+        let frame = acquired.stream.latest ?? acquired.frame
+        var discovery = UniversalAppObserver.Discovery()
+        if AXIsProcessTrusted() {
+            let focus = UniversalAppObserver.focus(in: context)
+            discovery.focused = focus.node
+            discovery.secureFocus = focus.secure
+        }
+        let details = observer.summarize(discovery, context: context, words: [], fingerprint: "lightweight")
+        let placeholderCrop = DeepSeekCloudBrain.Crop(jpeg: Data(), pixelRect: frame.contentPixels)
+        return GoalObservation(context: context, tree: details, words: [],
+                               capture: SemanticCapture(stream: acquired.stream, frame: frame),
+                               crop: placeholderCrop, ownsStream: false, isLightweight: true)
+    }
+
+    private static func encodeCropOffThread(_ boxed: SendableFrame) async throws -> DeepSeekCloudBrain.Crop {
+        try await Task.detached(priority: .userInitiated) {
+            try Self.fastCloudCrop(boxed.frame, masking: [])
+        }.value
+    }
+
+    private static func fingerprintOffThread(_ boxed: SendableFrame) async throws -> String {
+        try await Task.detached(priority: .userInitiated) {
+            try ObservationImage.fingerprint(boxed.frame)
+        }.value
+    }
+
+    private static func speculativeOCROffThread(_ boxed: SendableFrame, in context: DesktopContext,
+                                                isVisual: Bool) async throws -> [TrackedObject]? {
+        guard isVisual else { return nil }
+        return try await Task.detached(priority: .userInitiated) {
+            try UniversalAppObserver.maskedText(boxed.frame.pixelBuffer, in: context,
+                                                masking: [], screenRect: boxed.frame.screenRect)
+        }.value
+    }
+
     static func open(windowTitle: String?, observer: UniversalAppObserver = UniversalAppObserver(),
                      capturePool: FastCapturePool? = nil) async throws -> GoalObservation {
         try Task.checkCancellation()
         let context = try DesktopStateEngine.frontmostOrDesktop()
         if let windowTitle, windowTitle.isEmpty || context.windowID == 0 ||
             !context.title.localizedCaseInsensitiveContains(windowTitle) { throw TitleMismatch() }
-        // Overlap discovery with the warm pooled (or freshly opened) SCK frame.
-        async let tree = UniversalAppObserver.discover(context)
+        // Run the AX tree walk in parallel with capture acquisition, GPU JPEG encoding,
+        // GPU fingerprinting, and (for visual apps) Vision OCR.
+        let treeTask = Task.detached(priority: .userInitiated) {
+            SendableDiscovery(value: try await UniversalAppObserver.discover(context))
+        }
+        defer { treeTask.cancel() }
         let source: SemanticCapture
         let ownsStream: Bool
         if let capturePool {
@@ -139,21 +254,43 @@ final class GoalObservation {
             ownsStream = true
         }
         do {
-            let discovery = try await tree
             try Task.checkCancellation()
             let frame = source.stream.latest ?? source.frame
             guard (frame.windowID ?? kCGNullWindowID) == context.windowID, frame.screenFrame == context.frame else {
                 throw DesktopStateEngine.Failure.staleWindow
             }
-            let words = try UniversalAppObserver.hybridOCR(frame.pixelBuffer, in: context,
-                controlCount: discovery.controls.count, bundleID: context.appBundleId, appName: context.appName,
-                masking: discovery.masked, screenRect: frame.screenRect)
-            let crop = try ObservationImage.crop(frame, masking: discovery.masked)
-            let details = try observer.summarize(discovery, context: context, words: words,
-                                                  fingerprint: ObservationImage.fingerprint(frame))
+            let boxed = SendableFrame(frame: frame)
+            let isVisual = UniversalAppObserver.isVisualApp(bundleID: context.appBundleId, appName: context.appName)
+            async let parallelCrop = Self.encodeCropOffThread(boxed)
+            async let parallelFingerprint = Self.fingerprintOffThread(boxed)
+            async let parallelOCR = Self.speculativeOCROffThread(boxed, in: context, isVisual: isVisual)
+
+            let discovery = try await treeTask.value.value
+            try Task.checkCancellation()
+            let fingerprint = try await parallelFingerprint
+            let words: [TrackedObject]
+            if let preOCR = try await parallelOCR {
+                words = discovery.masked.isEmpty
+                    ? preOCR
+                    : preOCR.filter { word in !discovery.masked.contains(where: { $0.intersects(word.frame) }) }
+            } else {
+                words = try UniversalAppObserver.hybridOCR(
+                    frame.pixelBuffer, in: context, controlCount: discovery.controls.count,
+                    bundleID: context.appBundleId, appName: context.appName,
+                    masking: discovery.masked, screenRect: frame.screenRect
+                )
+            }
+            let crop: DeepSeekCloudBrain.Crop
+            if discovery.masked.isEmpty {
+                crop = try await parallelCrop
+            } else {
+                _ = try? await parallelCrop
+                crop = try Self.fastCloudCrop(frame, masking: discovery.masked)
+            }
+            let details = observer.summarize(discovery, context: context, words: words, fingerprint: fingerprint)
             let scene = GoalObservation(context: context, tree: details, words: words,
                                          capture: SemanticCapture(stream: source.stream, frame: frame), crop: crop,
-                                         ownsStream: ownsStream)
+                                         ownsStream: ownsStream, isLightweight: false)
             try Task.checkCancellation()
             await scene.changes.listen(pid: context.appPID)
             try Task.checkCancellation()
