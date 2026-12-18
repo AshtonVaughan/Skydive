@@ -31,7 +31,8 @@ final class DestinationHistory: NSObject {
 
     private static func eligible(_ app: NSRunningApplication) -> Bool {
         app.processIdentifier != getpid() && app.activationPolicy == .regular && !app.isTerminated &&
-            app.bundleIdentifier != "com.ashtonvaughan.skydive"
+            app.bundleIdentifier != "com.ashtonvaughan.skydive" &&
+            app.bundleIdentifier != "com.ashtonvaughan.slipstream"
     }
 
     @objc private func activation(_ notification: Notification) {
@@ -46,7 +47,7 @@ final class DestinationHistory: NSObject {
         if let current = NSWorkspace.shared.frontmostApplication, Self.eligible(current) {
             return current
         }
-        // Fall back to the previously active regular app when Skydive itself
+        // Fall back to the previously active regular app when Slipstream itself
         // or an accessory/background utility (e.g. Spotlight, Raycast) is frontmost.
         if let current = NSWorkspace.shared.frontmostApplication,
            current.processIdentifier != getpid(),
@@ -101,30 +102,104 @@ final class DestinationHistory: NSObject {
 }
 
 @MainActor
+private final class PracticeMenuAction: NSObject {
+    static let shared = PracticeMenuAction()
+    weak var settingsStore: AppSettingsStore?
+
+    @objc func openPractice() {
+        OnboardingPracticeWindowController.shared.show(settingsStore: settingsStore ?? AppSettingsStore())
+    }
+}
+
+@MainActor
 enum SkydiveMenus {
-    static func main(target: NSObject, settings: Selector, toggle: Selector, reset: Selector) -> NSMenu {
+    static func bindPracticeSettingsStore(_ settingsStore: AppSettingsStore) {
+        PracticeMenuAction.shared.settingsStore = settingsStore
+    }
+
+    static func shouldShowOnboardingOnLaunch(
+        settings: AppSettings,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> Bool {
+        !settings.completedOnboarding && environment["SLIPSTREAM_SKIP_ONBOARDING"] != "1"
+    }
+
+    static func showOnboardingIfNeeded(
+        settingsStore: AppSettingsStore,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) {
+        guard shouldShowOnboardingOnLaunch(settings: settingsStore.settings, environment: environment) else {
+            return
+        }
+        OnboardingPracticeWindowController.shared.show(settingsStore: settingsStore)
+    }
+
+    static func modeSubmenu(
+        selected: OperatingMode,
+        target: NSObject,
+        action: Selector
+    ) -> NSMenu {
+        let menu = NSMenu(title: "Mode")
+        for (index, mode) in OperatingMode.allCases.enumerated() {
+            let item = menu.addItem(withTitle: mode.rawValue, action: action, keyEquivalent: "")
+            item.target = target
+            item.tag = index
+            item.state = (mode == selected) ? .on : .off
+            item.toolTip = modeTooltip(for: mode)
+        }
+        return menu
+    }
+
+    static func modeTooltip(for mode: OperatingMode) -> String {
+        switch mode {
+        case .control: "Run one action"
+        case .collaborate: "Work together and check sensitive actions"
+        case .teach: "Show instructions only"
+        case .observe: "Watch for changes locally"
+        case .execute: "Run a multi-step goal"
+        case .background: "Background AX — acts on unfocused windows with 0 px cursor theft and no focus steal"
+        }
+    }
+
+    static func main(
+        target: NSObject,
+        settings: Selector,
+        toggle: Selector,
+        reset: Selector,
+        practice: Selector? = nil,
+        settingsStore: AppSettingsStore? = nil
+    ) -> NSMenu {
+        if let settingsStore {
+            PracticeMenuAction.shared.settingsStore = settingsStore
+        }
         let main = NSMenu()
         func submenu(_ title: String) -> NSMenu {
             let menu = NSMenu(title: title)
             main.addItem(withTitle: title, action: nil, keyEquivalent: "").submenu = menu
             return menu
         }
-        let application = submenu("Skydive")
-        application.addItem(withTitle: "About Skydive", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)),
+        let application = submenu("Slipstream")
+        application.addItem(withTitle: "About Slipstream", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)),
                             keyEquivalent: "").target = NSApp
         application.addItem(.separator())
         application.addItem(withTitle: "Settings…", action: settings, keyEquivalent: ",").target = target
         let capsule = application.addItem(withTitle: "Toggle Capsule", action: toggle, keyEquivalent: " ")
         capsule.keyEquivalentModifierMask = .control
         capsule.target = target
+        let practiceItem = application.addItem(
+            withTitle: "Interactive Practice…",
+            action: practice ?? #selector(PracticeMenuAction.openPractice),
+            keyEquivalent: ""
+        )
+        practiceItem.target = practice != nil ? target : PracticeMenuAction.shared
         application.addItem(withTitle: "Reset Memory", action: reset, keyEquivalent: "").target = target
         application.addItem(.separator())
-        application.addItem(withTitle: "Hide Skydive", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        application.addItem(withTitle: "Hide Slipstream", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
         application.addItem(withTitle: "Hide Others", action: #selector(NSApplication.hideOtherApplications(_:)),
                             keyEquivalent: "h").keyEquivalentModifierMask = [.command, .option]
         application.addItem(withTitle: "Show All", action: #selector(NSApplication.unhideAllApplications(_:)), keyEquivalent: "")
         application.addItem(.separator())
-        application.addItem(withTitle: "Quit Skydive", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        application.addItem(withTitle: "Quit Slipstream", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
 
         let edit = submenu("Edit")
         edit.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")

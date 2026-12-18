@@ -40,10 +40,53 @@ private struct MetalFailure: LocalizedError {
     init(_ message: String) { errorDescription = message }
 }
 
+private struct CompiledPerceptionPipelines: @unchecked Sendable {
+    let library: MTLLibrary
+    let detector: MTLComputePipelineState
+    let tracker: MTLComputePipelineState
+}
+
+private final class PerceptionPipelineCache: @unchecked Sendable {
+    private let lock = NSLock()
+    private var entries: [UInt64: CompiledPerceptionPipelines] = [:]
+
+    func pipelines(for device: MTLDevice) throws -> CompiledPerceptionPipelines {
+        let key = device.registryID
+        lock.lock()
+        if let cached = entries[key] {
+            lock.unlock()
+            return cached
+        }
+        lock.unlock()
+
+        let mslSource = PerceptionShaders.source
+        let library = try device.makeLibrary(source: mslSource, options: nil)
+        func makePipeline(_ name: String) throws -> MTLComputePipelineState {
+            guard let function = library.makeFunction(name: name) else { throw MetalFailure("Missing \(name)") }
+            return try device.makeComputePipelineState(function: function)
+        }
+        let detector = try makePipeline("detect_visual_change_kernel")
+        let tracker = try makePipeline("track_template_kernel")
+        guard detector.threadExecutionWidth == 32, MemoryLayout<VisualTile>.stride == 32
+        else { throw MetalFailure("Unsupported SIMD width or tile layout.") }
+
+        let compiled = CompiledPerceptionPipelines(library: library, detector: detector, tracker: tracker)
+        lock.lock()
+        if let existing = entries[key] {
+            lock.unlock()
+            return existing
+        }
+        entries[key] = compiled
+        lock.unlock()
+        return compiled
+    }
+}
+
 /// A single consumer owns the engine. The capture callback can publish another
 /// frame while the consumer waits for GPU feedback on its dedicated thread.
 @available(macOS 26.0, *)
 public final class MetalPerceptionEngine {
+    private static let pipelineCache = PerceptionPipelineCache()
     private let device: MTLDevice
     private let queue: MTL4CommandQueue
     private let command: MTL4CommandBuffer
@@ -80,16 +123,9 @@ public final class MetalPerceptionEngine {
         table = try device.makeArgumentTable(descriptor: bindings)
         residency = try device.makeResidencySet(descriptor: MTLResidencySetDescriptor())
 
-        let mslSource = PerceptionShaders.source
-        let library = try device.makeLibrary(source: mslSource, options: nil)
-        func pipeline(_ name: String) throws -> MTLComputePipelineState {
-            guard let function = library.makeFunction(name: name) else { throw MetalFailure("Missing \(name)") }
-            return try device.makeComputePipelineState(function: function)
-        }
-        detector = try pipeline("detect_visual_change_kernel")
-        tracker = try pipeline("track_template_kernel")
-        guard detector.threadExecutionWidth == 32, MemoryLayout<VisualTile>.stride == 32
-        else { throw MetalFailure("Unsupported SIMD width or tile layout.") }
+        let compiled = try Self.pipelineCache.pipelines(for: device)
+        detector = compiled.detector
+        tracker = compiled.tracker
     }
 
     public func reset() { age = 0 }

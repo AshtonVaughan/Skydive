@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import MachShared
+import Metal
 
 public enum RouteTier: String, Sendable {
     case shortcut, experience, tracked, accessibility, ocr, holo, cloud, unresolved
@@ -23,6 +24,9 @@ public enum RouteTier: String, Sendable {
 public struct RouteDecision: Sendable {
     public let tier: RouteTier
     public let action: DesktopAction
+    /// Resolved overlay/teaching annotations when a visual teaching request maps to
+    /// one or more on-screen highlights, circles, arrows, or callout cards.
+    public let annotations: [DesktopAction]
     public let latencyMs: Double
     public let confidence: Double
     public let resolvedLocally: Bool
@@ -80,6 +84,7 @@ private struct Proposal {
     var experience: ExperienceCache.Entry?
     var visualHash: String?
     var grounding: GroundingResult?
+    var annotations: [DesktopAction] = []
 
     static func point(_ point: CGPoint) -> DesktopAction {
         .click(Int(point.x.rounded()), Int(point.y.rounded()))
@@ -112,6 +117,7 @@ public actor AdaptiveRouter {
     // A goal reopens capture after each step. Keep the small Metal reference
     // across observations rather than tying it to a long-running SCStream.
     private var trackedGoal: (key: ExperienceCache.Key, match: (CapturedFrame) throws -> GroundedMatch?)?
+    private var cachedPerceptionEngine: (registryID: UInt64, engine: AnyObject)?
     private var previousAction: String?
     private var currentID: UUID?
     private var appBundles: Task<[String: URL], Never>? = Task.detached(priority: .userInitiated) {
@@ -153,6 +159,7 @@ public actor AdaptiveRouter {
         appBundles = nil
         runningApps.removeAll()
         trackedGoal = nil
+        cachedPerceptionEngine = nil
         let old = follow
         follow = nil
         preview = nil
@@ -190,22 +197,49 @@ public actor AdaptiveRouter {
     }
 
     /// Prompts that ask to show a target rather than act on it.
-    /// Overlay commands (`highlight`, `circle`, `annotate`) are handled separately and never click.
-    private static let visualVerbs = ["point to ", "point at ", "where is ", "where's ",
-                                      "find the ", "find button ", "show me ", "locate "]
+    /// Overlay commands (`highlight`, `circle`, `draw`, `point out`, `annotate`) never click.
+    private static let visualVerbs = ["point to ", "point at ", "point out ", "where is ", "where's ",
+                                      "find the ", "find button ", "show me ", "locate ", "explain "]
 
-    private static let overlayVerbs = ["highlight ", "circle ", "annotate ", "draw a circle ", "draw an arrow "]
+    private static let overlayVerbs = [
+        "highlight ", "circle ", "annotate ", "point out ",
+        "draw a circle around ", "draw a circle on ", "draw a circle ",
+        "draw an arrow to ", "draw an arrow at ", "draw an arrow ",
+        "draw a box around ", "draw around ", "draw "
+    ]
+
+    nonisolated static func isClearOverlayRequest(_ prompt: String) -> Bool {
+        let text = prompt.lowercased().trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters))
+        return ["clear overlay", "clear overlays", "clear annotations",
+                "hide overlay", "hide overlays", "remove annotations"].contains(text)
+    }
 
     nonisolated static func isOverlayRequest(_ prompt: String) -> Bool {
         let text = prompt.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
-        return overlayVerbs.contains(where: text.hasPrefix) ||
-            text == "clear overlay" || text == "clear overlays" || text == "clear annotations"
+        return isClearOverlayRequest(text) || overlayVerbs.contains(where: text.hasPrefix)
     }
 
     nonisolated static func visualTarget(_ prompt: String) -> Bool {
         let text = prompt.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
         return visualVerbs.contains(where: text.hasPrefix) ||
             (text.hasPrefix("find ") && (text.hasSuffix(" button") || text.hasSuffix(" icon") || text.hasSuffix(" link")))
+    }
+
+    public nonisolated static func isTeachingRequest(_ prompt: String) -> Bool {
+        isOverlayRequest(prompt) || visualTarget(prompt)
+    }
+
+    @available(macOS 26.0, *)
+    private func perceptionEngine(for device: MTLDevice) throws -> MetalPerceptionEngine {
+        if let cached = cachedPerceptionEngine,
+           cached.registryID == device.registryID,
+           let engine = cached.engine as? MetalPerceptionEngine {
+            engine.reset()
+            return engine
+        }
+        let engine = try MetalPerceptionEngine(device: device)
+        cachedPerceptionEngine = (device.registryID, engine)
+        return engine
     }
 
     public nonisolated static func shortcut(for prompt: String) -> DesktopAction? {
@@ -529,12 +563,21 @@ public actor AdaptiveRouter {
             selected = .unresolved("Empty instruction")
         } else if Self.isQuit(input) {
             selected = .unresolved("Quitting requires confirmation")
-        } else if Self.isOverlayRequest(input) {
-            // Overlay annotations ("highlight ...", "circle ...") must never route to a click.
+        } else if turn != nil, Self.isOverlayRequest(input) {
+            // In goal/execute turns, overlay annotations defer to the planner and never click.
             selected = .unresolved("Overlay annotation requires the planner")
         } else if turn != nil, Self.visualTarget(input) {
             // A goal turn executes its decision. Showing a target is not a click.
             selected = .unresolved("Visual target query has no action")
+        } else if turn == nil, Self.isClearOverlayRequest(input) {
+            let ctx = try? DesktopStateEngine.frontmost()
+            selected = Proposal(tier: .shortcut, action: .clearOverlay, confidence: 1,
+                                detail: "Clear overlays", context: ctx, annotations: [.clearOverlay])
+        } else if turn == nil, Self.shouldRouteAsTeaching(input) {
+            selected = try await resolveTeaching(
+                input, id: id, localOnly: localOnly, thinking: thinking, share: shareScreen,
+                mode: holoMode, customInstructions: customInstructions
+            )
         } else if let action = Self.shortcut(for: input) {
             selected = Proposal(tier: .shortcut, action: action, confidence: 1, detail: "Known macOS command",
                                 context: turn?.observation.context)
@@ -564,7 +607,8 @@ public actor AdaptiveRouter {
         let isLocal = selected.tier != .cloud && selected.tier != .unresolved && !selected.remoteGrounding
         requests += 1
         if isLocal { local += 1 }
-        let result = RouteDecision(tier: selected.tier, action: selected.action, latencyMs: latency,
+        let result = RouteDecision(tier: selected.tier, action: selected.action,
+                                   annotations: selected.annotations, latencyMs: latency,
                                    confidence: selected.confidence, resolvedLocally: isLocal, detail: selected.detail,
                                    localResolutionPct: localResolutionPct, experienceHits: experienceHits,
                                    experienceSpeedup: speedup, ttftMs: selected.ttftMs,
@@ -767,11 +811,13 @@ public actor AdaptiveRouter {
             if let stream = capture?.stream, !transferred { Task { await stream.stop() } }
         }
         try check(id)
+        let secureRects = scene?.maskedScreenRects ?? ObservationImage.secureScreenRects(in: context)
         var reason = "Screen capture unavailable"
         if let capture {
             let frame = capture.frame
-            let words = scene?.words ?? (try? DesktopStateEngine.recognizeText(frame.pixelBuffer, in: context,
-                                                               level: .fast, screenRect: frame.screenRect)) ?? []
+            let words = scene?.words ?? (try? UniversalAppObserver.maskedText(
+                frame.pixelBuffer, in: context, masking: secureRects, screenRect: frame.screenRect
+            )) ?? []
             try check(id)
             guard try DesktopStateEngine.frontmost() == context else { throw DesktopStateEngine.Failure.staleWindow }
             state.observe(words, in: context, source: .ocr)
@@ -811,7 +857,9 @@ public actor AdaptiveRouter {
                     try check(id)
                     do {
                         let read = FrameRead(frame: frame)
-                        let result = try await client.ground(prompt: prompt, frame: read.frame, mode: mode)
+                        let redactionPixels = ObservationImage.pixelMasks(for: secureRects, in: read.frame)
+                        let result = try await client.ground(prompt: prompt, frame: read.frame, mode: mode,
+                                                             redactionPixelRects: redactionPixels)
                         try check(id)
                         guard try DesktopStateEngine.frontmost() == context else { throw DesktopStateEngine.Failure.staleWindow }
                         let point = frame.screenPoint(result.pixelPoint)
@@ -819,7 +867,7 @@ public actor AdaptiveRouter {
                         if scene != nil, context.frame.contains(point) {
                             var anchor = point
                             if #available(macOS 26.0, *) {
-                                let engine = try MetalPerceptionEngine(device: frame.texture.device)
+                                let engine = try perceptionEngine(for: frame.texture.device)
                                 let refined = try GroundFollow.refined(result.pixelPoint, frame: frame, engine: engine)
                                 anchor = frame.screenPoint(refined)
                                 let tracker = GroundedTemplateTracker(engine: engine)
@@ -868,7 +916,7 @@ public actor AdaptiveRouter {
         if share, let anchor = state.grounded(in: context) { controls.insert(anchor, at: 0) }
         var result = try await cloud(prompt, id: id, context: context, items: share ? controls : [],
                                      frame: share ? capture?.frame : nil, thinking: thinking,
-                                     customInstructions: customInstructions)
+                                     customInstructions: customInstructions, maskedRects: secureRects)
         if let capture, share, case .click(let x, let y) = result.action,
            result.object?.role.hasPrefix("AX") != true {
             let point = result.object?.activationPoint ?? CGPoint(x: x, y: y)
@@ -883,9 +931,526 @@ public actor AdaptiveRouter {
         return result
     }
 
+    private enum TeachingStyle: Equatable {
+        case highlight(color: String)
+        case circle
+        case arrow
+        case pointOut
+        case annotate
+        case explain
+    }
+
+    private nonisolated static func containsMultiTargetConnector(_ prompt: String) -> Bool {
+        let lower = prompt.lowercased()
+        var quote: Character?
+        var idx = lower.startIndex
+        let connectors = [" and ", ", ", ";"]
+        while idx < lower.endIndex {
+            let ch = lower[idx]
+            if let q = quote {
+                if ch == q { quote = nil }
+            } else if ch == "\"" || ch == "“" {
+                quote = ch == "“" ? "”" : ch
+            } else if ch == "'", idx == lower.startIndex || lower[lower.index(before: idx)].isWhitespace {
+                quote = ch
+            } else {
+                let slice = lower[idx...]
+                if connectors.contains(where: { slice.hasPrefix($0) }) { return true }
+            }
+            idx = lower.index(after: idx)
+        }
+        return false
+    }
+
+    private nonisolated static func shouldRouteAsTeaching(_ prompt: String) -> Bool {
+        if isOverlayRequest(prompt) { return true }
+        let lower = prompt.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        if lower.hasPrefix("explain ") { return true }
+        return visualTarget(prompt) && containsMultiTargetConnector(prompt)
+    }
+
+    private nonisolated static func splitTeachingSegments(_ text: String) -> [String] {
+        var result: [String] = []
+        var current = ""
+        var quote: Character?
+        var remaining = text[...]
+        let separators = [" and then ", ", then ", " then ", ", and ", " and ", ";", ","]
+        while let ch = remaining.first {
+            if let q = quote {
+                if ch == q { quote = nil }
+                current.append(ch)
+                remaining = remaining.dropFirst()
+            } else {
+                if let sep = separators.first(where: { remaining.prefix($0.count).lowercased() == $0 }) {
+                    let part = current.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !part.isEmpty { result.append(part) }
+                    current = ""
+                    remaining = remaining.dropFirst(sep.count)
+                    continue
+                }
+                if ch == "\"" || ch == "“" { quote = ch == "“" ? "”" : ch }
+                else if ch == "'", current.last?.isWhitespace ?? true { quote = ch }
+                current.append(ch)
+                remaining = remaining.dropFirst()
+            }
+        }
+        let tail = current.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !tail.isEmpty { result.append(tail) }
+        return result
+    }
+
+    private nonisolated static func parseTeachingClauses(_ prompt: String) -> [(style: TeachingStyle, target: String)] {
+        let verbSpecs: [(prefix: String, style: TeachingStyle)] = [
+            ("draw a circle around ", .circle),
+            ("draw a circle on ", .circle),
+            ("draw a circle ", .circle),
+            ("draw an arrow to ", .arrow),
+            ("draw an arrow at ", .arrow),
+            ("draw an arrow ", .arrow),
+            ("draw a box around ", .highlight(color: "blue")),
+            ("draw around ", .circle),
+            ("draw ", .circle),
+            ("highlight ", .highlight(color: "blue")),
+            ("circle ", .circle),
+            ("annotate ", .annotate),
+            ("point out ", .pointOut),
+            ("point to ", .arrow),
+            ("point at ", .arrow),
+            ("explain ", .explain),
+            ("show me ", .pointOut),
+            ("where is ", .pointOut),
+            ("where's ", .pointOut),
+            ("locate ", .pointOut),
+            ("find the ", .pointOut),
+            ("find ", .pointOut)
+        ]
+        let colors = ["red", "green", "blue", "yellow", "orange", "purple", "cyan", "pink"]
+
+        var inheritedStyle: TeachingStyle = .highlight(color: "blue")
+        var clauses: [(style: TeachingStyle, target: String)] = []
+
+        for rawSegment in splitTeachingSegments(prompt) {
+            var segment = rawSegment.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !segment.isEmpty else { continue }
+            var style = inheritedStyle
+            let lower = segment.lowercased()
+            if let match = verbSpecs.first(where: { lower.hasPrefix($0.prefix) }) {
+                style = match.style
+                inheritedStyle = style
+                segment = String(segment.dropFirst(match.prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            // Extract optional trailing color qualifier (e.g. "highlight Save in green").
+            for color in colors {
+                let suffix = " in " + color
+                if segment.lowercased().hasSuffix(suffix) {
+                    segment = String(segment.dropLast(suffix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if case .highlight = style { style = .highlight(color: color) }
+                    break
+                }
+            }
+            segment = segment.trimmingCharacters(in: CharacterSet(charactersIn: ".!?"))
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !segment.isEmpty {
+                clauses.append((style: style, target: segment))
+            }
+        }
+        return clauses
+    }
+
+    private nonisolated static func teachingLabels(for target: String) -> [String] {
+        let quotes = CharacterSet(charactersIn: " \"'“”")
+        var cleaned = target.trimmingCharacters(in: quotes)
+        var candidates = [cleaned]
+        if cleaned.lowercased().hasPrefix("the ") {
+            cleaned = String(cleaned.dropFirst(4)).trimmingCharacters(in: .whitespaces)
+        }
+        for suffix in [" button", " link", " text field", " search field", " input field",
+                       " field", " checkbox", " menu item", " tab", " icon", " control"] {
+            if cleaned.lowercased().hasSuffix(suffix) {
+                cleaned = String(cleaned.dropLast(suffix.count)).trimmingCharacters(in: .whitespaces)
+                break
+            }
+        }
+        cleaned = cleaned.trimmingCharacters(in: quotes)
+        if !cleaned.isEmpty, cleaned != candidates.first { candidates.append(cleaned) }
+        return candidates.filter { !$0.isEmpty }
+    }
+
+    private nonisolated static func groupTargets(for target: String, in context: DesktopContext,
+                                                 controls: [TrackedObject]) -> [TrackedObject]? {
+        let lower = target.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        let stripped = lower.hasPrefix("the ") ? String(lower.dropFirst(4)) : lower
+        let trimmed = stripped.hasPrefix("all ") ? String(stripped.dropFirst(4)) : stripped
+        let normalized = trimmed.hasPrefix("main ") ? String(trimmed.dropFirst(5)) : trimmed
+
+        let filtered: [TrackedObject]?
+        switch normalized {
+        case "toolbar", "toolbar buttons", "top bar", "navigation", "nav bar":
+            let topBand = context.frame.minY + 150
+            filtered = controls.filter { $0.frame.midY <= topBand && !$0.text.isEmpty }
+        case "buttons", "button":
+            filtered = controls.filter {
+                ["AXButton", "AXPopUpButton", "AXMenuButton", "AXRadioButton"].contains($0.role) && !$0.text.isEmpty
+            }
+        case "fields", "inputs", "text fields", "input fields":
+            filtered = controls.filter {
+                ["AXTextField", "AXTextArea", "AXSearchField", "AXComboBox"].contains($0.role)
+            }
+        case "links":
+            filtered = controls.filter { $0.role == "AXLink" && !$0.text.isEmpty }
+        case "tabs":
+            filtered = controls.filter { ($0.role == "AXRadioButton" || $0.role == "AXTab") && !$0.text.isEmpty }
+        case "controls", "ui", "interface", "screen", "window", "elements":
+            filtered = controls.filter { !$0.text.isEmpty }
+        default:
+            filtered = nil
+        }
+        guard let matched = filtered, !matched.isEmpty else { return nil }
+        var picked: [TrackedObject] = []
+        for item in matched {
+            if !picked.contains(where: { $0.frame.intersects(item.frame) }) {
+                picked.append(item)
+                if picked.count >= 6 { break }
+            }
+        }
+        return picked.isEmpty ? nil : picked
+    }
+
+    private nonisolated static func teachingActions(for matches: [(style: TeachingStyle, object: TrackedObject)],
+                                                    in context: DesktopContext) -> [DesktopAction] {
+        var actions: [DesktopAction] = []
+        for (index, entry) in matches.enumerated() {
+            let id = "teach_\(index + 1)"
+            let padded = entry.object.frame.insetBy(dx: -4, dy: -4)
+            let rx = Int(padded.minX.rounded())
+            let ry = Int(padded.minY.rounded())
+            let rw = max(16, Int(padded.width.rounded()))
+            let rh = max(16, Int(padded.height.rounded()))
+            let cx = Int(entry.object.activationPoint.x.rounded())
+            let cy = Int(entry.object.activationPoint.y.rounded())
+            let label = entry.object.text.isEmpty ? entry.object.role : String(entry.object.text.prefix(48))
+            let cardX = Int(max(context.frame.minX + 12, min(context.frame.maxX - 240, padded.minX)).rounded())
+            let cardY: Int = {
+                let below = padded.maxY + 14
+                if below + 48 <= context.frame.maxY { return Int(below.rounded()) }
+                return Int(max(context.frame.minY + 12, padded.minY - 56).rounded())
+            }()
+
+            switch entry.style {
+            case let .highlight(color):
+                actions.append(.highlight(id, rx, ry, rw, rh, color))
+            case .circle:
+                actions.append(.circle(id, rx, ry, rw, rh))
+            case .arrow:
+                let startX = cx + (CGFloat(cx) > context.frame.midX ? -84 : 84)
+                let startY = cy + (CGFloat(cy) > context.frame.midY ? -56 : 56)
+                actions.append(.arrow(id, startX, startY, cx, cy))
+            case .pointOut:
+                actions.append(.circle(id, rx, ry, rw, rh))
+                actions.append(.card("\(id)_card", cardX, cardY, label))
+            case .annotate:
+                actions.append(.highlight(id, rx, ry, rw, rh, "blue"))
+                actions.append(.card("\(id)_card", cardX, cardY, "\(label) (\(entry.object.role))"))
+            case .explain:
+                actions.append(.circle(id, rx, ry, rw, rh))
+                actions.append(.card("\(id)_card", cardX, cardY, "\(label) — \(entry.object.role)"))
+            }
+        }
+        return actions
+    }
+
+    private func resolveTeaching(_ prompt: String, id: UUID, localOnly: Bool, thinking: Bool,
+                                 share: Bool, mode: GroundingMode,
+                                 customInstructions: String) async throws -> Proposal {
+        let context: DesktopContext?
+        if let observed = state.observedContext, DesktopStateEngine.isCurrent(observed) {
+            context = observed
+        } else {
+            context = try? DesktopStateEngine.frontmost()
+        }
+        guard let context else {
+            state.invalidate()
+            return .unresolved("No focused window available for visual teaching")
+        }
+        if state.observedContext != context { state.invalidate() }
+
+        let clauses = Self.parseTeachingClauses(prompt)
+        let secureRects = ObservationImage.secureScreenRects(in: context)
+
+        var controls: [TrackedObject] = []
+        if AXIsProcessTrusted() {
+            controls = (try? DesktopStateEngine.accessibilityTargets(in: context, budgetMs: 100)) ?? []
+            try check(id)
+            state.observe(controls, in: context, source: .accessibility)
+        }
+
+        var matched: [(style: TeachingStyle, object: TrackedObject)] = []
+        var unmatched: [(style: TeachingStyle, target: String)] = []
+        var bestTier: RouteTier = .accessibility
+        var bestConfidence = 0.0
+
+        func alreadyMatched(_ item: TrackedObject) -> Bool {
+            matched.contains(where: { $0.object.frame == item.frame && $0.object.text == item.text })
+        }
+
+        for clause in clauses {
+            if let group = Self.groupTargets(for: clause.target, in: context, controls: controls) {
+                for item in group where !alreadyMatched(item) {
+                    matched.append((clause.style, item))
+                    bestConfidence = max(bestConfidence, item.routingConfidence)
+                }
+                continue
+            }
+            var hit: TrackedObject?
+            for label in Self.teachingLabels(for: clause.target) {
+                if let candidate = DesktopStateEngine.match(label, among: controls), !alreadyMatched(candidate) {
+                    hit = candidate
+                    break
+                }
+            }
+            if let hit {
+                matched.append((clause.style, hit))
+                bestConfidence = max(bestConfidence, hit.routingConfidence)
+            } else {
+                unmatched.append(clause)
+            }
+        }
+
+        var capture: SemanticCapture?
+        defer {
+            if let stream = capture?.stream { Task { await stream.stop() } }
+        }
+
+        // Fall back to masked OCR / Holo if any teaching targets are still unmatched.
+        if !unmatched.isEmpty {
+            capture = try? await SemanticCapture.open(context)
+            try check(id)
+            if let frame = capture?.frame {
+                let words = (try? UniversalAppObserver.maskedText(
+                    frame.pixelBuffer, in: context, masking: secureRects, screenRect: frame.screenRect
+                )) ?? []
+                try check(id)
+                guard try DesktopStateEngine.frontmost() == context else { throw DesktopStateEngine.Failure.staleWindow }
+                state.observe(words, in: context, source: .ocr)
+
+                var stillUnmatched: [(style: TeachingStyle, target: String)] = []
+                for clause in unmatched {
+                    if let group = Self.groupTargets(for: clause.target, in: context, controls: words) {
+                        for item in group where !alreadyMatched(item) {
+                            matched.append((clause.style, item))
+                            bestConfidence = max(bestConfidence, item.routingConfidence)
+                            if matched.count == 1 { bestTier = .ocr }
+                        }
+                        continue
+                    }
+                    var hit: TrackedObject?
+                    for label in Self.teachingLabels(for: clause.target) {
+                        if let candidate = DesktopStateEngine.match(label, among: words),
+                           candidate.routingConfidence >= 0.72, !alreadyMatched(candidate) {
+                            hit = candidate
+                            break
+                        }
+                    }
+                    if let hit {
+                        matched.append((clause.style, hit))
+                        bestConfidence = max(bestConfidence, hit.routingConfidence)
+                        if matched.count == 1 { bestTier = .ocr }
+                    } else {
+                        stillUnmatched.append(clause)
+                    }
+                }
+                controls.append(contentsOf: words.filter { $0.routingConfidence >= 0.72 })
+
+                // Try local Holo grounding for remaining unmatched targets (up to 3) if ready.
+                if !stillUnmatched.isEmpty, stillUnmatched.count <= 3 {
+                    let client = LocalGroundingClient(localOnly: localOnly || !share)
+                    if await client.health() {
+                        try check(id)
+                        let read = FrameRead(frame: frame)
+                        let redactionPixels = ObservationImage.pixelMasks(for: secureRects, in: read.frame)
+                        for clause in stillUnmatched {
+                            if let result = try? await client.ground(
+                                prompt: "Locate \(clause.target)", frame: read.frame, mode: mode,
+                                redactionPixelRects: redactionPixels
+                            ) {
+                                try check(id)
+                                let pt = frame.screenPoint(result.pixelPoint)
+                                if context.frame.contains(pt) {
+                                    let box = CGRect(x: pt.x - 24, y: pt.y - 16, width: 48, height: 32)
+                                    let obj = TrackedObject(
+                                        in: context, role: "Grounded", text: clause.target,
+                                        frame: box, confidence: 0.8, activationPoint: pt
+                                    )
+                                    matched.append((clause.style, obj))
+                                    bestConfidence = max(bestConfidence, 0.8)
+                                    if matched.count == 1 { bestTier = .holo }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if !matched.isEmpty {
+            let actions = Self.teachingActions(for: matched, in: context)
+            if let primary = actions.first {
+                let names = matched.map(\.object.text).filter { !$0.isEmpty }.prefix(4).joined(separator: ", ")
+                let detail = matched.count == 1
+                    ? "Annotated \(names.isEmpty ? "target" : names)"
+                    : "Annotated \(matched.count) targets: \(names)"
+                return Proposal(
+                    tier: bestTier,
+                    action: primary,
+                    confidence: max(0.75, bestConfidence),
+                    detail: detail,
+                    context: context,
+                    object: matched.first?.object,
+                    annotations: actions
+                )
+            }
+        }
+
+        if localOnly {
+            return .unresolved("Could not locate teaching targets locally")
+        }
+
+        guard try DesktopStateEngine.frontmost() == context else { throw DesktopStateEngine.Failure.staleWindow }
+        if capture == nil, share {
+            capture = try? await SemanticCapture.open(context)
+            try check(id)
+        }
+        return try await cloudTeach(
+            prompt, id: id, context: context, items: share ? controls : [],
+            frame: share ? capture?.frame : nil, thinking: thinking,
+            customInstructions: customInstructions, maskedRects: secureRects
+        )
+    }
+
+    private func cloudTeach(_ prompt: String, id: UUID, context: DesktopContext,
+                            items: [TrackedObject], frame: CapturedFrame?, thinking: Bool,
+                            customInstructions: String, maskedRects: [CGRect]) async throws -> Proposal {
+        let objects = Array(items.lazy.filter { !$0.text.isEmpty }.prefix(80))
+        let elements: [StructuredDesktopContext.VisibleElement] = objects.enumerated().map { index, item in
+            (index + 1, String(item.text.prefix(160)), item.role, item.frame, true)
+        }
+        let structured = StructuredDesktopContext(
+            objective: prompt, application: context.appName, window: context.title,
+            observationId: id.uuidString, visibleElements: elements, previousAction: previousAction
+        )
+        let stateObj: [String: Any] = [
+            "appName": context.appName,
+            "windowTitle": context.title,
+            "mode": "teach_overlay_only",
+            "elements": objects.enumerated().map { index, item in
+                [
+                    "id": index + 1,
+                    "label": String(item.text.prefix(120)),
+                    "role": item.role,
+                    "frame": [item.frame.minX.rounded(), item.frame.minY.rounded(),
+                              item.frame.width.rounded(), item.frame.height.rounded()]
+                ] as [String: Any]
+            }
+        ]
+        let stateData = try JSONSerialization.data(withJSONObject: stateObj, options: .sortedKeys)
+        let stateJSON = String(decoding: stateData, as: UTF8.self)
+
+        var crop: DeepSeekCloudBrain.Crop?
+        if let read = frame.map(FrameRead.init) {
+            let captured = read.frame
+            let redactionPixels = ObservationImage.pixelMasks(for: maskedRects, in: captured)
+            crop = try await DeepSeekCloudBrain.dirtyJPEG(
+                captured.pixelBuffer, dirtyRects: [captured.contentPixels], redactionRects: redactionPixels
+            )
+        }
+        try check(id)
+        let teachPrompt = "Teach mode (annotate only — emit HIGHLIGHT, CIRCLE, ARROW, CARD, or CLEAR_OVERLAY, never click or type): \(prompt)"
+        let reply = try await DeepSeekCloudBrain().plan(
+            prompt: teachPrompt, context: structured, crop: crop,
+            model: thinking ? .thinking : .flash, stateJSON: stateJSON,
+            customInstructions: customInstructions
+        )
+        try check(id)
+        guard try DesktopStateEngine.frontmost() == context else { throw DesktopStateEngine.Failure.staleWindow }
+
+        func mapOverlayToScreen(_ action: DesktopAction) -> DesktopAction? {
+            guard let frame, frame.contentPixels.width > 0, frame.contentPixels.height > 0 else {
+                switch action {
+                case .recolor, .clearOverlay: return action
+                default: return nil
+                }
+            }
+            let sx = frame.screenFrame.width / frame.contentPixels.width
+            let sy = frame.screenFrame.height / frame.contentPixels.height
+            func pt(_ x: Int, _ y: Int) -> (Int, Int) {
+                let p = frame.screenPoint(CGPoint(x: x, y: y))
+                return (Int(p.x.rounded()), Int(p.y.rounded()))
+            }
+            switch action {
+            case let .card(cid, x, y, text):
+                let (px, py) = pt(x, y)
+                return .card(cid, px, py, text)
+            case let .arrow(aid, x1, y1, x2, y2):
+                let a = pt(x1, y1), b = pt(x2, y2)
+                return .arrow(aid, a.0, a.1, b.0, b.1)
+            case let .circle(cid, x, y, w, h):
+                let (px, py) = pt(x, y)
+                return .circle(cid, px, py, max(12, Int((CGFloat(w) * sx).rounded())), max(12, Int((CGFloat(h) * sy).rounded())))
+            case let .highlight(hid, x, y, w, h, color):
+                let (px, py) = pt(x, y)
+                return .highlight(hid, px, py, max(12, Int((CGFloat(w) * sx).rounded())), max(12, Int((CGFloat(h) * sy).rounded())), color)
+            case .recolor, .clearOverlay:
+                return action
+            default:
+                return nil
+            }
+        }
+
+        let overlayActions = reply.actions.compactMap(mapOverlayToScreen)
+        if let first = overlayActions.first {
+            return Proposal(
+                tier: .cloud,
+                action: first,
+                confidence: 0.75,
+                detail: "Cloud teaching annotations (\(overlayActions.count))",
+                context: context,
+                ttftMs: reply.ttftMs,
+                totalMs: reply.totalMs,
+                firstActionMs: reply.firstActionMs,
+                annotations: overlayActions
+            )
+        }
+        if case let .completed(summary) = reply.actions.first(where: {
+            if case .completed = $0 { return true }
+            return false
+        }) {
+            return Proposal(
+                tier: .cloud,
+                action: .completed(summary),
+                confidence: 0.7,
+                detail: summary,
+                context: context,
+                ttftMs: reply.ttftMs,
+                totalMs: reply.totalMs,
+                firstActionMs: reply.firstActionMs
+            )
+        }
+        return Proposal(
+            tier: .unresolved,
+            action: .done,
+            confidence: 0,
+            detail: "No teaching annotations returned",
+            context: context,
+            ttftMs: reply.ttftMs,
+            totalMs: reply.totalMs,
+            firstActionMs: reply.firstActionMs
+        )
+    }
+
     private func cloud(_ prompt: String, id: UUID, context: DesktopContext?,
                        items: [TrackedObject], frame: CapturedFrame?, thinking: Bool,
-                       customInstructions: String, history: [String]? = nil) async throws -> Proposal {
+                       customInstructions: String, history: [String]? = nil,
+                       maskedRects: [CGRect] = []) async throws -> Proposal {
         // Keep the object table in this request. A later observation can reuse
         // its integer IDs without redirecting a pending response.
         let objects = Array(items.lazy.filter { !$0.text.isEmpty }.prefix(120))
@@ -902,7 +1467,17 @@ public actor AdaptiveRouter {
         if let read = frame.map(FrameRead.init) {
             let frame = read.frame
             let damage = history == nil ? frame.dirtyRects.map { $0.intersection(frame.contentPixels) } : [frame.contentPixels]
-            crop = try await DeepSeekCloudBrain.dirtyJPEG(frame.pixelBuffer, dirtyRects: damage)
+            let secureRects: [CGRect]
+            if !maskedRects.isEmpty {
+                secureRects = maskedRects
+            } else if let context {
+                secureRects = ObservationImage.secureScreenRects(in: context)
+            } else {
+                secureRects = []
+            }
+            let redactionPixels = ObservationImage.pixelMasks(for: secureRects, in: frame)
+            crop = try await DeepSeekCloudBrain.dirtyJPEG(frame.pixelBuffer, dirtyRects: damage,
+                                                          redactionRects: redactionPixels)
         }
         try check(id)
         let reply = try await DeepSeekCloudBrain().collect(prompt: prompt, context: structured,

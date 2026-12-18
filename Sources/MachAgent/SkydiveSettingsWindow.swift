@@ -29,10 +29,10 @@ final class SkydiveSettingsWindow: NSWindowController, NSWindowDelegate, NSToolb
         var height: CGFloat {
             switch self {
             case .permissions: 492
-            case .controls: 542
+            case .controls: 640
             case .memory: 358
             case .skills: 540
-            case .models: 312
+            case .models: 560
             }
         }
     }
@@ -56,11 +56,11 @@ final class SkydiveSettingsWindow: NSWindowController, NSWindowDelegate, NSToolb
         self.memoryStore = memoryStore
         self.skillEngine = skillEngine
         self.resetMemory = resetMemory
-        let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 568, height: Pane.permissions.height),
+        let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 604, height: Pane.permissions.height),
                               styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: true)
         super.init(window: window)
-        window.title = "Skydive Settings"
-        window.minSize = CGSize(width: 520, height: 300)
+        window.title = "Slipstream Settings"
+        window.minSize = CGSize(width: 540, height: 320)
         window.isReleasedWhenClosed = false
         window.isRestorable = false
         window.tabbingMode = .disallowed
@@ -133,7 +133,7 @@ final class SkydiveSettingsWindow: NSWindowController, NSWindowDelegate, NSToolb
         let host = NSHostingView(rootView: contents)
         host.sizingOptions = []
         var frame = window.frame
-        let contentWidth = max(568, frame.width)
+        let contentWidth = max(604, frame.width)
         let height = window.frameRect(forContentRect: CGRect(x: 0, y: 0, width: contentWidth, height: selected.height)).height
         frame.origin.y = frame.maxY - height
         frame.size.height = height
@@ -290,7 +290,7 @@ private struct PermissionSettings: View {
             } header: {
                 Text("Desktop control")
             } footer: {
-                Text("Skydive uses Screen Recording to see controls, Accessibility to act, and Input Monitoring for instant takeover.")
+                Text("Slipstream uses Screen Recording to see controls, Accessibility to act, and Input Monitoring for instant takeover.")
             }
 
             Section {
@@ -451,7 +451,7 @@ private struct PermissionSettings: View {
         let key = item == .speech ? "NSSpeechRecognitionUsageDescription" : "NSMicrophoneUsageDescription"
         guard let usage = Bundle.main.object(forInfoDictionaryKey: key) as? String,
               !usage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            issue = "Open Skydive.app to request \(item.rawValue) access."
+            issue = "Open Slipstream.app to request \(item.rawValue) access."
             return
         }
         requesting = true
@@ -477,6 +477,10 @@ private struct ControlSettings: View {
     private var localRequired: Bool { forceLocalOnly || store.settings.mode == .observe }
     private var offline: Bool { localRequired || store.settings.localOnly }
 
+    private var activePreset: ProviderPreset {
+        ProviderRegistry.preset(for: store.settings.provider)
+    }
+
     private var hint: String {
         switch store.settings.mode {
         case .control: "Run a single instruction at a time."
@@ -484,6 +488,7 @@ private struct ControlSettings: View {
         case .teach: "Show instructions and highlights while you do the work."
         case .observe: "Watch for changes locally with no cloud calls or input."
         case .execute: "Run a sequence of actions and check the results."
+        case .background: "Background AX — acts on unfocused windows with 0 px cursor theft and no focus steal."
         }
     }
 
@@ -506,7 +511,7 @@ private struct ControlSettings: View {
                 }
                 .pickerStyle(.segmented)
                 .disabled(offline)
-                .help("Fast answers directly. Deep gives DeepSeek Flash more time to think.")
+                .help("Fast answers directly. Deep gives \(activePreset.displayName) more time to think.")
                 Picker("Cursor speed", selection: $store.settings.cursorSpeed) {
                     ForEach(CursorSpeed.allCases, id: \.self) { speed in
                         Text("\(speed.rawValue.capitalized) · \(Int((speed.glideDuration * 1000).rounded())) ms").tag(speed)
@@ -514,16 +519,32 @@ private struct ControlSettings: View {
                 }
                 Toggle("Spoken replies", isOn: $store.settings.voiceRepliesEnabled)
                     .help("Speak short replies aloud using a local macOS voice when the microphone is off.")
-                Toggle("Keep Focus in Skydive", isOn: $store.settings.keepFocus)
+                Toggle("Adaptive Voice Endpointing (280–480 ms)", isOn: $store.settings.adaptiveVoiceEndpointing)
+                    .help("Dynamically tightens silence detection between 280 ms and 480 ms based on phrasing completeness.")
+                Toggle("Keep Focus in Slipstream", isOn: $store.settings.keepFocus)
                     .help("Return the insertion point to the capsule after each task.")
                 Toggle("Local-Only Mode", isOn: localRequired ? .constant(true) : $store.settings.localOnly)
                     .disabled(localRequired)
             } footer: {
                 Text(offline
-                     ? "Cloud requests are off. Skydive uses local controls and on-device recognition."
-                     : "Planning may send the active window, visible text and custom instructions to DeepSeek Flash.")
+                     ? "Cloud requests are off. Slipstream uses local controls and on-device recognition."
+                     : activePreset.privacyDisclosure)
             }
             .toggleStyle(.switch)
+            Section("Practice sandbox") {
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Interactive practice")
+                        Text("Try instant local commands and review permissions without an API key.")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("Try Practice Sandbox…") {
+                        OnboardingPracticeWindowController.shared.show(settingsStore: store)
+                    }
+                }
+            }
             Section("Keyboard shortcuts") {
                 shortcut("Toggle capsule", "⌃Space")
                 shortcut("Toggle voice", "⌃⌥D")
@@ -569,7 +590,7 @@ private struct MemorySettings: View {
             } header: {
                 Text("Custom instructions")
             } footer: {
-                Text("These preferences accompany requests to DeepSeek Flash. Leave out passwords and private keys.")
+                Text("These preferences accompany requests to \(ProviderRegistry.preset(for: store.settings.provider).displayName). Leave out passwords and private keys.")
             }
             Section("Memory") {
                 HStack {
@@ -617,33 +638,99 @@ private struct ModelSettings: View {
     @State private var saving = false
     @State private var key = ""
     @State private var issue: String?
+    @State private var showEndpointOverrides = false
+
+    private var preset: ProviderPreset {
+        ProviderRegistry.preset(for: store.settings.provider)
+    }
+
+    private var showsDirectEndpointFields: Bool {
+        store.settings.provider == .ollama || store.settings.provider == .custom
+    }
+
+    private var hasOverrides: Bool {
+        !store.settings.customBaseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+            !store.settings.customModelName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
 
     var body: some View {
         Form {
             Section {
-                LabeledContent("API key") {
-                    if let configured {
-                        SettingStatus(
-                            text: configured ? "Configured in Keychain" : (needsResave ? "Re-save key for Skydive.app" : "Not set"),
-                            granted: configured
-                        )
-                    } else {
-                        Text("Checking…")
+                Picker("Provider", selection: $store.settings.provider) {
+                    ForEach(ProviderRegistry.allPresets, id: \.id) { item in
+                        Text(item.displayName).tag(item.id)
                     }
                 }
-                HStack(spacing: 12) {
-                    KeyEntry(text: $key, placeholder: configured == true ? "Enter a replacement key" : "Enter your API key",
-                             onSubmit: save)
+
+                if preset.requiresAPIKey || store.settings.provider == .custom {
+                    LabeledContent(preset.requiresAPIKey ? "API key" : "API key (optional)") {
+                        if let configured {
+                            SettingStatus(
+                                text: configured
+                                    ? "Configured in Keychain"
+                                    : (needsResave
+                                        ? "Re-save key for Slipstream.app"
+                                        : (preset.requiresAPIKey ? "Not set" : "Optional — not set")),
+                                granted: configured || !preset.requiresAPIKey
+                            )
+                        } else {
+                            Text("Checking…")
+                        }
+                    }
+                    HStack(spacing: 10) {
+                        KeyEntry(
+                            text: $key,
+                            placeholder: configured == true
+                                ? "Enter a replacement key"
+                                : (preset.requiresAPIKey ? "Enter \(preset.displayName) API key" : "Optional Bearer token"),
+                            accessibilityLabel: "\(preset.displayName) API key",
+                            onSubmit: save
+                        )
                         .disabled(saving)
-                    Button("Save to Keychain", action: save)
-                        .disabled(saving || key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        Button("Save", action: save)
+                            .disabled(saving || key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        if configured == true || needsResave {
+                            Button("Clear", role: .destructive, action: clearKey)
+                                .disabled(saving)
+                        }
+                    }
+                } else {
+                    LabeledContent("API key") {
+                        SettingStatus(text: "Not required (local)", granted: true)
+                    }
                 }
+
+                if showsDirectEndpointFields {
+                    endpointFields
+                } else {
+                    DisclosureGroup("Endpoint & model override", isExpanded: $showEndpointOverrides) {
+                        endpointFields
+                    }
+                }
+
+                HStack(alignment: .top, spacing: 10) {
+                    Image(systemName: store.settings.provider == .ollama ? "lock.shield.fill" : "hand.raised.square.fill")
+                        .foregroundStyle(store.settings.provider == .ollama ? Color.green : Color.secondary)
+                        .padding(.top, 2)
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("What leaves your Mac")
+                            .font(.callout.weight(.semibold))
+                        Text(preset.privacyDisclosure)
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .padding(.vertical, 4)
+
                 if let issue { Text(issue).foregroundStyle(.red) }
             } header: {
-                Text("DeepSeek Flash")
+                Text("Model Provider (BYOK)")
             } footer: {
-                Text("Only macOS Keychain stores your key. Local-Only Mode works without one.")
+                Text("Keys are stored only in your macOS Keychain (\(preset.keychainAccount)). Local-Only Mode and Ollama work without a cloud key.")
             }
+
             Section {
                 HStack {
                     Text("Holo-3.1-0.8B MLX 8-bit")
@@ -658,17 +745,31 @@ private struct ModelSettings: View {
                     }
                 }
             } header: {
-                Text("Local model")
+                Text("Local grounding model")
             } footer: {
                 Text("Holo uses the GPU on this Mac to locate controls in a window.")
             }
         }
         .formStyle(.grouped)
-        .task {
+        .onChange(of: store.settings.provider) { _, _ in
+            key = ""
+            issue = nil
+            configured = nil
+            needsResave = false
+            if hasOverrides && !showsDirectEndpointFields {
+                showEndpointOverrides = true
+            }
+        }
+        .task(id: store.settings.provider) {
+            if hasOverrides && !showsDirectEndpointFields {
+                showEndpointOverrides = true
+            }
+            let provider = store.settings.provider
             let (available, unreadable) = await Task.detached(priority: .utility) {
-                (DeepSeekKeychain.isConfigured(), DeepSeekKeychain.hasUnreadableEntry())
+                (DeepSeekKeychain.isConfigured(provider: provider),
+                 DeepSeekKeychain.hasUnreadableEntry(provider: provider))
             }.value
-            if !Task.isCancelled && !saving {
+            if !Task.isCancelled && !saving && store.settings.provider == provider {
                 configured = available
                 needsResave = unreadable
             }
@@ -682,20 +783,83 @@ private struct ModelSettings: View {
         }
     }
 
+    @ViewBuilder
+    private var endpointFields: some View {
+        LabeledContent("Base URL") {
+            TextField(
+                "",
+                text: $store.settings.customBaseURL,
+                prompt: Text(preset.defaultBaseURL.isEmpty ? "https://api.example.com/v1" : preset.defaultBaseURL)
+            )
+            .textFieldStyle(.roundedBorder)
+            .accessibilityLabel("Base URL")
+        }
+        LabeledContent("Model ID") {
+            TextField(
+                "",
+                text: $store.settings.customModelName,
+                prompt: Text(preset.defaultFastModel.isEmpty ? "model-id" : preset.defaultFastModel)
+            )
+            .textFieldStyle(.roundedBorder)
+            .accessibilityLabel("Model ID")
+        }
+        if hasOverrides {
+            HStack {
+                Spacer()
+                Button("Reset to Preset Defaults") {
+                    store.settings.customBaseURL = ""
+                    store.settings.customModelName = ""
+                }
+                .controlSize(.small)
+            }
+        }
+    }
+
     private func save() {
         let secret = key.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !saving, !secret.isEmpty else { return }
+        let provider = store.settings.provider
         saving = true
         issue = nil
         key = ""
         Task {
             defer { saving = false }
             do {
-                try await Task.detached(priority: .userInitiated) { try DeepSeekKeychain.save(secret) }.value
-                configured = true
-                needsResave = false
+                try await Task.detached(priority: .userInitiated) {
+                    try DeepSeekKeychain.save(secret, provider: provider)
+                }.value
+                if store.settings.provider == provider {
+                    configured = true
+                    needsResave = false
+                }
             } catch {
-                issue = error.localizedDescription
+                if store.settings.provider == provider {
+                    issue = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    private func clearKey() {
+        guard !saving else { return }
+        let provider = store.settings.provider
+        saving = true
+        issue = nil
+        key = ""
+        Task {
+            defer { saving = false }
+            do {
+                try await Task.detached(priority: .userInitiated) {
+                    try DeepSeekKeychain.delete(provider: provider)
+                }.value
+                if store.settings.provider == provider {
+                    configured = false
+                    needsResave = false
+                }
+            } catch {
+                if store.settings.provider == provider {
+                    issue = error.localizedDescription
+                }
             }
         }
     }
@@ -704,6 +868,7 @@ private struct ModelSettings: View {
 private struct KeyEntry: NSViewRepresentable {
     @Binding var text: String
     let placeholder: String
+    var accessibilityLabel: String = "API key"
     var onSubmit: () -> Void = {}
 
     final class Coordinator: NSObject, NSTextFieldDelegate {
@@ -731,7 +896,7 @@ private struct KeyEntry: NSViewRepresentable {
 
     func makeNSView(context: Context) -> NSSecureTextField {
         let field = NSSecureTextField()
-        field.setAccessibilityLabel("DeepSeek Flash API key")
+        field.setAccessibilityLabel(accessibilityLabel)
         field.delegate = context.coordinator
         field.setContentHuggingPriority(.defaultLow, for: .horizontal)
         field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
@@ -740,6 +905,7 @@ private struct KeyEntry: NSViewRepresentable {
 
     func updateNSView(_ field: NSSecureTextField, context: Context) {
         context.coordinator.onSubmit = onSubmit
+        field.setAccessibilityLabel(accessibilityLabel)
         field.placeholderString = placeholder
         field.isEnabled = context.environment.isEnabled
         if field.stringValue != text { field.stringValue = text }

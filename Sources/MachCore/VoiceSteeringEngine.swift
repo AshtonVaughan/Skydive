@@ -29,6 +29,118 @@ public enum VoiceSteeringIntent: Sendable, Equatable {
         default: return false
         }
     }
+
+    /// Strictly non-mutating interruption/steering commands safe to trigger from partial transcripts.
+    public var isNonMutatingInterrupt: Bool {
+        switch self {
+        case .hardStop, .pause: return true
+        default: return false
+        }
+    }
+
+    /// Whether executing this intent can mutate desktop or workspace state.
+    public var isMutating: Bool {
+        switch self {
+        case .undo, .recolorOverlay, .relativeAdjustment, .instruction: return true
+        case .hardStop, .pause, .resume, .clarificationValue: return false
+        }
+    }
+}
+
+/// Guards spoken approval of destructive/sensitive confirmation dialogs by requiring
+/// that speech began at or after the moment the dialog was presented
+/// (`utteranceStartedAt >= confirmationPresentedAt`). Prevents pre-existing
+/// mid-sentence speech from accidentally approving a newly displayed dialog.
+public struct TemporalConfirmationGuard: Sendable {
+    public enum Decision: Sendable, Equatable {
+        case allow(phrase: String)
+        case rejectPreExistingSpeech(utteranceStartedAt: Date, presentedAt: Date)
+        case rejectExpired(now: Date, expiresAt: Date)
+        case notAffirmative
+    }
+
+    public static let affirmativePhrases: Set<String> = [
+        "yes", "yeah", "yep", "yup", "allow", "approve", "confirm", "confirmed",
+        "go ahead", "proceed", "continue", "do it", "ok", "okay", "sure", "affirmative"
+    ]
+
+    public static let denialPhrases: Set<String> = [
+        "no", "nope", "nah", "deny", "decline", "cancel", "stop", "don't", "dont", "reject", "abort"
+    ]
+
+    private static let politeSuffixes: Set<String> = ["please", "thanks", "thank", "you", "pls"]
+
+    /// Normalizes a confirmation utterance and checks both semantic affirmativeness
+    /// and strict temporal onset (`utteranceStartedAt >= confirmationPresentedAt`).
+    public static func evaluate(
+        transcript: String,
+        utteranceStartedAt: Date,
+        confirmationPresentedAt: Date,
+        expiresAt: Date? = nil,
+        now: Date = Date()
+    ) -> Decision {
+        let tokens = VoiceSteeringClassifier.tokenize(transcript)
+            .filter { !politeSuffixes.contains($0) }
+        guard !tokens.isEmpty, tokens.count <= 3 else { return .notAffirmative }
+        let phrase = tokens.joined(separator: " ")
+        guard affirmativePhrases.contains(phrase) else { return .notAffirmative }
+        if let expiresAt, now > expiresAt {
+            return .rejectExpired(now: now, expiresAt: expiresAt)
+        }
+        guard utteranceStartedAt >= confirmationPresentedAt else {
+            return .rejectPreExistingSpeech(
+                utteranceStartedAt: utteranceStartedAt,
+                presentedAt: confirmationPresentedAt
+            )
+        }
+        return .allow(phrase: phrase)
+    }
+
+    /// Evaluates a `SpeechTranscript` event. Partial transcripts can never approve a confirmation.
+    public static func evaluate(
+        _ transcript: SpeechTranscript,
+        confirmationPresentedAt: Date,
+        expiresAt: Date? = nil,
+        now: Date = Date()
+    ) -> Decision {
+        guard transcript.isFinal else { return .notAffirmative }
+        return evaluate(
+            transcript: transcript.text,
+            utteranceStartedAt: transcript.utteranceStartedAt,
+            confirmationPresentedAt: confirmationPresentedAt,
+            expiresAt: expiresAt,
+            now: now
+        )
+    }
+
+    /// Convenience predicate returning `true` iff `evaluate(...)` returns `.allow`.
+    public static func canApprove(
+        transcript: String,
+        utteranceStartedAt: Date,
+        confirmationPresentedAt: Date,
+        expiresAt: Date? = nil,
+        now: Date = Date()
+    ) -> Bool {
+        if case .allow = evaluate(
+            transcript: transcript,
+            utteranceStartedAt: utteranceStartedAt,
+            confirmationPresentedAt: confirmationPresentedAt,
+            expiresAt: expiresAt,
+            now: now
+        ) {
+            return true
+        }
+        return false
+    }
+
+    /// Returns `true` when `transcript` clearly denies/cancels a pending confirmation.
+    public static func isDenial(_ transcript: String) -> Bool {
+        let tokens = VoiceSteeringClassifier.tokenize(transcript)
+            .filter { !politeSuffixes.contains($0) }
+        guard !tokens.isEmpty, tokens.count <= 3 else { return false }
+        let phrase = tokens.joined(separator: " ")
+        return denialPhrases.contains(phrase)
+    }
 }
 
 /// Deterministic, allocation-light classifier for live transcripts. Every call
@@ -42,28 +154,60 @@ public struct VoiceSteeringClassifier: Sendable {
     public let dedupWindowMs: Double
     private let state: DedupState
 
-    public init(dedupWindowMs: Double = 1500) {
+    public init(
+        dedupWindowMs: Double = 1500,
+        onStablePartialWarmup: (@Sendable (String) -> Void)? = nil
+    ) {
         self.dedupWindowMs = max(0, dedupWindowMs)
-        state = DedupState()
+        state = DedupState(onStablePartialWarmup: onStablePartialWarmup)
+    }
+
+    /// Optional speech-time read-only perception warmup callback. Fires at most
+    /// once per utterance when a non-interrupting partial reaches >= 2 meaningful words.
+    public var onStablePartialWarmup: (@Sendable (String) -> Void)? {
+        state.warmupHandler
+    }
+
+    /// Installs or clears the strictly read-only perception warmup callback.
+    public func setStablePartialWarmup(_ handler: (@Sendable (String) -> Void)?) {
+        state.setWarmupHandler(handler)
     }
 
     // MARK: Public API
 
-    /// Fires on a hard stop, pause or undo as soon as the phrase appears in a
-    /// partial transcript, even mid-sentence. Each spoken occurrence fires at
-    /// most once, however many times the recognizer revises the partial.
+    /// Fires on strictly non-mutating interruption/steering commands (`hardStop`, `pause`)
+    /// as soon as the phrase appears in a partial transcript. Mutating commands such as
+    /// `.undo` are never triggered from partial transcripts and require finalization.
+    /// Each spoken occurrence fires at most once, however many times the recognizer revises the partial.
     public func classifyPartial(_ text: String, expectingClarification: Bool) -> VoiceSteeringIntent? {
         let tokens = Self.tokenize(text)
         state.notePartial()
         guard !tokens.isEmpty else { return nil }
-        // While a question is pending, a bare "no" or "wait" is still steering,
+        // While a question is pending, a bare "wait" or "stop" is still steering,
         // but short numeric answers must not be mistaken for anything else.
         var best: (intent: VoiceSteeringIntent, count: Int)?
         for (intent, count) in Self.partialControls(tokens) where count > 0 {
+            guard intent.isNonMutatingInterrupt else { continue }
             if best == nil || Self.priority(intent) > Self.priority(best!.intent) { best = (intent, count) }
         }
-        guard let best else { return nil }
-        return state.firePartial(best.intent, occurrences: best.count, windowMs: dedupWindowMs) ? best.intent : nil
+        if let best {
+            return state.firePartial(best.intent, occurrences: best.count, windowMs: dedupWindowMs) ? best.intent : nil
+        }
+        // Strictly read-only perception warmup once per utterance when a stable
+        // partial reaches >= 2 non-filler words (never mutates desktop state).
+        let meaningful = Self.stripFillers(tokens)
+        if meaningful.count >= 2 {
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                state.fireWarmupOnce(trimmed)
+            }
+        }
+        return nil
+    }
+
+    /// Convenience overload accepting a `SpeechTranscript`.
+    public func classifyPartial(_ transcript: SpeechTranscript, expectingClarification: Bool) -> VoiceSteeringIntent? {
+        classifyPartial(transcript.text, expectingClarification: expectingClarification)
     }
 
     /// Parses a final utterance. Pure apart from closing the current utterance
@@ -80,6 +224,28 @@ public struct VoiceSteeringClassifier: Sendable {
         let intent = Self.parseFinal(text, expectingClarification: expectingClarification)
         let key = Self.tokenize(text).joined(separator: " ")
         return state.fireFinal(intent, key: key, windowMs: dedupWindowMs) ? intent : nil
+    }
+
+    /// Convenience overload accepting a finalized `SpeechTranscript`.
+    public func fireFinal(_ transcript: SpeechTranscript, expectingClarification: Bool) -> VoiceSteeringIntent? {
+        guard transcript.isFinal else { return nil }
+        return fireFinal(transcript.text, expectingClarification: expectingClarification)
+    }
+
+    /// Evaluates whether a finalized spoken utterance may approve a confirmation
+    /// dialog presented at `presentedAt`, rejecting speech that began before the dialog appeared.
+    public func evaluateConfirmation(
+        _ transcript: SpeechTranscript,
+        presentedAt: Date,
+        expiresAt: Date? = nil,
+        now: Date = Date()
+    ) -> TemporalConfirmationGuard.Decision {
+        TemporalConfirmationGuard.evaluate(
+            transcript,
+            confirmationPresentedAt: presentedAt,
+            expiresAt: expiresAt,
+            now: now
+        )
     }
 
     /// Forgets all deduplication history, e.g. when voice mode restarts.
@@ -184,9 +350,10 @@ public struct VoiceSteeringClassifier: Sendable {
         }
     }
 
-    /// Counts unnegated occurrences of each partial-fireable control.
+    /// Counts unnegated occurrences of strictly non-mutating partial-fireable controls
+    /// (`hardStop` and `pause`). Mutating intents like `.undo` require a finalized transcript.
     private static func partialControls(_ t: [String]) -> [(VoiceSteeringIntent, Int)] {
-        var stop = 0, pause = 0, undo = 0
+        var stop = 0, pause = 0
         for i in t.indices {
             let w = t[i]
             let prev = i > 0 ? t[i - 1] : ""
@@ -203,15 +370,9 @@ public struct VoiceSteeringClassifier: Sendable {
             } else if w == "let", next == "me", i + 3 < t.count, t[i + 2] == "do",
                       ["this", "that", "it"].contains(t[i + 3]) {
                 pause += 1
-            } else if undoWords.contains(w) {
-                if !negated { undo += 1 }
-            } else if w == "never" && next == "mind" {
-                undo += 1
-            } else if w == "bring", next == "that" || next == "it", i + 2 < t.count, t[i + 2] == "back" {
-                undo += 1
             }
         }
-        return [(.hardStop, stop), (.undo, undo), (.pause, pause)]
+        return [(.hardStop, stop), (.pause, pause)]
     }
 
     // MARK: Whole-utterance controls
@@ -488,8 +649,33 @@ private final class DedupState: Sendable {
         var lastFinalKey = ""
         var lastFinalNs: UInt64 = 0
         var lastPartialNs: UInt64 = 0
+        var warmupFiredForUtterance = false
+        var onStablePartialWarmup: (@Sendable (String) -> Void)?
     }
-    private let state = Mutex(State())
+    private let state: Mutex<State>
+
+    init(onStablePartialWarmup: (@Sendable (String) -> Void)? = nil) {
+        var initial = State()
+        initial.onStablePartialWarmup = onStablePartialWarmup
+        self.state = Mutex(initial)
+    }
+
+    var warmupHandler: (@Sendable (String) -> Void)? {
+        state.withLock { $0.onStablePartialWarmup }
+    }
+
+    func setWarmupHandler(_ handler: (@Sendable (String) -> Void)?) {
+        state.withLock { $0.onStablePartialWarmup = handler }
+    }
+
+    func fireWarmupOnce(_ text: String) {
+        let callback: (@Sendable (String) -> Void)? = state.withLock { s in
+            guard !s.warmupFiredForUtterance, let handler = s.onStablePartialWarmup else { return nil }
+            s.warmupFiredForUtterance = true
+            return handler
+        }
+        callback?(text)
+    }
 
     private static func kind(_ intent: VoiceSteeringIntent) -> Int? {
         switch intent {
@@ -502,7 +688,9 @@ private final class DedupState: Sendable {
     }
 
     func firePartial(_ intent: VoiceSteeringIntent, occurrences: Int, windowMs: Double) -> Bool {
-        guard let kind = Self.kind(intent) else { return false }
+        // Defense in depth: partial transcripts may only trigger strictly non-mutating
+        // interruption/steering intents (never `.undo` or other mutating actions).
+        guard intent.isNonMutatingInterrupt, let kind = Self.kind(intent) else { return false }
         let now = MachClock.nowNanos()
         return state.withLock { s in
             // The recognizer re-sends and revises partials. Only a new spoken
@@ -528,6 +716,7 @@ private final class DedupState: Sendable {
             if s.lastPartialNs != 0, Double(now &- s.lastPartialNs) / 1_000_000 > 2000 {
                 s.utterance.removeAll(keepingCapacity: true)
                 s.firedFromPartial.removeAll(keepingCapacity: true)
+                s.warmupFiredForUtterance = false
             }
             s.lastPartialNs = now
         }
@@ -537,6 +726,7 @@ private final class DedupState: Sendable {
         state.withLock { s in
             s.utterance.removeAll(keepingCapacity: true)
             s.firedFromPartial.removeAll(keepingCapacity: true)
+            s.warmupFiredForUtterance = false
         }
     }
 
@@ -546,6 +736,7 @@ private final class DedupState: Sendable {
             defer {
                 s.utterance.removeAll(keepingCapacity: true)
                 s.firedFromPartial.removeAll(keepingCapacity: true)
+                s.warmupFiredForUtterance = false
             }
             if let kind = Self.kind(intent) {
                 if s.firedFromPartial.contains(kind) { return false }
@@ -559,5 +750,11 @@ private final class DedupState: Sendable {
         }
     }
 
-    func reset() { state.withLock { $0 = State() } }
+    func reset() {
+        state.withLock { s in
+            let handler = s.onStablePartialWarmup
+            s = State()
+            s.onStablePartialWarmup = handler
+        }
+    }
 }

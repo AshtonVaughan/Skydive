@@ -1,0 +1,66 @@
+# Slipstream
+
+> Open-source native macOS Apple Silicon computer-use app and stdio MCP server by Ashton Vaughan (MIT License). Your Mac sees the screen, hears you, and acts — with zero-copy ScreenCaptureKit + Metal 4 perception, background Accessibility co-presence, deterministic human takeover, and BYOK or 100% local-only inference.
+
+## Runtime & Build Facts
+- Platform: macOS Apple Silicon (`arm64`), macOS 15+ base deployment target.
+- GPU acceleration: Metal 4 compute paths require macOS 26+ on supported Apple Silicon.
+- Implementation: Native Swift / Apple Silicon, built with the Swift 6 toolchain (`Package.swift` uses `swift-tools-version: 6.0` with Swift 5 language mode targets).
+- Repository: https://github.com/AshtonVaughan/Slipstream
+- License: MIT (`Copyright (c) 2026 Ashton Vaughan`)
+
+## Architecture Highlights
+- **Perception:** Zero-copy `ScreenCaptureKit` (`SCStream`) to `MTLTexture` + Metal tile diffing (`MetalPerceptionEngine`), `SCContentFilter` overlay isolation (0 overlay pixels leaked to perception), Vision OCR, Accessibility tree (`UniversalAppObserver`), and `PastForward` experience cache.
+- **Work-in-Background AX Mode:** Issues `AXPress` / `AXValue` actions directly on background windows with 0 px cursor theft and 0 focus steals.
+- **Voice & Steering:** On-device Apple Speech Recognition (`SpeechEngine`) with command-aware adaptive endpointing (`280 ms` short commands, `480 ms` standard utterances), `VoiceSteeringClassifier` (partial transcripts limited strictly to non-mutating `hardStop`/`pause`; `.undo` requires finalization), and `TemporalConfirmationGuard` (`utteranceStartedAt >= confirmationPresentedAt`).
+- **Safety & Takeover:** `InputLease` + `InputFence` deterministic epoch-fenced physical takeover (`0.57 ms` p50 halt, 0 post-barrier commits) + double-Escape (`<= 1.0 s`) hard cancel; `ActionSafetyPolicy` typed 4-tier risk classification; `ObservationImage` pre-JPEG opaque-black redaction of `AXSecureTextField` and `AXProtectedContent`.
+- **Click-Through Overlays:** Non-activating floating capsule HUD (`Control+Space`), voice orb (`Control+Option+D`), 120 Hz glowing cursor/ripples, and click-through Teach annotations.
+- **Zero-Key Practice Onboarding:** Interactive local onboarding that lets users test overlays, takeover, and local controls before adding any API key.
+
+## CLI Commands (`/Applications/Slipstream.app/Contents/MacOS/Slipstream` or `.build/release/mach-agent`)
+- `hud` (default): Launch floating translucent capsule HUD, menu bar controls, and Settings (`Cmd+,`).
+- `mcp [--print-config [claude|codex|cursor|gemini|all]]`: Run native stdio JSON-RPC 2.0 MCP server, or print ready-to-paste client configs.
+- `doctor [--json] [--live-check]`: Inspect Apple Silicon hardware, macOS/Metal 4 readiness, TCC permissions, live AX/ScreenCaptureKit, local Holo status, and BYOK Keychain/env configuration (never prints secrets).
+- `react [--window-title <title>] [--duration <s>] [--fps 60..120] [--dry-run]`: Low-latency Metal 4 visual reflex loop (requires macOS 26+).
+- `self-test`: Run built-in synthetic perception, coordinate, safety policy, takeover, voice, overlay, persistence, and MCP/doctor verification checks (requires macOS 26+ for Metal 4 checks).
+- `complete-goal --goal <text> [--execute] [--local-only]`: Multi-step goal planner/executor (previews unless `--execute`).
+- `route --prompt <text> [--execute] [--local-only] [--share-screen]`: Single-step hybrid router.
+- `assist --prompt <text> [--local-only]`: Preview-only guided action.
+- `voice [--execute] [--local-only] [--duration <s>]`: On-device spoken command loop.
+- `check-perms` | `inspect [--accurate]` | `stability [--duration <s>]`.
+
+## Native MCP Tools (`Slipstream mcp`)
+- `desktop_observe`: Capture active window context, Accessibility controls, and OCR lines; mints a 15-second window-bound `observation_token` (`obs_<uuid>`).
+- `desktop_click`: Click a grounded target (requires valid `observation_token`; blocks destructive targets pending local user confirmation).
+- `desktop_type`: Type text into the observed window (requires valid `observation_token`; enforces `ActionSafetyPolicy`).
+- `desktop_annotate`: Render read-only click-through Teach guidance overlays (zero synthetic input).
+- `desktop_list_apps`: Enumerate running GUI applications and windows.
+- `desktop_stop`: Fast-path same-pipe preemption that cancels in-flight MCP calls and revokes active observation tokens.
+
+## BYOK & Local Providers (`Sources/MachCore/ProviderRegistry.swift`)
+- `deepseek` (default): `deepseek-flash` (`https://api.deepseek.com/v1`, `DEEPSEEK_API_KEY`)
+- `openrouter`: `deepseek/deepseek-flash` (`https://openrouter.ai/api/v1`, `OPENROUTER_API_KEY`)
+- `openai`: `gpt-4.1-mini` / `gpt-4.1` (`https://api.openai.com/v1`, `OPENAI_API_KEY`)
+- `anthropic`: `claude-haiku-4-5-20251001` / `claude-sonnet-4-5-20250929` (`https://api.anthropic.com/v1`, `ANTHROPIC_API_KEY`)
+- `ollama` (Local-Only, 0 egress): `qwen2.5vl:7b` / `qwen2.5vl:32b` (`http://127.0.0.1:11434/v1`)
+- `custom`: User-configured OpenAI-compatible endpoint
+- Optional local visual grounder: `services/holo_server.py` (Holo-3.1-0.8B MLX 8-bit on `http://127.0.0.1:4790`)
+
+## Verified M6 Benchmark Artifacts (`benchmarks/`)
+Measurements are separated by workload class (Mac18,5, Apple M6, 24 GB, 1920x1080 @ 75 Hz):
+- **Visual Reaction Grid (Reflex Layer):** `12.87 ms` mean, `4,500 hits/min`, 0 misses (`benchmarks/officialA-v1-seed101.json`); generalized grid w/ distractors `12.82 ms` mean, `4,498 hits/min`, 0 misses (`benchmarks/officialB-v1-seed7.json`). Frame-bound at 75 Hz; agent compute ~2.3 ms.
+- **Real-App Speed Workflows:** `2.98 s` Finder->Calculator, `5.69 s` 3-step Wizard, `8.69 s` 6-step Webmail, `124 ms` local overlay recolor. Multi-app scripted reference suite: 5/5 tasks, 0 misclicks (`benchmarks/realapps-reference-v1.json`; reference driver, not an OSWorld score).
+- **Held-Out Semantic Grounding (24 trials, 1280x720):** DeepSeek V4.1 Flash `91.7%` (22/24) @ `761 ms` first action; Holo-3.1-0.8B MLX single-pass `83.3%` (20/24) @ `329 ms` p50 (`benchmarks/officialC-v4-24trials-seed42.json`).
+- **UX Safety Guard:** 4/4 sections pass — takeover halt `0.57 ms` p50 (0 post-barrier commits), double-Escape <=1 s hard cancel, `0` overlay pixels captured via `SCContentFilter`, Background AX `50/50` with `0 px` cursor movement (`benchmarks/ux-guard-v1.json`).
+
+## Key Documentation & Scripts
+- [README.md](README.md): Overview, benchmarks, quickstart, and MCP setup.
+- [SECURITY.md](SECURITY.md): Privacy model, "What leaves your Mac", redaction, InputLease, and MCP safety boundary.
+- [LICENSE](LICENSE): MIT License.
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): Capture, Metal perception, routing, and safety architecture.
+- [docs/BENCHMARK-RESULTS.md](docs/BENCHMARK-RESULTS.md): Full M6 benchmark tables, caveats, and artifacts.
+- [docs/MODEL-COMPARISON.md](docs/MODEL-COMPARISON.md): DeepSeek vs. local Holo grounding comparison.
+- [docs/CRITICAL-REVIEW.md](docs/CRITICAL-REVIEW.md): Honest limitations and measurement caveats.
+- [scripts/build-app.sh](scripts/build-app.sh): Build and bottom-up sign `Slipstream.app`.
+- [scripts/build-dmg.sh](scripts/build-dmg.sh): Build release `dist/Slipstream-<ver>-arm64.dmg` + `.sha256` (+ optional notarization).
+- [scripts/install.sh](scripts/install.sh): 1-line Apple Silicon macOS installer.

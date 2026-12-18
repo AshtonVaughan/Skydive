@@ -4,6 +4,27 @@ import Foundation
 import MachShared
 import Synchronization
 
+/// Explicit outcome of an Accessibility (AX) dispatch attempt.
+/// Pointer fallback is ONLY permitted for `.unsupported` errors (`actionUnsupported`,
+/// `attributeUnsupported`, `notImplemented`); `.ambiguous` errors must re-observe
+/// rather than blindly double-clicking.
+package enum AXDispatchOutcome: Sendable, Equatable {
+    case performed
+    case unsupported(AXError)
+    case ambiguous(AXError)
+
+    package static func classify(_ error: AXError) -> AXDispatchOutcome {
+        switch error {
+        case .success:
+            return .performed
+        case .actionUnsupported, .attributeUnsupported, .notImplemented:
+            return .unsupported(error)
+        default:
+            return .ambiguous(error)
+        }
+    }
+}
+
 /// One local routing pass against the immutable observation owned by the engine.
 struct GoalTurn {
     let observation: GoalObservation
@@ -196,12 +217,230 @@ extension GoalObservation {
         var recolorMs: Double?
         var screenshotPath: String?
         var userDeclined: Bool = false
+        var axOutcome: AXDispatchOutcome? = nil
+    }
+
+    private static let backgroundSkippedMessage = "Background mode skipped pointer action — target requires foreground click"
+
+    private func backgroundSkippedOutcome(axOutcome: AXDispatchOutcome? = nil) -> DispatchOutcome {
+        DispatchOutcome(
+            sent: false,
+            toolResult: ToolResult(
+                ok: false,
+                summary: Self.backgroundSkippedMessage,
+                data: nil,
+                groundedPoint: nil
+            ),
+            axOutcome: axOutcome
+        )
+    }
+
+    private func ambiguousAXOutcome(_ error: AXError) -> DispatchOutcome {
+        DispatchOutcome(
+            sent: true,
+            toolResult: ToolResult(
+                ok: true,
+                summary: "AX action returned ambiguous status (\(error.rawValue)); re-observing before any retry to prevent double-execution.",
+                data: nil,
+                groundedPoint: nil
+            ),
+            axOutcome: .ambiguous(error)
+        )
+    }
+
+    /// Classify `NativeInputController.pressAX` into an explicit `AXDispatchOutcome`.
+    /// Only `.unsupported` permits falling back to a guarded pointer click; `.ambiguous`
+    /// never double-clicks, and real guard blocks (`staleWindow`, `InputGuardBlocked`,
+    /// `InputRevoked`, `CancellationError`) propagate directly.
+    private func pressForegroundAX(_ element: AXUIElement, input: NativeInputController,
+                                   pid: pid_t, windowID: CGWindowID?) throws -> AXDispatchOutcome {
+        do {
+            if try input.pressAX(element, expectedPID: pid, expectedWindowID: windowID) {
+                return .performed
+            }
+            return .unsupported(.actionUnsupported)
+        } catch is InputRevoked {
+            throw InputRevoked()
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let blocked as InputGuardBlocked
+            where blocked.reason == "The native control did not confirm the action." {
+            return .ambiguous(.cannotComplete)
+        }
+    }
+
+    private func validatedBackgroundRole(_ element: AXUIElement, expectedPID: pid_t) -> String? {
+        var owner: pid_t = 0
+        let keys = [kAXRoleAttribute, kAXSubroleAttribute, kAXEnabledAttribute, kAXHiddenAttribute, "AXProtectedContent"]
+        guard AXUIElementGetPid(element, &owner) == .success, owner == expectedPID,
+              let fields = DesktopStateEngine.read(element, keys, timeout: 0.05),
+              let role = fields[0] as? String,
+              fields[2] as? Bool != false,
+              fields[3] as? Bool != true,
+              fields[4] as? Bool != true,
+              role != kAXSecureTextFieldSubrole,
+              fields[1] as? String != kAXSecureTextFieldSubrole else {
+            return nil
+        }
+        return role
+    }
+
+    /// Non-focus-stealing AXPress: never raises/activates windows or moves the pointer.
+    private func pressBackgroundAX(_ element: AXUIElement, expectedPID: pid_t) -> AXDispatchOutcome {
+        guard let role = validatedBackgroundRole(element, expectedPID: expectedPID),
+              DesktopStateEngine.roles.contains(role) || role == kAXMenuItemRole || role == kAXMenuBarItemRole else {
+            return .unsupported(.actionUnsupported)
+        }
+        var names: CFArray?
+        guard AXUIElementCopyActionNames(element, &names) == .success,
+              (names as? [String])?.contains(kAXPressAction) == true else {
+            return .unsupported(.actionUnsupported)
+        }
+        let err = AXUIElementPerformAction(element, kAXPressAction as CFString)
+        return AXDispatchOutcome.classify(err)
+    }
+
+    /// Non-focus-stealing AXSetAttributeValue for text/numeric controls.
+    private func setBackgroundAXValue(_ value: String, on element: AXUIElement, expectedPID: pid_t,
+                                      replace: Bool, expectedOldValue: String? = nil) throws -> AXDispatchOutcome {
+        guard let role = validatedBackgroundRole(element, expectedPID: expectedPID) else {
+            return .unsupported(.attributeUnsupported)
+        }
+        let key = kAXValueAttribute as CFString
+        var writable = DarwinBoolean(false)
+        guard AXUIElementIsAttributeSettable(element, key, &writable) == .success, writable.boolValue,
+              let fields = DesktopStateEngine.read(element, [kAXValueAttribute, kAXMinValueAttribute,
+                                                             kAXMaxValueAttribute], timeout: 0.05),
+              let old = fields[0] as? String ?? (fields[0] as? NSNumber)?.stringValue else {
+            return .unsupported(.attributeUnsupported)
+        }
+        guard let edit = try AXValueEdit.prepare(
+            value, role: role, old: old, replace: replace, expectedOldValue: expectedOldValue,
+            minimum: (fields[1] as? NSNumber)?.doubleValue,
+            maximum: (fields[2] as? NSNumber)?.doubleValue
+        ) else {
+            return .unsupported(.attributeUnsupported)
+        }
+        let outcome = AXDispatchOutcome.classify(AXUIElementSetAttributeValue(element, key, edit.payload))
+        guard outcome == .performed else { return outcome }
+        guard let receipt = DesktopStateEngine.read(element, [kAXValueAttribute], timeout: 0.05)?.first,
+              edit.matches(receipt) else {
+            return .unsupported(.attributeUnsupported)
+        }
+        return .performed
+    }
+
+    private func backgroundAXWindow(pid: pid_t) -> AXUIElement? {
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.05)
+        if let windows = DesktopStateEngine.read(app, [kAXWindowsAttribute], timeout: 0.05)?.first as? [AXUIElement] {
+            for win in windows {
+                if let fields = DesktopStateEngine.read(win, [kAXPositionAttribute, kAXSizeAttribute], timeout: 0.03),
+                   let winFrame = DesktopStateEngine.frame(fields),
+                   abs(winFrame.minX - context.frame.minX) < 4,
+                   abs(winFrame.minY - context.frame.minY) < 4,
+                   abs(winFrame.width - context.frame.width) < 4,
+                   abs(winFrame.height - context.frame.height) < 4 {
+                    return win
+                }
+            }
+            if let first = windows.first { return first }
+        }
+        if let ref = DesktopStateEngine.read(app, [kAXMainWindowAttribute], timeout: 0.05)?.first,
+           CFGetTypeID(ref) == AXUIElementGetTypeID() {
+            return (ref as! AXUIElement)
+        }
+        return nil
+    }
+
+    /// Non-focus-stealing AXScroll via AXScrollArea / AXVerticalScrollBar value or page actions.
+    private func scrollBackgroundAX(by dy: Int, at point: CGPoint?, expectedPID: pid_t) -> AXDispatchOutcome {
+        func findScrollArea(from start: AXUIElement) -> AXUIElement? {
+            var cursor: AXUIElement? = start
+            for _ in 0..<10 {
+                guard let cur = cursor,
+                      let fields = DesktopStateEngine.read(cur, [kAXRoleAttribute, kAXParentAttribute], timeout: 0.03)
+                else { break }
+                if fields[0] as? String == kAXScrollAreaRole { return cur }
+                if CFGetTypeID(fields[1]) == AXUIElementGetTypeID() {
+                    cursor = (fields[1] as! AXUIElement)
+                } else {
+                    break
+                }
+            }
+            return nil
+        }
+
+        var scrollArea: AXUIElement?
+        if let point {
+            if let candidate = snapshot.elements.first(where: { !$0.menu && $0.frame.contains(point) }),
+               let entry = backgroundElement(candidate.id) {
+                scrollArea = findScrollArea(from: entry.handle)
+            }
+        }
+        if scrollArea == nil, let focus = focusedNode {
+            scrollArea = findScrollArea(from: focus.handle)
+        }
+        if scrollArea == nil, let win = backgroundAXWindow(pid: expectedPID) {
+            let start = MachClock.nowNanos()
+            var queue = [win]
+            var seen = Set<AXUIElement>()
+            var idx = 0
+            while idx < queue.count, MachClock.elapsedMs(since: start) < 35 {
+                let ref = queue[idx]
+                idx += 1
+                guard seen.insert(ref).inserted,
+                      let fields = DesktopStateEngine.read(ref, [kAXRoleAttribute, kAXVisibleChildrenAttribute, kAXChildrenAttribute], timeout: 0.02)
+                else { continue }
+                if fields[0] as? String == kAXScrollAreaRole {
+                    scrollArea = ref
+                    break
+                }
+                if queue.count < 256 {
+                    let children = (fields[1] as? [AXUIElement]).flatMap { $0.isEmpty ? nil : $0 }
+                        ?? (fields[2] as? [AXUIElement]) ?? []
+                    if !children.isEmpty { queue.append(contentsOf: children.prefix(256 - queue.count)) }
+                }
+            }
+        }
+        guard let area = scrollArea else { return .unsupported(.actionUnsupported) }
+        if let barRef = DesktopStateEngine.read(area, [kAXVerticalScrollBarAttribute], timeout: 0.04)?.first,
+           CFGetTypeID(barRef) == AXUIElementGetTypeID() {
+            let bar = barRef as! AXUIElement
+            let key = kAXValueAttribute as CFString
+            var writable = DarwinBoolean(false)
+            if AXUIElementIsAttributeSettable(bar, key, &writable) == .success, writable.boolValue,
+               let rawVal = DesktopStateEngine.read(bar, [kAXValueAttribute], timeout: 0.04)?.first as? NSNumber {
+                // Positive `dy` scrolls up (toward 0.0); negative `dy` scrolls down (toward 1.0).
+                let current = rawVal.doubleValue
+                let delta = -Double(dy) / 1000.0
+                let next = max(0.0, min(1.0, current + delta))
+                let err = AXUIElementSetAttributeValue(bar, key, NSNumber(value: next))
+                return AXDispatchOutcome.classify(err)
+            }
+            var barActions: CFArray?
+            if AXUIElementCopyActionNames(bar, &barActions) == .success, let names = barActions as? [String] {
+                let actionName = dy > 0 ? kAXDecrementAction : kAXIncrementAction
+                if names.contains(actionName) {
+                    return AXDispatchOutcome.classify(AXUIElementPerformAction(bar, actionName as CFString))
+                }
+            }
+        }
+        var areaActions: CFArray?
+        if AXUIElementCopyActionNames(area, &areaActions) == .success, let names = areaActions as? [String] {
+            let preferred = dy > 0 ? ["AXScrollUpByPage", kAXDecrementAction] : ["AXScrollDownByPage", kAXIncrementAction]
+            if let match = preferred.first(where: names.contains) {
+                return AXDispatchOutcome.classify(AXUIElementPerformAction(area, match as CFString))
+            }
+        }
+        return .unsupported(.actionUnsupported)
     }
 
     func dispatch(_ action: DesktopAction, input: NativeInputController, answer: String? = nil,
                   overlay: SkydiveOverlayEngine? = nil, session: ConversationSession? = nil,
                   memoryStore: MemoryStore? = nil, holoMode: GroundingMode = .defaultMode,
                   allowReadTools: Bool = true,
+                  backgroundOnly: Bool = false,
                   approveCommand: (@MainActor @Sendable (String) async -> Bool)? = nil) async throws -> DispatchOutcome {
         try Task.checkCancellation()
         guard !input.aborted else { throw DesktopStateEngine.Failure.staleWindow }
@@ -211,14 +450,14 @@ extension GoalObservation {
             default: return false
             }
         }()
-        if !isSemanticReflex {
+        if !isSemanticReflex && !backgroundOnly {
             guard try DesktopStateEngine.frontmostOrDesktop() == context else {
                 throw DesktopStateEngine.Failure.staleWindow
             }
         }
         let pid = context.appPID, id = context.windowID, frame = context.frame
         let window: CGWindowID? = id == 0 ? nil : id
-        if let p = action.primaryPoint, !unchanged(at: p) { throw DesktopStateEngine.Failure.staleWindow }
+        if !backgroundOnly, let p = action.primaryPoint, !unchanged(at: p) { throw DesktopStateEngine.Failure.staleWindow }
         func ok(_ sent: Bool) -> DispatchOutcome { DispatchOutcome(sent: sent) }
         let declined = Mutex(false)
         let trackedApproval: (@MainActor @Sendable (String) async -> Bool)? = approveCommand.map { handler in
@@ -246,28 +485,57 @@ extension GoalObservation {
                     )
                 )
             }
+            if backgroundOnly {
+                if target.menu {
+                    guard let menuHandle = backgroundMenuItem(key) else {
+                        return backgroundSkippedOutcome()
+                    }
+                    switch pressBackgroundAX(menuHandle, expectedPID: pid) {
+                    case .performed: return DispatchOutcome(sent: true, axOutcome: .performed)
+                    case let .ambiguous(err): return ambiguousAXOutcome(err)
+                    case let .unsupported(err): return backgroundSkippedOutcome(axOutcome: .unsupported(err))
+                    }
+                } else {
+                    guard let live = backgroundElement(key) else {
+                        return backgroundSkippedOutcome()
+                    }
+                    switch pressBackgroundAX(live.handle, expectedPID: pid) {
+                    case .performed: return DispatchOutcome(sent: true, axOutcome: .performed)
+                    case let .ambiguous(err): return ambiguousAXOutcome(err)
+                    case let .unsupported(err): return backgroundSkippedOutcome(axOutcome: .unsupported(err))
+                    }
+                }
+            }
             if target.menu {
                 try input.pressMenuItem(verifiedMenuItem(key), expectedPID: pid, expectedWindowID: window)
             } else {
                 let live = try verifiedElement(key)
                 let item = live.item
                 guard id != 0, frame.contains(item.activationPoint) else { throw DesktopStateEngine.Failure.staleWindow }
-                do {
-                    if try input.pressAX(live.handle, expectedPID: pid, expectedWindowID: id) { return ok(true) }
-                } catch is InputRevoked {
-                    throw InputRevoked()
-                } catch is CancellationError {
-                    throw CancellationError()
-                } catch {
-                    // Unsupported or unconfirmed AXPress falls back to guarded pointer click below.
+                let axOutcome = try pressForegroundAX(live.handle, input: input, pid: pid, windowID: id)
+                switch axOutcome {
+                case .performed:
+                    return DispatchOutcome(sent: true, axOutcome: .performed)
+                case let .ambiguous(err):
+                    return ambiguousAXOutcome(err)
+                case .unsupported:
+                    guard !input.aborted else { throw CancellationError() }
+                    return ok(try input.click(at: item.activationPoint, newCommand: true, expectedPID: pid,
+                                              expectedWindowID: id, expectedWindowFrame: frame,
+                                              targetLabel: item.role == "AXButton" ? String(item.text.prefix(48)) : nil))
                 }
-                guard !input.aborted else { throw CancellationError() }
-                return ok(try input.click(at: item.activationPoint, newCommand: true, expectedPID: pid,
-                                          expectedWindowID: id, expectedWindowFrame: frame,
-                                          targetLabel: item.role == "AXButton" ? String(item.text.prefix(48)) : nil))
             }
         case let .ask(key, _):
             guard let answer else { return ok(false) }
+            if backgroundOnly {
+                guard let live = backgroundElement(key) else { return backgroundSkippedOutcome() }
+                switch try setBackgroundAXValue(answer, on: live.handle, expectedPID: pid,
+                                                replace: true, expectedOldValue: live.value) {
+                case .performed: return DispatchOutcome(sent: true, axOutcome: .performed)
+                case let .ambiguous(err): return ambiguousAXOutcome(err)
+                case let .unsupported(err): return backgroundSkippedOutcome(axOutcome: .unsupported(err))
+                }
+            }
             let live = try verifiedElement(key)
             if try input.setAXValue(answer, on: live.handle, expectedPID: pid, expectedWindowID: id,
                                     replace: true, expectedOldValue: live.value) { return ok(true) }
@@ -290,26 +558,53 @@ extension GoalObservation {
             let point = CGPoint(x: x, y: y)
             let candidates = snapshot.elements.filter { !$0.menu && $0.frame.contains(point) &&
                 ["AXButton", "AXCheckBox", "AXRadioButton", "AXLink", "AXSwitch"].contains($0.role) }
+            if backgroundOnly {
+                if candidates.count == 1, let candidate = candidates.first,
+                   let entry = backgroundElement(candidate.id) {
+                    switch pressBackgroundAX(entry.handle, expectedPID: pid) {
+                    case .performed: return DispatchOutcome(sent: true, axOutcome: .performed)
+                    case let .ambiguous(err): return ambiguousAXOutcome(err)
+                    case let .unsupported(err): return backgroundSkippedOutcome(axOutcome: .unsupported(err))
+                    }
+                }
+                return backgroundSkippedOutcome()
+            }
             if candidates.count == 1, let candidate = candidates.first {
                 let entry = try verifiedElement(candidate.id)
-                if try input.pressAX(entry.handle, expectedPID: pid, expectedWindowID: id) { return ok(true) }
-                _ = try verifiedElement(candidate.id)
+                switch try pressForegroundAX(entry.handle, input: input, pid: pid, windowID: id) {
+                case .performed: return DispatchOutcome(sent: true, axOutcome: .performed)
+                case let .ambiguous(err): return ambiguousAXOutcome(err)
+                case .unsupported: _ = try verifiedElement(candidate.id)
+                }
             }
             guard unchanged(at: point) else { throw DesktopStateEngine.Failure.staleWindow }
             return ok(try input.click(at: point, newCommand: true, expectedPID: pid,
                                       expectedWindowID: id, expectedWindowFrame: frame))
         case let .doubleClick(x, y):
+            if backgroundOnly { return backgroundSkippedOutcome() }
             return ok(try input.doubleClick(at: CGPoint(x: x, y: y), expectedPID: pid, expectedWindowID: id,
                                             expectedWindowFrame: frame))
         case let .rightClick(x, y):
+            if backgroundOnly { return backgroundSkippedOutcome() }
             return ok(try input.rightClick(at: CGPoint(x: x, y: y), expectedPID: pid, expectedWindowID: id,
                                            expectedWindowFrame: frame))
         case let .drag(x, y, u, v):
+            if backgroundOnly { return backgroundSkippedOutcome() }
             let end = CGPoint(x: u, y: v)
             guard unchanged(at: end) else { throw DesktopStateEngine.Failure.staleWindow }
             return ok(try await input.drag(from: CGPoint(x: x, y: y), to: end, expectedPID: pid,
                                            expectedWindowID: id, expectedWindowFrame: frame))
         case .type(let text):
+            if backgroundOnly {
+                guard !snapshot.secureFocus, let handle = focusHandle else {
+                    return backgroundSkippedOutcome()
+                }
+                switch try setBackgroundAXValue(text, on: handle, expectedPID: pid, replace: false) {
+                case .performed: return DispatchOutcome(sent: true, axOutcome: .performed)
+                case let .ambiguous(err): return ambiguousAXOutcome(err)
+                case let .unsupported(err): return backgroundSkippedOutcome(axOutcome: .unsupported(err))
+                }
+            }
             if context.appBundleId.caseInsensitiveCompare("com.apple.finder") == .orderedSame ||
                 context.appName.caseInsensitiveCompare("Finder") == .orderedSame {
                 let editableFinderRoles: Set<String> = [
@@ -354,16 +649,32 @@ extension GoalObservation {
             try verifyFocus()
             try input.typeText(text, expectedPID: pid, expectedWindowID: window)
         case .shortcut(let chord):
+            if backgroundOnly { return backgroundSkippedOutcome() }
             try verifyFocus()
             try input.shortcut(chord, expectedPID: pid, expectedWindowID: window)
         case .scroll(let dy):
+            if backgroundOnly {
+                switch scrollBackgroundAX(by: dy, at: nil, expectedPID: pid) {
+                case .performed: return DispatchOutcome(sent: true, axOutcome: .performed)
+                case let .ambiguous(err): return ambiguousAXOutcome(err)
+                case let .unsupported(err): return backgroundSkippedOutcome(axOutcome: .unsupported(err))
+                }
+            }
             guard id != 0 else { throw DesktopStateEngine.Failure.staleWindow }
             try input.scroll(by: dy, at: CGPoint(x: frame.midX, y: frame.midY),
                              expectedPID: pid, expectedWindowID: id, expectedWindowFrame: frame)
         case let .scrollAt(x, y, dy):
+            if backgroundOnly {
+                switch scrollBackgroundAX(by: dy, at: CGPoint(x: x, y: y), expectedPID: pid) {
+                case .performed: return DispatchOutcome(sent: true, axOutcome: .performed)
+                case let .ambiguous(err): return ambiguousAXOutcome(err)
+                case let .unsupported(err): return backgroundSkippedOutcome(axOutcome: .unsupported(err))
+                }
+            }
             try input.scroll(by: dy, at: CGPoint(x: x, y: y), expectedPID: pid,
                              expectedWindowID: id, expectedWindowFrame: frame)
         case .open(let name):
+            if backgroundOnly { return backgroundSkippedOutcome() }
             try await input.openApplication(named: name, expectedPID: pid, expectedWindowID: window)
         case .wait(let ms):
             try await Task.sleep(for: .milliseconds(min(2_000, max(0, ms))))
@@ -414,6 +725,7 @@ extension GoalObservation {
                 session?.setActiveOverlays([])
             }
         case let .tile(app, layoutName):
+            if backgroundOnly { return backgroundSkippedOutcome() }
             let appFilter = app.caseInsensitiveCompare("current") == .orderedSame || app == "." ? nil : app
             if layoutName.lowercased() == "grid" {
                 _ = try await MainActor.run { try WindowManager.tileGrid(appName: appFilter) }
@@ -428,9 +740,11 @@ extension GoalObservation {
             session?.setNote(noteKey, value: url.path)
             return DispatchOutcome(sent: true, screenshotPath: url.path)
         case .pasteClipboard:
+            if backgroundOnly { return backgroundSkippedOutcome() }
             try verifyFocus()
             try input.shortcut("CMD+V", expectedPID: pid, expectedWindowID: window)
         case .undo:
+            if backgroundOnly { return backgroundSkippedOutcome() }
             try verifyFocus()
             try input.shortcut("CMD+Z", expectedPID: pid, expectedWindowID: window)
         case let .hybrid(command):
@@ -466,9 +780,11 @@ extension GoalObservation {
                 )
                 return DispatchOutcome(sent: result.ok, toolResult: result)
             case let .focusWindow(app, title):
+                if backgroundOnly { return backgroundSkippedOutcome() }
                 let result = await MainActor.run { HybridToolkit.focusWindow(app: app, title: title) }
                 return DispatchOutcome(sent: result.ok, toolResult: result)
             case let .openURL(url):
+                if backgroundOnly { return backgroundSkippedOutcome() }
                 let result = await MainActor.run { HybridToolkit.openURL(url) }
                 return DispatchOutcome(sent: result.ok, toolResult: result)
             case .listTabs:
@@ -594,6 +910,18 @@ extension GoalObservation {
                 )
                 return toolOutcome(result)
             case let .clickLabel(label):
+                if backgroundOnly {
+                    if let matched = DesktopStateEngine.match(label, among: controls),
+                       let item = snapshot.elements.first(where: { !$0.menu && $0.frame == matched.frame && $0.role == matched.role }),
+                       let live = backgroundElement(item.id) {
+                        switch pressBackgroundAX(live.handle, expectedPID: pid) {
+                        case .performed: return DispatchOutcome(sent: true, axOutcome: .performed)
+                        case let .ambiguous(err): return ambiguousAXOutcome(err)
+                        case let .unsupported(err): return backgroundSkippedOutcome(axOutcome: .unsupported(err))
+                        }
+                    }
+                    return backgroundSkippedOutcome()
+                }
                 let lease = input.lease()
                 let liveContext = (try? DesktopStateEngine.frontmostOrDesktop()) ?? context
                 let result = try await LocalReflexExecutor.clickLabel(
@@ -602,6 +930,19 @@ extension GoalObservation {
                 )
                 return DispatchOutcome(sent: result.ok, toolResult: result)
             case let .fillLabel(label, text):
+                if backgroundOnly {
+                    if let matched = DesktopStateEngine.match(label, among: controls),
+                       let item = snapshot.elements.first(where: { !$0.menu && $0.frame == matched.frame && $0.role == matched.role }),
+                       let live = backgroundElement(item.id) {
+                        switch try setBackgroundAXValue(text, on: live.handle, expectedPID: pid,
+                                                        replace: true, expectedOldValue: live.value) {
+                        case .performed: return DispatchOutcome(sent: true, axOutcome: .performed)
+                        case let .ambiguous(err): return ambiguousAXOutcome(err)
+                        case let .unsupported(err): return backgroundSkippedOutcome(axOutcome: .unsupported(err))
+                        }
+                    }
+                    return backgroundSkippedOutcome()
+                }
                 let lease = input.lease()
                 let liveContext = (try? DesktopStateEngine.frontmostOrDesktop()) ?? context
                 let result = try await LocalReflexExecutor.fillLabel(
@@ -610,6 +951,7 @@ extension GoalObservation {
                 )
                 return DispatchOutcome(sent: result.ok, toolResult: result)
             case let .selectLabel(label, option):
+                if backgroundOnly { return backgroundSkippedOutcome() }
                 let lease = input.lease()
                 let liveContext = (try? DesktopStateEngine.frontmostOrDesktop()) ?? context
                 let result = try await LocalReflexExecutor.selectLabel(

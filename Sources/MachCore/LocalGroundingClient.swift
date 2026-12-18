@@ -12,6 +12,11 @@ public enum GroundingMode: String, Sendable, CaseIterable, Codable {
     public static let defaultMode: GroundingMode = .single
 }
 
+public enum GroundingCoordSpace: String, Sendable, Codable, Equatable {
+    case px
+    case norm1000 = "norm_1000"
+}
+
 public struct GroundingResult: Sendable {
     /// Top-left pixel coordinates in the original texture, including any surface padding.
     public let pixelPoint: CGPoint
@@ -52,10 +57,6 @@ public struct LocalGroundingClient: Sendable {
         config.connectionProxyDictionary = [:]
         return URLSession(configuration: config, delegate: GroundingDelegate(), delegateQueue: nil)
     }()
-
-    private static let context: CIContext? = MTLCreateSystemDefaultDevice().map {
-        CIContext(mtlDevice: $0, options: [.cacheIntermediates: false])
-    }
 
     private let baseURL: String
     private let localOnly: Bool
@@ -128,7 +129,8 @@ public struct LocalGroundingClient: Sendable {
     }
 
     public func ground(prompt: String, frame: CapturedFrame, maxSide: Int = Self.defaultMaxSide,
-                       mode: GroundingMode = .defaultMode) async throws -> GroundingResult {
+                       mode: GroundingMode = .defaultMode,
+                       redactionPixelRects: [CGRect] = []) async throws -> GroundingResult {
         // A resized window can have a fractional inset. Use only whole content
         // pixels so the JPEG and the server's integer dimensions stay aligned.
         let rect = frame.contentPixels
@@ -138,14 +140,17 @@ public struct LocalGroundingClient: Sendable {
         guard content.size.width > 0, content.size.height > 0 else {
             throw GroundingError("The captured content is too small to ground.")
         }
-        return try await ground(prompt: prompt, buffer: frame.pixelBuffer, content: content, maxSide: maxSide, mode: mode)
+        return try await ground(prompt: prompt, buffer: frame.pixelBuffer, content: content,
+                                maxSide: maxSide, mode: mode, redactionPixelRects: redactionPixelRects)
     }
 
     public func ground(prompt: String, pixelBuffer: CVPixelBuffer, maxSide: Int = Self.defaultMaxSide,
-                       mode: GroundingMode = .defaultMode) async throws -> GroundingResult {
+                       mode: GroundingMode = .defaultMode,
+                       redactionPixelRects: [CGRect] = []) async throws -> GroundingResult {
         let bounds = CGRect(x: 0, y: 0, width: CVPixelBufferGetWidth(pixelBuffer),
                             height: CVPixelBufferGetHeight(pixelBuffer))
-        return try await ground(prompt: prompt, buffer: pixelBuffer, content: bounds, maxSide: maxSide, mode: mode)
+        return try await ground(prompt: prompt, buffer: pixelBuffer, content: bounds,
+                                maxSide: maxSide, mode: mode, redactionPixelRects: redactionPixelRects)
     }
 
     private struct Query: Encodable {
@@ -158,6 +163,7 @@ public struct LocalGroundingClient: Sendable {
 
     private struct Reply: Decodable {
         let ok: Bool
+        let coordSpace: String?
         let x, y: Int?
         let normX, normY: Double?
         let totalMs, ttftMs: Double
@@ -169,7 +175,8 @@ public struct LocalGroundingClient: Sendable {
     }
 
     package func groundingRequest(prompt: String, buffer: CVPixelBuffer, content: CGRect,
-                                  maxSide: Int = Self.defaultMaxSide, mode: GroundingMode = .defaultMode) throws -> URLRequest {
+                                  maxSide: Int = Self.defaultMaxSide, mode: GroundingMode = .defaultMode,
+                                  redactionPixelRects: [CGRect] = []) throws -> URLRequest {
         var req = try request("ground")
         guard maxSide > 0, !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw GroundingError("Grounding needs a prompt and positive image size.")
@@ -180,7 +187,8 @@ public struct LocalGroundingClient: Sendable {
         }
         // Only a single pass can downscale before upload. Foveated inference
         // needs every native pixel for the server's second, cropped pass.
-        let jpeg = try Self.encode(buffer, content: content, maxSide: mode == .single ? maxSide : nil)
+        let jpeg = try Self.encode(buffer, content: content, maxSide: mode == .single ? maxSide : nil,
+                                   redactionPixelRects: redactionPixelRects)
         // The server interprets width and height as the original coordinate
         // space. Its x and y have already been mapped back from inference size.
         let query = Query(prompt: prompt, imageB64: jpeg, width: width, height: height, maxSide: maxSide, mode: mode,
@@ -195,10 +203,12 @@ public struct LocalGroundingClient: Sendable {
     }
 
     private func ground(prompt: String, buffer: CVPixelBuffer, content: CGRect,
-                        maxSide: Int, mode: GroundingMode) async throws -> GroundingResult {
+                        maxSide: Int, mode: GroundingMode,
+                        redactionPixelRects: [CGRect] = []) async throws -> GroundingResult {
         let start = MachClock.nowNanos()
         try Task.checkCancellation()
-        let req = try groundingRequest(prompt: prompt, buffer: buffer, content: content, maxSide: maxSide, mode: mode)
+        let req = try groundingRequest(prompt: prompt, buffer: buffer, content: content,
+                                       maxSide: maxSide, mode: mode, redactionPixelRects: redactionPixelRects)
         let data = try await send(req)
         return try Self.resolve(data, content: content, mode: mode, start: start)
     }
@@ -212,12 +222,38 @@ public struct LocalGroundingClient: Sendable {
         guard reply.mode == mode.rawValue || fallback else {
             throw GroundingError("Holo did not use the requested grounding mode.")
         }
-        guard reply.ok, let x = reply.x, let y = reply.y,
+        let coordSpace: GroundingCoordSpace
+        if let rawSpace = reply.coordSpace {
+            guard let parsed = GroundingCoordSpace(rawValue: rawSpace) else {
+                throw GroundingError("Holo returned an unsupported coordinate space.")
+            }
+            coordSpace = parsed
+        } else {
+            // Safe fallback for older holo_server.py instances that omit coord_space.
+            coordSpace = .px
+        }
+        guard reply.ok, let rawX = reply.x, let rawY = reply.y,
               let width = Int(exactly: content.width), let height = Int(exactly: content.height),
-              x >= 0, x < width, y >= 0, y < height,
+              width > 0, height > 0,
               [reply.totalMs, reply.ttftMs, reply.coarseMs, reply.fineMs].compactMap({ $0 }).allSatisfy({ $0 >= 0 }),
               [reply.normX, reply.normY].compactMap({ $0 }).allSatisfy({ (0...1).contains($0) }) else {
             throw GroundingError("Holo did not return a valid point in the captured content.")
+        }
+        let x: Int
+        let y: Int
+        switch coordSpace {
+        case .px:
+            guard rawX >= 0, rawX < width, rawY >= 0, rawY < height else {
+                throw GroundingError("Holo did not return a valid point in the captured content.")
+            }
+            x = rawX
+            y = rawY
+        case .norm1000:
+            guard (0...1000).contains(rawX), (0...1000).contains(rawY) else {
+                throw GroundingError("Holo did not return a valid norm_1000 coordinate.")
+            }
+            x = max(0, min(width - 1, Int((Double(rawX) / 1000.0 * Double(width)).rounded())))
+            y = max(0, min(height - 1, Int((Double(rawY) / 1000.0 * Double(height)).rounded())))
         }
         if let crop = reply.cropRect {
             // Coordinates already include the server's crop offset. Add
@@ -234,31 +270,18 @@ public struct LocalGroundingClient: Sendable {
                                coarseMs: reply.coarseMs, fineMs: reply.fineMs, model: reply.model ?? "Holo", raw: reply.raw)
     }
 
-    private static func encode(_ buffer: CVPixelBuffer, content: CGRect, maxSide: Int?) throws -> Data {
-        let source = CIImage(cvPixelBuffer: buffer)
-        guard !content.isEmpty, source.extent.contains(content), let context,
-              let space = CGColorSpace(name: CGColorSpace.sRGB) else {
-            throw GroundingError("No valid capture or Metal image context for Holo.")
-        }
-        // The frame uses a top-left origin. Core Image's origin is bottom-left.
-        let crop = CGRect(x: content.minX, y: source.extent.maxY - content.maxY,
-                          width: content.width, height: content.height)
-        var image = source.cropped(to: crop).transformed(
-            by: CGAffineTransform(translationX: -crop.minX, y: -crop.minY)
-        )
-        if let maxSide, CGFloat(maxSide) < max(content.width, content.height) {
-            let scale = CGFloat(maxSide) / max(content.width, content.height)
-            let width = max(1, (content.width * scale).rounded())
-            let height = max(1, (content.height * scale).rounded())
-            let yScale = height / content.height
-            image = image.clampedToExtent().applyingFilter("CILanczosScaleTransform", parameters: [
-                kCIInputScaleKey: yScale, kCIInputAspectRatioKey: width / content.width / yScale
-            ]).cropped(to: CGRect(x: 0, y: 0, width: width, height: height))
-        }
-        let quality = CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String)
-        guard let jpeg = context.jpegRepresentation(of: image, colorSpace: space, options: [quality: 0.82]) else {
+    private static func encode(_ buffer: CVPixelBuffer, content: CGRect, maxSide: Int?,
+                               redactionPixelRects: [CGRect] = []) throws -> Data {
+        do {
+            return try ObservationImage.encodedMaskedJPEG(
+                buffer,
+                bounds: content,
+                redactionPixelRects: redactionPixelRects,
+                maxDimension: maxSide.map(CGFloat.init),
+                quality: 0.82
+            )
+        } catch {
             throw GroundingError("Failed to encode the Holo JPEG.")
         }
-        return jpeg
     }
 }

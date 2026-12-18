@@ -25,14 +25,40 @@ package enum DeepSeekKeychain {
         return item
     }
 
+    /// Keychain account name for a given model provider, preserving the legacy
+    /// `DEEPSEEK_API_KEY` and `OPENROUTER_API_KEY` accounts seamlessly.
+    package static func account(for provider: ModelProviderID) -> String {
+        switch provider {
+        case .deepseek: return account
+        case .openrouter: return "OPENROUTER_API_KEY"
+        case .openai: return "OPENAI_API_KEY"
+        case .anthropic: return "ANTHROPIC_API_KEY"
+        case .ollama: return "OLLAMA_API_KEY"
+        case .custom: return "CUSTOM_API_KEY"
+        }
+    }
+
     /// Verify that the stored key is actually readable by this process, without
     /// returning the secret to the UI.
     package static func isConfigured() -> Bool {
-        read(account: account) != nil
+        isConfigured(provider: .deepseek)
+    }
+
+    package static func isConfigured(provider: ModelProviderID) -> Bool {
+        load(provider: provider) != nil
     }
 
     package static func hasUnreadableEntry() -> Bool {
-        lookup(account, returning: kSecReturnAttributes) != nil && read(account: account) == nil
+        hasUnreadableEntry(provider: .deepseek)
+    }
+
+    package static func hasUnreadableEntry(provider: ModelProviderID) -> Bool {
+        let target = account(for: provider)
+        return lookup(target, returning: kSecReturnAttributes) != nil && read(account: target) == nil
+    }
+
+    package static func load(provider: ModelProviderID) -> String? {
+        read(account: account(for: provider))
     }
 
     static func read(account: String) -> String? {
@@ -52,8 +78,13 @@ package enum DeepSeekKeychain {
     /// Only a user-initiated save can request authorization to change a key.
     /// Update the existing entry in place so a failed save leaves it intact.
     package static func save(_ key: String) throws {
+        try save(key, provider: .deepseek)
+    }
+
+    package static func save(_ key: String, provider: ModelProviderID) throws {
+        let target = account(for: provider)
         guard let token = sanitized(key) else { throw SaveError.invalidValue }
-        let query = match(account)
+        let query = match(target)
         let data = Data(token.utf8)
         var attributes = query
         attributes[kSecValueData] = data
@@ -66,7 +97,16 @@ package enum DeepSeekKeychain {
             }
         }
         guard status == errSecSuccess else { throw SaveError.failure(status) }
-        cache.withLock { $0[account] = token }
+        cache.withLock { $0[target] = token }
+    }
+
+    package static func delete(provider: ModelProviderID) throws {
+        let target = account(for: provider)
+        let status = SecItemDelete(match(target) as CFDictionary)
+        guard status == errSecSuccess || status == errSecItemNotFound else {
+            throw SaveError.failure(status)
+        }
+        cache.withLock { _ = $0.removeValue(forKey: target) }
     }
 
     private enum SaveError: LocalizedError {

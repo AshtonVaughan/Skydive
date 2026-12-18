@@ -88,6 +88,9 @@ SPEECH-E OPTIONS
   --repeats <n>            passes over the 6 canonical commands (default 3)
   --voice <name>           /usr/bin/say voice (default Samantha)
   --rate <wpm>             say rate (default 180)
+  --production-path        run production adaptive-endpointing replay (alias: --replay-endpoint)
+  --replay-endpoint        alias for --production-path
+  --audio-dir <dir>        load recorded audio files (<id>.wav|aiff|aif|caf|m4a) instead of /usr/bin/say
   --no-wrapper             run in-process (only safe once Speech access is already granted)
   --run-tag <measured|hypothesis>  --push-dashboard  --out <path> (default benchmarks/benchE-<ts>.json)
   Speech access needs an app bundle: speech-e re-launches itself inside a generated, ad-hoc
@@ -323,6 +326,13 @@ func parseSpeech(_ args: [String]) -> SpeechOptions {
         case "--voice": o.voice = c.value(for: a); pass += [a, o.voice]
         case "--rate": o.rate = c.int(for: a, min: 60); pass += [a, "\(o.rate)"]
         case "--no-wrapper": o.noWrapper = true
+        case "--production-path", "--replay-endpoint":
+            o.productionPath = true
+            pass.append("--production-path")
+        case "--audio-dir":
+            let v = c.value(for: a)
+            o.audioDir = v
+            pass += [a, URL(fileURLWithPath: v).path]   // absolute: the wrapper starts in another cwd
         case "--cwd": o.cwd = c.value(for: a)
         case "--status-file": o.statusFile = c.value(for: a)
         case "--run-tag":

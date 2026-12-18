@@ -36,9 +36,13 @@ struct LaunchRequest {
 }
 
 private let usage = """
-mach-agent                 Open the Skydive capsule
+Slipstream (mach-agent) — Native macOS local-first desktop steering & MCP server
+
+mach-agent                 Open the Slipstream capsule
 mach-agent --help          List commands
 mach-agent check-perms
+mach-agent doctor [--json] [--live-check]
+mach-agent mcp [--print-config [claude|codex|cursor|gemini|all]]
 mach-agent overlay-demo [--duration 5]
 mach-agent cursor-demo [--duration <seconds>]
 mach-agent hud [--holo-mode single|foveated] [--push-dashboard] [--push-pipeline]
@@ -62,6 +66,11 @@ mach-agent voice [--execute] [--local-only] [--duration <seconds>] [--push-dashb
                  [--audio-file <path> [--chunk-ms 20]] [--locale en-US]
 mach-agent self-test
 
+mcp runs Slipstream's native Swift MCP JSON-RPC 2.0 server over stdio (stdout strictly clean).
+Use --print-config [claude|codex|cursor|gemini|all] to print copy-paste client configs.
+doctor checks Apple Silicon/Metal readiness, macOS TCC permissions, live AX/ScreenCaptureKit,
+optional local Holo helper, Keychain/BYOK credential readiness (secrets never printed), and
+synthetic coordinate/parser self-checks. Pass --json or --live-check as needed.
 react posts live clicks on the main display unless scoped to a window or run with --dry-run.
 Defaults are 30 seconds, 120 fps, 80 ms for same-place reacquisition and no header mask.
 --roi-inset-top is an alias for --header-mask-px. Physical input pauses live actions.
@@ -70,10 +79,10 @@ route, voice and complete-goal preview one action until --execute is supplied.
 complete-goal re-observes the frontmost window after each action. Use "then" between
 explicit steps. --window-title requires a matching focused window and pins that window.
 Goal planning in complete-goal and HUD sessions may send the objective, notes, visible
-text, app names and a window image (main display for a windowless app) to the cloud, even
-during preview. Use --local-only to keep inference on this Mac. Complex tasks and recovery
-enable thinking on deepseek-flash by default. --no-thinking-escalation disables automatic
-escalation. --thinking forces thinking. The model is always Flash.
+text, app names and a window image (main display for a windowless app) to your configured
+provider, even during preview. Use --local-only to keep inference on this Mac. Complex tasks
+and recovery enable thinking on deepseek-flash by default. --no-thinking-escalation disables
+automatic escalation. --thinking forces thinking. The default model is deepseek-flash.
 --json-report replaces the named file with the latest trace including UI text and notes.
 Holo defaults to single mode with a 1280 px maximum side. Foveated mode is experimental.
 cursor-demo shows four simulated clicks over four seconds without sending any input.
@@ -83,8 +92,8 @@ For semantic commands --push-dashboard logs only. --push-pipeline also writes st
 assist always previews. Repeat --prompt to reuse a session and its tracked controls.
 route, assist and voice keep experience in memory by default. --persist-experience
 writes verified click records, prompts and titles to ~/.cache/project-mach/experience.json.
-The capsule starts in Collaborate and remembers your mode. Teach only guides.
-Observe watches locally. Control, Collaborate and Execute may act. Cmd+, opens Settings.
+The Slipstream capsule starts in Collaborate and remembers your mode. Teach only guides.
+Observe watches locally. Control, Collaborate, Execute and Background may act. Cmd+, opens Settings.
 Control+Space toggles the HUD. Control+Option+D toggles voice. Stop or hiding the HUD cancels the task.
 Choose a mode, model speed and cursor speed in the menu bar. Live goals yield for 1500 ms
 of physical idle by default. Say or type "continue" to request an earlier target check.
@@ -95,7 +104,7 @@ the prompt only unless --share-screen (or --share-roi) also allows UI labels and
 image crop, potentially the entire focused window. --local-only disables cloud fallback.
 voice listens for 30 seconds by default. Say stop, wait, cancel, halt, abort or hold on
 to interrupt. --audio-file feeds an existing recording without opening the microphone.
-self-test checks Metal, routing, action parsing and interrupt detection with synthetic data.
+self-test checks Metal, routing, action parsing, MCP/doctor, safety policies and voice checks with synthetic data.
 """
 
 struct ReactOptions {
@@ -159,6 +168,10 @@ private func run(_ command: String, _ options: ArraySlice<String>) async throws 
         ]
         let json = try JSONSerialization.data(withJSONObject: permissions, options: [.sortedKeys])
         print(String(decoding: json, as: UTF8.self))
+    case "mcp":
+        try await runMCP(options)
+    case "doctor":
+        try await runDoctor(options)
     case "cursor-demo":
         try await cursorDemo(options)
     case "react":
@@ -208,6 +221,8 @@ private func run(_ command: String, _ options: ArraySlice<String>) async throws 
         try await SmoothHUDCheck.run()
         try await VoiceAndOverlayCheck.run()
         try RealWorldSuiteCheck.run()
+        try await checkMCPAndDoctor()
+        try await checkPhaseABFeatures()
     default: throw AgentError("Unknown command or options for \(command). Run mach-agent --help.")
     }
 }

@@ -29,6 +29,7 @@ private extension OperatingMode {
         case .teach: return "Show instructions only"
         case .observe: return "Watch for changes locally"
         case .execute: return "Run a multi-step goal"
+        case .background: return "Background AX — acts on unfocused windows with 0 px cursor theft and no focus steal."
         }
     }
 
@@ -72,11 +73,20 @@ private final class FloatingHUD: NSObject, NSApplicationDelegate {
     private var observeTask: Task<Void, Never>?
     private var watcher: Task<Void, Never>?
     private var folding: Task<Void, Never>?
+    private struct PendingReply: Sendable {
+        let text: String
+        let isSpoken: Bool
+        let utteranceStartedAt: Date?
+        let receivedAt: Date
+    }
+
     private var speech: SpeechEngine?
     private var voiceTask: Task<Void, Never>?
+    private var warmupTask: Task<Void, Never>?
     private nonisolated let voiceGate = Mutex<(UUID?, NativeInputController?)>((nil, nil))
-    private var pending: AsyncStream<String>.Continuation?
-    private var pendingIsConfirmation = false
+    private var pending: AsyncStream<PendingReply>.Continuation?
+    private var pendingTicket: ConfirmationTicket?
+    private var pendingIsConfirmation: Bool { pendingTicket != nil }
     private var signals: [DispatchSourceSignal] = []
     private let keys = HUDKeys()
     private var label = ""
@@ -127,12 +137,43 @@ private final class FloatingHUD: NSObject, NSApplicationDelegate {
         voiceReply.isEnabled = current.voiceRepliesEnabled
         cursor = SkydiveCursorOverlay(cursorSpeed: current.cursorSpeed)
         super.init()
+        configureVoiceWarmup()
+    }
+
+    private func configureVoiceWarmup() {
+        voiceClassifier.setStablePartialWarmup { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.speech != nil, self.gate == nil else { return }
+                self.triggerReadOnlyObservationWarmup()
+            }
+        }
+    }
+
+    /// Strictly read-only speech-time AX/observation warmup (zero desktop mutations).
+    private func triggerReadOnlyObservationWarmup() {
+        warmupTask?.cancel()
+        warmupTask = Task.detached(priority: .utility) {
+            guard !Task.isCancelled, AXIsProcessTrusted() else { return }
+            guard let context = try? DesktopStateEngine.frontmost(),
+                  context.appPID != getpid(),
+                  context.windowID != kCGNullWindowID else { return }
+            guard !Task.isCancelled else { return }
+            if let targets = try? DesktopStateEngine.accessibilityTargets(in: context, budgetMs: 60),
+               !Task.isCancelled {
+                PersistentDesktopState.shared.observe(targets, in: context, source: .accessibility)
+            }
+        }
     }
 
     func installMainMenu() {
         NSApp.mainMenu = SkydiveMenus.main(target: self, settings: #selector(showSettings),
-                                           toggle: #selector(toggle), reset: #selector(resetFromMenu))
+                                           toggle: #selector(toggle), reset: #selector(resetFromMenu),
+                                           practice: #selector(showPracticeSandbox), settingsStore: store)
         NSApp.windowsMenu = NSApp.mainMenu?.item(withTitle: "Window")?.submenu
+    }
+
+    @objc private func showPracticeSandbox() {
+        OnboardingPracticeWindowController.shared.show(settingsStore: store)
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -209,7 +250,7 @@ private final class FloatingHUD: NSObject, NSApplicationDelegate {
     func applicationSupportsSecureRestorableState(_ app: NSApplication) -> Bool { true }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        item.button?.image = NSImage(systemSymbolName: "cursorarrow.rays", accessibilityDescription: "Skydive")
+        item.button?.image = NSImage(systemSymbolName: "cursorarrow.rays", accessibilityDescription: "Slipstream")
         hud.onSettings = { [weak self] in self?.showSettings() }
         hud.onSubmit = { [weak self] in self?.submit($0) }
         hud.onStop = { [weak self] in self?.stop() }
@@ -253,7 +294,9 @@ private final class FloatingHUD: NSObject, NSApplicationDelegate {
         let accessOK = AXIsProcessTrusted()
         Self.log("launch bundled=\(bundled) mode=\(mode.rawValue) screen=\(screenOK) ax=\(accessOK) autoThinking=\(automaticThinking)")
         if let message = store.saveError { feedback(message, holdSeconds: 6) }
-        else if bundled && (!screenOK || !accessOK) {
+        else if bundled && SkydiveMenus.shouldShowOnboardingOnLaunch(settings: store.settings) {
+            SkydiveMenus.showOnboardingIfNeeded(settingsStore: store)
+        } else if bundled && (!screenOK || !accessOK) {
             feedback("Grant Screen Recording & Accessibility in Settings", holdSeconds: 8)
             showSettings()
         } else if mode == .observe { startObserving() }
@@ -327,13 +370,14 @@ private final class FloatingHUD: NSObject, NSApplicationDelegate {
             _ = entry(title, #selector(selectSpeed), tag: index, selected: cursor.cursorSpeed == speed, enabled: gate == nil)
         }
         menu.addItem(.separator())
+        _ = entry("Interactive Practice…", #selector(showPracticeSandbox))
         _ = entry("Cursor Demo", #selector(cursorPreview), enabled: gate == nil && demo == nil)
         _ = entry("Overlay Demo", #selector(overlayPreview), enabled: gate == nil && demo == nil)
         _ = entry("Reset Memory", #selector(resetFromMenu), enabled: !resettingMemory)
         menu.addItem(.separator())
-        menu.addItem(withTitle: "Quit Skydive", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        menu.addItem(withTitle: "Quit Slipstream", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         item.menu = menu
-        item.button?.toolTip = "Skydive · \(mode.rawValue) · \(mode.hint)"
+        item.button?.toolTip = "Slipstream · \(mode.rawValue) · \(mode.hint)"
         keys.setVisible(hud.visible)
     }
 
@@ -363,6 +407,7 @@ private final class FloatingHUD: NSObject, NSApplicationDelegate {
         }
         preferences = value
         voiceReply.isEnabled = value.voiceRepliesEnabled
+        speech?.setAdaptiveEndpointing(value.adaptiveVoiceEndpointing)
         cursor.cursorSpeed = value.cursorSpeed
         helper.setSuspended(mode == .observe)
         if value.ambientTimelineEnabled { memoryStore.timeline.start() } else { memoryStore.timeline.stop() }
@@ -495,7 +540,7 @@ private final class FloatingHUD: NSObject, NSApplicationDelegate {
         pending?.finish()
         if pending != nil { hud.releaseEditor(clearDraft: true) }
         pending = nil
-        pendingIsConfirmation = false
+        pendingTicket = nil
         stopVoice()
         reset()
         hud.setLiveBadge(nil)
@@ -541,12 +586,132 @@ private final class FloatingHUD: NSObject, NSApplicationDelegate {
         voiceGate.withLock { $0.0 = nil }
         voiceTask?.cancel()
         voiceTask = nil
+        warmupTask?.cancel()
+        warmupTask = nil
         let old = speech
         speech = nil
         old?.stop()
         hud.setAudioLevel(0)
         hud.setVoiceActive(false)
         if gate == nil { hud.setPhase(.idle) }
+    }
+
+    private func deliverPendingReply(_ reply: PendingReply) {
+        guard let current = pending else { return }
+        hud.releaseEditor(clearDraft: true)
+        pending = nil
+        pendingTicket = nil
+        current.yield(reply)
+        current.finish()
+    }
+
+    private func handleSpokenTranscript(_ transcript: SpeechTranscript) {
+        let words = transcript.text
+        if !transcript.isFinal {
+            guard gate?.yielded != true else { return }
+            if !words.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                voiceReply.bargeInStop()
+            }
+            // Partial transcripts may ONLY fire strictly non-mutating interrupts
+            // (stop/pause/wait/cancel), never mutating commands like `.undo`.
+            if let partialIntent = voiceClassifier.classifyPartial(transcript, expectingClarification: pending != nil),
+               partialIntent.isNonMutatingInterrupt {
+                switch partialIntent {
+                case .hardStop:
+                    stop()
+                    return
+                case .pause:
+                    gate?.pause()
+                    hud.setPhase(.paused)
+                    feedback("Paused")
+                    return
+                default:
+                    break
+                }
+            }
+            feedback(words, fold: pending == nil)
+            return
+        }
+
+        // Final transcript: if a ConfirmationTicket is pending, enforce TemporalConfirmationGuard
+        // so pre-existing speech (utteranceStartedAt < ticket.presentedAt) can never approve it.
+        if pending != nil, let ticket = pendingTicket {
+            let decision = voiceClassifier.evaluateConfirmation(
+                transcript,
+                presentedAt: ticket.presentedAt,
+                expiresAt: ticket.expiresAt
+            )
+            switch decision {
+            case .allow(let phrase):
+                _ = voiceClassifier.classifyFinal(words, expectingClarification: true)
+                deliverPendingReply(
+                    PendingReply(
+                        text: phrase,
+                        isSpoken: true,
+                        utteranceStartedAt: transcript.utteranceStartedAt,
+                        receivedAt: transcript.receivedAt
+                    )
+                )
+                return
+            case .rejectPreExistingSpeech:
+                _ = voiceClassifier.classifyFinal(words, expectingClarification: true)
+                Self.log("temporal confirmation guard rejected pre-existing speech for ticket \(ticket.id)")
+                feedback("Say \"yes\" or click Allow to confirm")
+                return
+            case .rejectExpired:
+                _ = voiceClassifier.classifyFinal(words, expectingClarification: true)
+                Self.log("confirmation ticket \(ticket.id) expired before spoken approval")
+                deliverPendingReply(
+                    PendingReply(
+                        text: "no",
+                        isSpoken: true,
+                        utteranceStartedAt: transcript.utteranceStartedAt,
+                        receivedAt: transcript.receivedAt
+                    )
+                )
+                return
+            case .notAffirmative:
+                if TemporalConfirmationGuard.isDenial(words) {
+                    _ = voiceClassifier.classifyFinal(words, expectingClarification: true)
+                    deliverPendingReply(
+                        PendingReply(
+                            text: "no",
+                            isSpoken: true,
+                            utteranceStartedAt: transcript.utteranceStartedAt,
+                            receivedAt: transcript.receivedAt
+                        )
+                    )
+                    return
+                }
+            }
+        }
+
+        guard let intent = voiceClassifier.fireFinal(transcript, expectingClarification: pending != nil) else { return }
+        switch intent {
+        case .hardStop:
+            stop()
+        case .pause:
+            gate?.pause()
+            hud.setPhase(.paused)
+            feedback("Paused")
+        case .resume:
+            gate?.requestContinue()
+            hud.setPhase(.acting)
+            feedback("Continuing")
+        case .undo:
+            submit("undo")
+        case .recolorOverlay(let color):
+            if overlay.handleCommand(words) || overlay.recolor(id: "last", colorName: color) {
+                feedback("Recolored \(color)")
+                updateMenu()
+            } else {
+                submit(words, isSpoken: true, utteranceStartedAt: transcript.utteranceStartedAt, receivedAt: transcript.receivedAt)
+            }
+        case .clarificationValue(let val):
+            submit(val, isSpoken: true, utteranceStartedAt: transcript.utteranceStartedAt, receivedAt: transcript.receivedAt)
+        case .relativeAdjustment(let text), .instruction(let text):
+            submit(text, isSpoken: true, utteranceStartedAt: transcript.utteranceStartedAt, receivedAt: transcript.receivedAt)
+        }
     }
 
     @objc private func toggleVoice() {
@@ -563,6 +728,7 @@ private final class FloatingHUD: NSObject, NSApplicationDelegate {
         let session = UUID()
         voiceGate.withLock { $0.0 = session }
         voiceClassifier.reset()
+        configureVoiceWarmup()
         let token = SpeechEngine(locale: options.locale, onAbort: { [weak self] in
             self?.voiceGate.withLock { $0.0 == session ? $0.1 : nil }?.abort()
             Task { @MainActor in
@@ -574,7 +740,7 @@ private final class FloatingHUD: NSObject, NSApplicationDelegate {
                 guard let self, self.speech != nil else { return }
                 self.hud.setAudioLevel(level)
             }
-        })
+        }, adaptiveEndpointing: preferences.adaptiveVoiceEndpointing)
         speech = token
         hud.setVoiceActive(true)
         hud.setPhase(.listening)
@@ -590,57 +756,10 @@ private final class FloatingHUD: NSObject, NSApplicationDelegate {
                 }
             }
             do {
-                try await token.start(onPartial: { [weak self, weak token] words in
-                    Task { @MainActor in
-                        guard let self, let token, self.speech === token, self.gate?.yielded != true else { return }
-                        if !words.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                            self.voiceReply.bargeInStop()
-                        }
-                        if let partialIntent = self.voiceClassifier.classifyPartial(words, expectingClarification: self.pending != nil) {
-                            switch partialIntent {
-                            case .hardStop:
-                                self.stop()
-                                return
-                            case .pause:
-                                self.gate?.pause()
-                                self.hud.setPhase(.paused)
-                                self.feedback("Paused")
-                                return
-                            case .undo:
-                                self.submit("undo")
-                                return
-                            default: break
-                            }
-                        }
-                        self.feedback(words, fold: self.pending == nil)
-                    }
-                }, onFinal: { [weak self, weak token] words in
+                try await token.start(onTranscript: { [weak self, weak token] transcript in
                     Task { @MainActor in
                         guard let self, let token, self.speech === token else { return }
-                        guard let intent = self.voiceClassifier.fireFinal(words, expectingClarification: self.pending != nil) else { return }
-                        switch intent {
-                        case .hardStop: self.stop()
-                        case .pause:
-                            self.gate?.pause()
-                            self.hud.setPhase(.paused)
-                            self.feedback("Paused")
-                        case .resume:
-                            self.gate?.requestContinue()
-                            self.hud.setPhase(.acting)
-                            self.feedback("Continuing")
-                        case .undo: self.submit("undo")
-                        case .recolorOverlay(let color):
-                            if self.overlay.handleCommand(words) || self.overlay.recolor(id: "last", colorName: color) {
-                                self.feedback("Recolored \(color)")
-                                self.updateMenu()
-                            } else {
-                                self.submit(words)
-                            }
-                        case .clarificationValue(let val):
-                            self.submit(val)
-                        case .relativeAdjustment(let text), .instruction(let text):
-                            self.submit(text)
-                        }
+                        self.handleSpokenTranscript(transcript)
                     }
                 }, onError: handler)
                 guard let self, self.speech === token else { token.stop(); return }
@@ -659,25 +778,10 @@ private final class FloatingHUD: NSObject, NSApplicationDelegate {
 
     private static func isDenial(_ response: String?) -> Bool {
         guard let raw = response else { return false }
+        if TemporalConfirmationGuard.isDenial(raw) { return true }
         let normalized = raw.lowercased()
             .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
         return ["n", "no", "nope", "deny", "decline", "cancel", "stop", "abort"].contains(normalized)
-    }
-
-    private static func isSafeStandardAction(_ action: String) -> Bool {
-        let safePrefixes = [
-            "Clicking ", "Double-clicking ", "Right-clicking ", "Opening ", "Typing", "Pressing ",
-            "Filling ", "Selecting ", "Waiting ",
-            "Dragging ", "Scrolling", "Showing ", "Pointing", "Circling ", "Highlighting ",
-            "Recoloring ", "Clearing ", "Tiling ", "Capturing ", "Pasting", "Undoing",
-            "Menu: ", "Zooming", "Focusing ", "Opening URL", "Reading ", "Updating ", "Inspecting ",
-            "Remembering ", "Forgetting ", "Write file", "Patch file", "Organize",
-            "Writing ", "Patching ", "Organizing ", "Drafting ", "Designing ", "Watching ",
-            "Analyzing ", "Create ", "Replace ", "Video ", "Searching ", "Running Blender"
-        ]
-        if safePrefixes.contains(where: action.hasPrefix) { return true }
-        if action.hasPrefix("Run ") && action.contains(" and create ") { return true }
-        return false
     }
 
     private static func mentionsOverlayExplicitly(_ lower: String) -> Bool {
@@ -721,30 +825,65 @@ private final class FloatingHUD: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func submit(_ raw: String) {
+    private func submit(_ raw: String, isSpoken: Bool = false, utteranceStartedAt: Date? = nil, receivedAt: Date = Date()) {
         let initialText = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         voiceReply.bargeInStop()
         let verb = initialText.lowercased().trimmingCharacters(in: .punctuationCharacters)
         guard !initialText.isEmpty, !resettingMemory, demo == nil else { return }
         if ["stop", "cancel", "abort"].contains(verb) { stop(); return }
 
-        if let pending {
-            if !pendingIsConfirmation || Self.isAffirmative(initialText) || Self.isDenial(initialText) {
-                hud.releaseEditor(clearDraft: true)
-                pending.yield(initialText)
-                pending.finish()
-                self.pending = nil
-                self.pendingIsConfirmation = false
+        if pending != nil {
+            if let ticket = pendingTicket {
+                if isSpoken {
+                    let decision = TemporalConfirmationGuard.evaluate(
+                        transcript: initialText,
+                        utteranceStartedAt: utteranceStartedAt ?? .distantPast,
+                        confirmationPresentedAt: ticket.presentedAt,
+                        expiresAt: ticket.expiresAt,
+                        now: receivedAt
+                    )
+                    switch decision {
+                    case .allow(let phrase):
+                        deliverPendingReply(
+                            PendingReply(text: phrase, isSpoken: true, utteranceStartedAt: utteranceStartedAt, receivedAt: receivedAt)
+                        )
+                        return
+                    case .rejectPreExistingSpeech:
+                        Self.log("temporal confirmation guard rejected pre-existing spoken reply in submit for ticket \(ticket.id)")
+                        feedback("Say \"yes\" or click Allow to confirm")
+                        return
+                    case .rejectExpired:
+                        deliverPendingReply(
+                            PendingReply(text: "no", isSpoken: true, utteranceStartedAt: utteranceStartedAt, receivedAt: receivedAt)
+                        )
+                        return
+                    case .notAffirmative:
+                        if Self.isDenial(initialText) {
+                            deliverPendingReply(
+                                PendingReply(text: "no", isSpoken: true, utteranceStartedAt: utteranceStartedAt, receivedAt: receivedAt)
+                            )
+                            return
+                        }
+                    }
+                } else if Self.isAffirmative(initialText) || Self.isDenial(initialText) {
+                    deliverPendingReply(
+                        PendingReply(text: initialText, isSpoken: false, utteranceStartedAt: nil, receivedAt: receivedAt)
+                    )
+                    return
+                }
+                // User gave a brand-new instruction while a confirmation prompt was open:
+                // cancel the pending confirmation cleanly and steer into the new instruction.
+                deliverPendingReply(
+                    PendingReply(text: "no", isSpoken: isSpoken, utteranceStartedAt: utteranceStartedAt, receivedAt: receivedAt)
+                )
+                overlay.removeAnnotation(id: "question")
+                updateMenu()
+            } else {
+                deliverPendingReply(
+                    PendingReply(text: initialText, isSpoken: isSpoken, utteranceStartedAt: utteranceStartedAt, receivedAt: receivedAt)
+                )
                 return
             }
-            // User typed a brand-new instruction while a confirmation prompt was open:
-            // cancel the pending confirmation cleanly and steer into the new instruction.
-            pending.yield("no")
-            pending.finish()
-            self.pending = nil
-            self.pendingIsConfirmation = false
-            overlay.removeAnnotation(id: "question")
-            updateMenu()
         }
 
         let activeOverlays = overlay.activeAnnotationIDs()
@@ -842,7 +981,7 @@ private final class FloatingHUD: NSObject, NSApplicationDelegate {
         let target = destinations.destination()
         let lower = text.lowercased()
         let opensApp = ["open ", "launch ", "switch to "].contains(where: lower.hasPrefix)
-        let live = mode.canAct && cursor.cursorSpeed != .instant
+        let live = mode.canAct && mode != .background && cursor.cursorSpeed != .instant
         let input = NativeInputController(overlay: live ? cursor : nil)
         gate = input
         voiceGate.withLock { $0.1 = input }
@@ -916,7 +1055,7 @@ private final class FloatingHUD: NSObject, NSApplicationDelegate {
                 }
                 try Task.checkCancellation()
                 guard self.gate === input else { throw InputRevoked() }
-                if mode.canAct {
+                if mode.canAct && mode != .background {
                     // Brief settle avoids the Return keyUp from submitting the capsule tripping takeover.
                     try await Task.sleep(for: .milliseconds(40))
                     try Task.checkCancellation()
@@ -942,7 +1081,7 @@ private final class FloatingHUD: NSObject, NSApplicationDelegate {
                     }
                     final = self.guide(result)
                     self.updateMenu()
-                case .control, .collaborate, .execute:
+                case .control, .collaborate, .execute, .background:
                     guard (owner != getpid() || opensApp), !self.hud.hasFocus else {
                         throw AgentError("Choose a destination app before starting.")
                     }
@@ -994,6 +1133,11 @@ private final class FloatingHUD: NSObject, NSApplicationDelegate {
         config.skillEngine = skillEngine
         config.allowReadTools = preferences.readOnlyNativeToolsEnabled
         config.autoDistillSkills = preferences.autoSkillDistillationEnabled
+        config.backgroundOnly = (mode == .background)
+        config.operatingMode = mode
+        config.provider = preferences.provider
+        config.customBaseURL = preferences.customBaseURL
+        config.customModelName = preferences.customModelName
         config.overlay = overlay
         config.onChecklist = { [weak self] _, skillName, _, _ in
             guard let self, self.gate === input else { return }
@@ -1016,24 +1160,17 @@ private final class FloatingHUD: NSObject, NSApplicationDelegate {
             self.feedback(status, fold: true)
         }
         config.onQuestion = { [weak self] question in
-            await self?.ask(question, input: input, isConfirmation: false)
+            await self?.ask(question, input: input)?.text
         }
-        if mode == .collaborate {
-            config.onApproval = { [weak self] action in
-                let risky = CollaborationReview.requiresConfirmation(action)
-                    || action.hasPrefix("Running command")
-                    || !Self.isSafeStandardAction(action)
-                guard risky else { return true }
-                let response = await self?.ask("\(action)\nContinue?", input: input, isConfirmation: true)
-                return Self.isAffirmative(response)
-            }
-        } else if mode == .execute {
-            config.onApproval = { [weak self] action in
-                // Allow all standard UI & local file/creative tools; only confirm raw shell commands.
-                if Self.isSafeStandardAction(action) && !action.hasPrefix("Running command") { return true }
-                let response = await self?.ask("Run command:\n\(action)\nContinue?", input: input, isConfirmation: true)
-                return Self.isAffirmative(response)
-            }
+        config.onActionApproval = { [weak self] action, safetyContext, summary, leaseEpoch in
+            guard let self else { return false }
+            return await self.authorizeAction(
+                action,
+                context: safetyContext,
+                summary: summary,
+                leaseEpoch: leaseEpoch,
+                input: input
+            )
         }
         let last = Mutex<AgentStep?>(nil)
         let result = try await CoherentAgentEngine.run(goal: goal, options: config, router: router, input: input,
@@ -1045,11 +1182,104 @@ private final class FloatingHUD: NSObject, NSApplicationDelegate {
         return Self.sanitizeOutcome(step?.outcome ?? result.rawValue, result: result, mode: mode)
     }
 
-    private func ask(_ question: String, input: NativeInputController, isConfirmation: Bool = false) async -> String? {
+    private func currentTargetWindowID(for boundWindowID: CGWindowID?, backgroundOnly: Bool) -> CGWindowID? {
+        let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
+                                                 kCGNullWindowID) as? [NSDictionary] ?? []
+        if backgroundOnly {
+            guard let boundWindowID else { return nil }
+            for row in windows where row[kCGWindowNumber] as? CGWindowID == boundWindowID {
+                return boundWindowID
+            }
+            return nil
+        }
+        if let front = try? DesktopStateEngine.frontmost(),
+           front.appPID != getpid(),
+           front.windowID != kCGNullWindowID {
+            return front.windowID
+        }
+        let ownPID = getpid()
+        for row in windows {
+            guard row[kCGWindowLayer] as? Int == 0,
+                  let pid = row[kCGWindowOwnerPID] as? pid_t, pid != ownPID,
+                  let wid = row[kCGWindowNumber] as? CGWindowID, wid != kCGNullWindowID else { continue }
+            return wid
+        }
+        return nil
+    }
+
+    /// Evaluates a candidate `DesktopAction` through typed `ActionSafetyPolicy` and,
+    /// when confirmation is required, issues and verifies a cryptographically bound
+    /// `ConfirmationTicket` with `TemporalConfirmationGuard` for spoken approvals.
+    private func authorizeAction(
+        _ action: DesktopAction,
+        context: ActionSafetyContext,
+        summary: String,
+        leaseEpoch: UInt64,
+        input: NativeInputController
+    ) async -> Bool {
+        let decision = ActionSafetyPolicy.evaluate(action, context: context)
+        switch decision {
+        case .autoApprove:
+            return true
+        case .deny(let reason):
+            Self.log("safety policy denied action=\(action.safeDescription) reason=\(reason)")
+            feedback(reason, holdSeconds: 5.5)
+            return false
+        case .requireConfirmation(let risk, let reason):
+            let presentedAt = Date()
+            let ticket = ActionSafetyPolicy.issueTicket(
+                for: action,
+                context: context,
+                leaseEpoch: leaseEpoch,
+                risk: risk,
+                summary: summary,
+                presentedAt: presentedAt,
+                ttlSeconds: 30
+            )
+            let prompt = "\(summary)\n\(reason)\nContinue?"
+            guard let reply = await ask(prompt, input: input, ticket: ticket) else {
+                return false
+            }
+            if reply.isSpoken {
+                let guardDecision = TemporalConfirmationGuard.evaluate(
+                    transcript: reply.text,
+                    utteranceStartedAt: reply.utteranceStartedAt ?? .distantPast,
+                    confirmationPresentedAt: ticket.presentedAt,
+                    expiresAt: ticket.expiresAt,
+                    now: reply.receivedAt
+                )
+                guard case .allow = guardDecision else {
+                    Self.log("spoken confirmation rejected by TemporalConfirmationGuard for ticket \(ticket.id)")
+                    return false
+                }
+            } else {
+                guard Self.isAffirmative(reply.text) else { return false }
+            }
+            let liveWindowID = currentTargetWindowID(
+                for: ticket.windowID,
+                backgroundOnly: context.isBackgroundAX || context.operatingMode == .background
+            )
+            let expectedDigest = ActionSafetyPolicy.actionDigest(for: action, context: context)
+            let valid = ticket.isValid(
+                at: reply.receivedAt,
+                currentWindowID: liveWindowID,
+                currentLeaseEpoch: input.sessionEpoch,
+                utteranceStartedAt: reply.isSpoken ? reply.utteranceStartedAt : nil,
+                expectedActionDigest: expectedDigest
+            )
+            if !valid {
+                Self.log("confirmation ticket \(ticket.id) failed binding verification (window/epoch/digest/ttl)")
+            }
+            return valid
+        }
+    }
+
+    private func ask(_ question: String, input: NativeInputController, ticket: ConfirmationTicket? = nil) async -> PendingReply? {
         guard gate === input, !input.aborted, !Task.isCancelled, pending == nil else { return nil }
-        let (stream, answer) = AsyncStream<String>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        let isConfirmation = ticket != nil
+        let (stream, answer) = AsyncStream<PendingReply>.makeStream(bufferingPolicy: .bufferingNewest(1))
         pending = answer
-        pendingIsConfirmation = isConfirmation
+        pendingTicket = ticket
         if isConfirmation {
             overlay.askQuestion(
                 id: "question",
@@ -1057,12 +1287,10 @@ private final class FloatingHUD: NSObject, NSApplicationDelegate {
                 at: cardOrigin(),
                 actions: [("Allow", "yes", true), ("Cancel", "no", false)]
             ) { [weak self] value in
-                guard let self, self.gate === input, let current = self.pending else { return }
-                self.hud.releaseEditor(clearDraft: true)
-                current.yield(value)
-                current.finish()
-                self.pending = nil
-                self.pendingIsConfirmation = false
+                guard let self, self.gate === input else { return }
+                self.deliverPendingReply(
+                    PendingReply(text: value, isSpoken: false, utteranceStartedAt: nil, receivedAt: Date())
+                )
             }
         } else {
             overlay.askQuestion(id: "question", text: question, at: cardOrigin())
@@ -1072,7 +1300,8 @@ private final class FloatingHUD: NSObject, NSApplicationDelegate {
         feedback(isConfirmation ? "Allow or Cancel?" : (speech == nil ? "Your answer" : "Listening"))
         if speech == nil { hud.expand() }
         let timeout = Task {
-            try? await Task.sleep(for: .seconds(30))
+            let seconds = ticket.map { max(1.0, $0.expiresAt.timeIntervalSinceNow) } ?? 30.0
+            try? await Task.sleep(for: .seconds(seconds))
             guard !Task.isCancelled else { return }
             answer.finish()
         }
@@ -1081,7 +1310,7 @@ private final class FloatingHUD: NSObject, NSApplicationDelegate {
             if gate === input {
                 hud.releaseEditor(clearDraft: true)
                 pending = nil
-                pendingIsConfirmation = false
+                pendingTicket = nil
                 overlay.removeAnnotation(id: "question")
                 updateMenu()
             }
@@ -1096,10 +1325,74 @@ private final class FloatingHUD: NSObject, NSApplicationDelegate {
     }
 
     @discardableResult
+    private func renderTeachAnnotations(_ annotations: [DesktopAction], fallbackDetail: String) -> String? {
+        guard !annotations.isEmpty else { return nil }
+        var rendered = 0
+        var clearedOnly = false
+        var firstCardText: String?
+        var lastRecolor: String?
+        for annotation in annotations {
+            switch annotation {
+            case let .card(cardID, x, y, text):
+                let point = CGPoint(x: x, y: y)
+                hud.uncover(point)
+                overlay.displayCard(id: cardID, text: text, at: point)
+                if firstCardText == nil { firstCardText = text }
+                rendered += 1
+            case let .arrow(arrowID, x1, y1, x2, y2):
+                let from = CGPoint(x: x1, y: y1)
+                let to = CGPoint(x: x2, y: y2)
+                hud.uncover(to)
+                overlay.drawArrow(id: arrowID, from: from, to: to)
+                rendered += 1
+            case let .circle(circleID, x, y, w, h):
+                let rect = CGRect(x: x, y: y, width: max(12, w), height: max(12, h))
+                hud.uncover(CGPoint(x: rect.midX, y: rect.midY))
+                overlay.drawCircle(id: circleID, rect: rect)
+                rendered += 1
+            case let .highlight(hlID, x, y, w, h, color):
+                let rect = CGRect(x: x, y: y, width: max(12, w), height: max(12, h))
+                hud.uncover(CGPoint(x: rect.midX, y: rect.midY))
+                overlay.highlightRegion(id: hlID, rect: rect, colorName: color)
+                rendered += 1
+            case let .recolor(targetID, color):
+                if overlay.recolor(id: targetID, colorName: color) {
+                    lastRecolor = color
+                    rendered += 1
+                }
+            case .clearOverlay:
+                overlay.clearAnnotations()
+                clearedOnly = true
+                rendered += 1
+            default:
+                // Teach mode is strictly click-through overlays with ZERO mouse/keyboard input.
+                break
+            }
+        }
+        guard rendered > 0 else { return nil }
+        conversation.setActiveOverlays(overlay.activeAnnotationIDs())
+        if clearedOnly && rendered == 1 { return "Cleared overlays" }
+        if let firstCardText, !firstCardText.isEmpty { return firstCardText }
+        if let lastRecolor { return "Recolored \(lastRecolor)" }
+        if !fallbackDetail.isEmpty { return fallbackDetail }
+        return rendered == 1 ? "Highlighted target." : "Showing \(rendered) annotations."
+    }
+
+    @discardableResult
     private func guide(_ decision: RouteDecision) -> String {
+        if let renderedSummary = renderTeachAnnotations(decision.annotations, fallbackDetail: decision.detail) {
+            return renderedSummary
+        }
         let id = "instruction"
         let origin = cardOrigin()
         switch decision.action {
+        case .card, .arrow, .circle, .highlight, .recolor, .clearOverlay:
+            if let summary = renderTeachAnnotations([decision.action], fallbackDetail: decision.detail) {
+                return summary
+            }
+            let message = decision.detail.isEmpty ? "Updated overlays." : decision.detail
+            overlay.displayCard(id: id, text: message, at: origin)
+            return message
         case let .click(x, y), let .rightClick(x, y), let .doubleClick(x, y):
             let point = CGPoint(x: x, y: y)
             let target = decision.targetLabel ?? "the indicated control"

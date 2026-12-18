@@ -5,17 +5,102 @@ import MachShared
 import Speech
 import Synchronization
 
+/// A partial or final speech transcript carrying the onset timestamp of the
+/// spoken utterance so downstream confirmation guards can reject pre-existing speech.
+public struct SpeechTranscript: Sendable, Equatable {
+    public let text: String
+    public let isFinal: Bool
+    public let utteranceStartedAt: Date
+    public let utteranceStartedUptimeNs: UInt64
+    public let receivedAt: Date
+
+    public init(
+        text: String,
+        isFinal: Bool,
+        utteranceStartedAt: Date = Date(),
+        utteranceStartedUptimeNs: UInt64 = MachClock.nowNanos(),
+        receivedAt: Date = Date()
+    ) {
+        self.text = text
+        self.isFinal = isFinal
+        self.utteranceStartedAt = utteranceStartedAt
+        self.utteranceStartedUptimeNs = utteranceStartedUptimeNs
+        self.receivedAt = receivedAt
+    }
+}
+
+/// Command-aware semantic endpointing policy that eliminates dead trailing silence
+/// for short unambiguous commands while waiting longer on incomplete clauses.
+public enum AdaptiveEndpointPolicy: Sendable {
+    public static let fastCommandSilenceMs = 280
+    public static let standardSilenceMs = 480
+    public static let incompleteClauseSilenceMs = 1150
+
+    private static let trailingIncompleteWords: Set<String> = [
+        "and", "then", "to", "with", "for", "on", "in", "the", "a", "an",
+        "that", "but", "or", "because", "into", "from"
+    ]
+
+    private static let singleWordCommands: Set<String> = [
+        "stop", "cancel", "abort", "halt", "pause", "wait", "resume", "continue",
+        "undo", "yes", "yeah", "yep", "allow", "approve", "confirm", "no", "nope"
+    ]
+
+    private static let twoWordCommands: Set<String> = [
+        "scroll up", "scroll down", "scroll left", "scroll right",
+        "go back", "go ahead", "hold on", "never mind",
+        "stop skydive", "stop slipstream"
+    ]
+
+    /// Returns the trailing silence duration (in milliseconds) required before
+    /// committing `transcript` as a final utterance.
+    public static func recommendedSilenceMs(for transcript: String) -> Int {
+        let tokens = tokenize(transcript)
+        guard let last = tokens.last else { return incompleteClauseSilenceMs }
+        if trailingIncompleteWords.contains(last) {
+            return incompleteClauseSilenceMs
+        }
+        if tokens.count == 1, singleWordCommands.contains(tokens[0]) {
+            return fastCommandSilenceMs
+        }
+        if tokens.count == 2, twoWordCommands.contains(tokens[0] + " " + tokens[1]) {
+            return fastCommandSilenceMs
+        }
+        if let first = tokens.first, (first == "click" || first == "open"),
+           (2...4).contains(tokens.count) {
+            return fastCommandSilenceMs
+        }
+        return standardSilenceMs
+    }
+
+    /// Returns the transcript stabilization settle window (in milliseconds) paired
+    /// with a given endpoint silence duration.
+    public static func recommendedSettleMs(for silenceMs: Int) -> Double {
+        if silenceMs <= fastCommandSilenceMs { return 180.0 }
+        if silenceMs <= standardSilenceMs { return 240.0 }
+        return 350.0
+    }
+
+    private static func tokenize(_ text: String) -> [String] {
+        text.lowercased()
+            .split(whereSeparator: { !$0.isLetter && !$0.isNumber && $0 != "'" && $0 != "’" })
+            .map(String.init)
+    }
+}
+
 /// One local recognizer at a time. Live input is full duplex: on macOS 26+ it
 /// prefers on-device streaming `SpeechAnalyzer` + `SpeechTranscriber` (working
 /// even when macOS Keyboard → Dictation is off, with no 60-second limit), and
 /// falls back cleanly to `SFSpeechRecognizer` for audio-file tests or before
-/// on-device assets are installed. Utterances endpoint on ~1150 ms of trailing
-/// silence. File input needs no microphone permission.
+/// on-device assets are installed. Utterances endpoint adaptively (280 ms for
+/// short unambiguous commands, 480 ms for complete utterances, 1150 ms for
+/// trailing incomplete clauses). File input needs no microphone permission.
 public final class SpeechEngine: Sendable {
     private let locale: Locale
     private let onAbort: @Sendable () -> Void
     private let onInterrupt: @Sendable (Double) -> Void
     private let onAudioLevel: (@Sendable (Float) -> Void)?
+    private let adaptiveEndpointing: Atomic<Bool>
     private let current = Mutex<SpeechSession?>(nil)
     private static let nativeDownloadInFlight = Atomic(false)
 
@@ -65,14 +150,44 @@ public final class SpeechEngine: Sendable {
     public init(locale: Locale = .current,
                 onAbort: @escaping @Sendable () -> Void = {},
                 onInterrupt: @escaping @Sendable (Double) -> Void = { _ in },
-                onAudioLevel: (@Sendable (Float) -> Void)? = nil) {
+                onAudioLevel: (@Sendable (Float) -> Void)? = nil,
+                adaptiveEndpointing: Bool = true) {
         self.locale = locale
         self.onAbort = onAbort
         self.onInterrupt = onInterrupt
         self.onAudioLevel = onAudioLevel
+        self.adaptiveEndpointing = Atomic(adaptiveEndpointing)
     }
 
     deinit { stop() }
+
+    public func setAdaptiveEndpointing(_ enabled: Bool) {
+        adaptiveEndpointing.store(enabled, ordering: .releasing)
+    }
+
+    public var isAdaptiveEndpointingEnabled: Bool {
+        adaptiveEndpointing.load(ordering: .acquiring)
+    }
+
+    /// Wall-clock onset timestamp of the currently open utterance, if any.
+    public var currentUtteranceStartedAt: Date? {
+        current.withLock { $0 }?.utteranceTiming.activeStartedAt
+    }
+
+    /// Monotonic onset timestamp (ns) of the currently open utterance, if any.
+    public var currentUtteranceStartedUptimeNs: UInt64? {
+        current.withLock { $0 }?.utteranceTiming.activeStartedUptimeNs
+    }
+
+    /// Wall-clock onset timestamp of the most recently finalized utterance.
+    public var lastFinalUtteranceStartedAt: Date? {
+        current.withLock { $0 }?.utteranceTiming.lastFinalStartedAt
+    }
+
+    /// Monotonic onset timestamp (ns) of the most recently finalized utterance.
+    public var lastFinalUtteranceStartedUptimeNs: UInt64? {
+        current.withLock { $0 }?.utteranceTiming.lastFinalStartedUptimeNs
+    }
 
     fileprivate static let phrases = ["stop", "cancel", "abort", "halt", "stop skydive", "cancel that"]
     private static let exactInterruptions: Set<String> = [
@@ -102,7 +217,24 @@ public final class SpeechEngine: Sendable {
                       onAudioLevel: (@Sendable (Float) -> Void)?) async throws {
         let session = SpeechSession(
             onAbort: onAbort, onInterrupt: onInterrupt, onLevel: onAudioLevel,
-            onPartial: onPartial, onFinal: onFinal, onError: onError,
+            onPartial: onPartial, onFinal: onFinal, onTranscript: nil, onError: onError,
+            adaptiveEndpointing: { [weak self] in self?.adaptiveEndpointing.load(ordering: .acquiring) ?? true },
+            onTerminate: { [weak self] ended in self?.clearIfCurrent(ended) }
+        )
+        try await begin(session, file: nil, chunkMs: 20)
+    }
+
+    /// Starts live recognition with rich `SpeechTranscript` events carrying
+    /// utterance onset timestamps (`utteranceStartedAt` / `utteranceStartedUptimeNs`).
+    public func start(onPartial: @escaping @Sendable (String) -> Void = { _ in },
+                      onFinal: @escaping @Sendable (String) -> Void = { _ in },
+                      onTranscript: @escaping @Sendable (SpeechTranscript) -> Void,
+                      onError: @escaping @Sendable (Error) -> Void,
+                      onAudioLevel: (@Sendable (Float) -> Void)? = nil) async throws {
+        let session = SpeechSession(
+            onAbort: onAbort, onInterrupt: onInterrupt, onLevel: onAudioLevel ?? self.onAudioLevel,
+            onPartial: onPartial, onFinal: onFinal, onTranscript: onTranscript, onError: onError,
+            adaptiveEndpointing: { [weak self] in self?.adaptiveEndpointing.load(ordering: .acquiring) ?? true },
             onTerminate: { [weak self] ended in self?.clearIfCurrent(ended) }
         )
         try await begin(session, file: nil, chunkMs: 20)
@@ -121,7 +253,9 @@ public final class SpeechEngine: Sendable {
         let session = SpeechSession(
             onAbort: onAbort, onInterrupt: onInterrupt, onLevel: nil, onPartial: onPartial,
             onFinal: { text in onFinal(text); completion.finish() },
+            onTranscript: nil,
             onError: { completion.finish(throwing: $0) },
+            adaptiveEndpointing: { [weak self] in self?.adaptiveEndpointing.load(ordering: .acquiring) ?? true },
             onTerminate: { [weak self] ended in self?.clearIfCurrent(ended) }
         )
         try await begin(session, file: file, chunkMs: chunkMs)
@@ -412,7 +546,17 @@ private final class NativeSpeechAnalyzerHandle: NativeAnalyzerHandle, @unchecked
 /// All mutable recognition and graph state lives on work. The audio thread
 /// only owns the producer side of AudioRing.
 private final class SpeechSession: @unchecked Sendable {
+    struct UtteranceTiming: Sendable {
+        var activeStartedAt: Date?
+        var activeStartedUptimeNs: UInt64?
+        var lastFinalStartedAt: Date?
+        var lastFinalStartedUptimeNs: UInt64?
+    }
+
     let cancelled = Atomic(false)
+    private let timingState = Mutex(UtteranceTiming())
+    var utteranceTiming: UtteranceTiming { timingState.withLock { $0 } }
+
     private let work = DispatchQueue(label: "Mach.speech.recognition", qos: .userInteractive)
     private let delivery = DispatchQueue(label: "Mach.speech.transcripts", qos: .userInitiated)
     private let workKey = DispatchSpecificKey<Void>()
@@ -421,14 +565,15 @@ private final class SpeechSession: @unchecked Sendable {
     private let onLevel: (@Sendable (Float) -> Void)?
     private let onPartial: @Sendable (String) -> Void
     private let onFinal: @Sendable (String) -> Void
+    private let onTranscript: (@Sendable (SpeechTranscript) -> Void)?
     private let onError: @Sendable (Error) -> Void
+    private let adaptiveEndpointing: @Sendable () -> Bool
     private let onTerminate: (@Sendable (SpeechSession) -> Void)?
     /// Levels go to their own queue so a slow HUD never delays transcripts.
     private let levels = DispatchQueue(label: "Mach.speech.levels", qos: .userInteractive)
 
-    // Endpointing. Speech must be followed by this much trailing silence, and
-    // the transcript must have settled, before an utterance is finalized.
-    private static let endSilenceMs = 1150
+    // Default (non-adaptive) endpointing constants.
+    private static let endSilenceMs = AdaptiveEndpointPolicy.incompleteClauseSilenceMs
     private static let settleMs = 350.0
     /// Fallback when the room never gets quiet enough: transcript unchanged this long.
     private static let stableFallbackMs = 2600.0
@@ -453,6 +598,8 @@ private final class SpeechSession: @unchecked Sendable {
     private var startedNs: UInt64 = 0
     private var changedNs: UInt64 = 0
     private var finishingNs: UInt64?
+    private var utteranceStartedAt: Date?
+    private var utteranceStartedUptimeNs: UInt64?
     private var silenceMs = 0
     private var voicedRun = 0
     private var noiseFloor: Float = 0.004
@@ -465,16 +612,51 @@ private final class SpeechSession: @unchecked Sendable {
     init(onAbort: @escaping @Sendable () -> Void, onInterrupt: @escaping @Sendable (Double) -> Void,
          onLevel: (@Sendable (Float) -> Void)?,
          onPartial: @escaping @Sendable (String) -> Void, onFinal: @escaping @Sendable (String) -> Void,
+         onTranscript: (@Sendable (SpeechTranscript) -> Void)?,
          onError: @escaping @Sendable (Error) -> Void,
+         adaptiveEndpointing: @escaping @Sendable () -> Bool,
          onTerminate: (@Sendable (SpeechSession) -> Void)? = nil) {
         self.onAbort = onAbort
         self.onInterrupt = onInterrupt
         self.onLevel = onLevel
         self.onPartial = onPartial
         self.onFinal = onFinal
+        self.onTranscript = onTranscript
         self.onError = onError
+        self.adaptiveEndpointing = adaptiveEndpointing
         self.onTerminate = onTerminate
         work.setSpecific(key: workKey, value: ())
+    }
+
+    private func ensureUtteranceOnset(nowDate: Date = Date(), uptimeNs: UInt64 = MachClock.nowNanos()) -> (Date, UInt64) {
+        if let existingDate = utteranceStartedAt, let existingNs = utteranceStartedUptimeNs {
+            return (existingDate, existingNs)
+        }
+        utteranceStartedAt = nowDate
+        utteranceStartedUptimeNs = uptimeNs
+        timingState.withLock {
+            $0.activeStartedAt = nowDate
+            $0.activeStartedUptimeNs = uptimeNs
+        }
+        return (nowDate, uptimeNs)
+    }
+
+    private func clearActiveUtteranceOnset() {
+        utteranceStartedAt = nil
+        utteranceStartedUptimeNs = nil
+        timingState.withLock {
+            $0.activeStartedAt = nil
+            $0.activeStartedUptimeNs = nil
+        }
+    }
+
+    private func endpointThresholds(for text: String) -> (silenceMs: Int, settleMs: Double) {
+        guard adaptiveEndpointing() else {
+            return (Self.endSilenceMs, Self.settleMs)
+        }
+        let silence = AdaptiveEndpointPolicy.recommendedSilenceMs(for: text)
+        let settle = AdaptiveEndpointPolicy.recommendedSettleMs(for: silence)
+        return (silence, settle)
     }
 
     @available(macOS 26.0, *)
@@ -557,6 +739,7 @@ private final class SpeechSession: @unchecked Sendable {
             self.transcript = ""
             self.interrupted = false
             self.restarts = 0
+            self.clearActiveUtteranceOnset()
             self.nativeHandle = handle
             do {
                 let pump = try setupMicrophoneGraph()
@@ -693,6 +876,7 @@ private final class SpeechSession: @unchecked Sendable {
         voicedRun = 0
         transcript = ""
         interrupted = false
+        clearActiveUtteranceOnset()
         let request = SFSpeechAudioBufferRecognitionRequest()
         request.requiresOnDeviceRecognition = true
         request.shouldReportPartialResults = true
@@ -731,23 +915,43 @@ private final class SpeechSession: @unchecked Sendable {
             guard restarts <= Self.maxRestarts else { terminate(error); return }
             beginSegment()
         } else if final {
+            let onset = ensureUtteranceOnset(uptimeNs: received)
             if streamingFile {
                 guard !text.isEmpty else { terminate(SpeechFailure.noSpeech); return }
                 terminate(nil)
+                let event = SpeechTranscript(
+                    text: text,
+                    isFinal: true,
+                    utteranceStartedAt: onset.0,
+                    utteranceStartedUptimeNs: onset.1
+                )
                 // This also resolves the file caller's completion stream.
-                delivery.async { [onFinal] in onFinal(text) }
+                delivery.async { [onFinal, onTranscript] in
+                    onFinal(text)
+                    onTranscript?(event)
+                }
             } else {
                 // The final after endAudio can be empty; fall back to the last partial.
                 let words = text.isEmpty ? transcript : text
                 beginSegment() // keep listening while the caller handles this command
-                deliverFinal(words)
+                deliverFinal(words, startedAt: onset.0, startedUptimeNs: onset.1)
             }
         } else if !text.isEmpty, text != transcript {
+            let onset = ensureUtteranceOnset(uptimeNs: received)
             changedNs = received
             transcript = text
             restarts = 0
+            let event = SpeechTranscript(
+                text: text,
+                isFinal: false,
+                utteranceStartedAt: onset.0,
+                utteranceStartedUptimeNs: onset.1
+            )
             delivery.async { [self] in
-                if !cancelled.load(ordering: .acquiring) { onPartial(text) }
+                if !cancelled.load(ordering: .acquiring) {
+                    onPartial(text)
+                    onTranscript?(event)
+                }
             }
         }
     }
@@ -782,6 +986,7 @@ private final class SpeechSession: @unchecked Sendable {
         }
         if final {
             let words = text.isEmpty ? (pendingNativeFinal ?? transcript) : text
+            let onset = ensureUtteranceOnset(uptimeNs: received)
             finishingNs = nil
             pendingNativeFinal = nil
             transcript = ""
@@ -789,6 +994,7 @@ private final class SpeechSession: @unchecked Sendable {
             voicedRun = 0
             interrupted = false
             changedNs = received
+            clearActiveUtteranceOnset()
             guard !words.isEmpty else { return }
             if let previous = lastVadFallbackText,
                MachClock.elapsedMs(since: lastVadFallbackNs) < 3000,
@@ -797,22 +1003,45 @@ private final class SpeechSession: @unchecked Sendable {
                 return
             }
             lastVadFallbackText = nil
-            deliverFinal(words)
+            deliverFinal(words, startedAt: onset.0, startedUptimeNs: onset.1)
         } else if !text.isEmpty, text != transcript {
+            let onset = ensureUtteranceOnset(uptimeNs: received)
             changedNs = received
             transcript = text
             restarts = 0
+            let event = SpeechTranscript(
+                text: text,
+                isFinal: false,
+                utteranceStartedAt: onset.0,
+                utteranceStartedUptimeNs: onset.1
+            )
             delivery.async { [self] in
-                if !cancelled.load(ordering: .acquiring) { onPartial(text) }
+                if !cancelled.load(ordering: .acquiring) {
+                    onPartial(text)
+                    onTranscript?(event)
+                }
             }
         }
     }
 
-    private func deliverFinal(_ text: String) {
+    private func deliverFinal(_ text: String, startedAt: Date, startedUptimeNs: UInt64) {
         guard !text.isEmpty else { return }
         restarts = 0
+        timingState.withLock {
+            $0.lastFinalStartedAt = startedAt
+            $0.lastFinalStartedUptimeNs = startedUptimeNs
+        }
+        let event = SpeechTranscript(
+            text: text,
+            isFinal: true,
+            utteranceStartedAt: startedAt,
+            utteranceStartedUptimeNs: startedUptimeNs
+        )
         delivery.async { [self] in
-            if !cancelled.load(ordering: .acquiring) { onFinal(text) }
+            if !cancelled.load(ordering: .acquiring) {
+                onFinal(text)
+                onTranscript?(event)
+            }
         }
     }
 
@@ -834,17 +1063,24 @@ private final class SpeechSession: @unchecked Sendable {
                 let voiced = rms > max(0.006, noiseFloor * 3)
                 if voiced {
                     voicedRun += 1
+                    if voicedRun == 2 && utteranceStartedAt == nil {
+                        _ = ensureUtteranceOnset()
+                    }
                     silenceMs = 0
                     noiseFloor += (rms - noiseFloor) * 0.0005
                 } else {
                     voicedRun = 0
                     silenceMs += chunkMs
+                    if transcript.isEmpty && silenceMs >= 300 && utteranceStartedAt != nil {
+                        clearActiveUtteranceOnset()
+                    }
                     noiseFloor += (rms - noiseFloor) * (rms < noiseFloor ? 0.2 : 0.02)
                 }
                 noiseFloor = min(max(noiseFloor, 0.0005), 0.018)
                 let stableMs = MachClock.elapsedMs(since: changedNs)
+                let thresholds = endpointThresholds(for: transcript)
                 let endpoint = !transcript.isEmpty
-                    && ((silenceMs >= Self.endSilenceMs && stableMs >= Self.settleMs)
+                    && ((silenceMs >= thresholds.silenceMs && stableMs >= thresholds.settleMs)
                         || (stableMs >= Self.stableFallbackMs && silenceMs >= 200))
                 if endpoint || MachClock.elapsedMs(since: startedNs) >= Self.segmentLimitMs {
                     if transcript.isEmpty {
@@ -868,11 +1104,17 @@ private final class SpeechSession: @unchecked Sendable {
                 let voiced = rms > max(0.006, noiseFloor * 3)
                 if voiced {
                     voicedRun += 1
+                    if voicedRun == 2 && utteranceStartedAt == nil {
+                        _ = ensureUtteranceOnset()
+                    }
                     silenceMs = 0
                     noiseFloor += (rms - noiseFloor) * 0.0005
                 } else {
                     voicedRun = 0
                     silenceMs += chunkMs
+                    if transcript.isEmpty && silenceMs >= 300 && utteranceStartedAt != nil {
+                        clearActiveUtteranceOnset()
+                    }
                     noiseFloor += (rms - noiseFloor) * (rms < noiseFloor ? 0.2 : 0.02)
                 }
                 noiseFloor = min(max(noiseFloor, 0.0005), 0.018)
@@ -880,24 +1122,27 @@ private final class SpeechSession: @unchecked Sendable {
                 if let finishingNs {
                     if MachClock.elapsedMs(since: finishingNs) > 1500 {
                         let words = pendingNativeFinal ?? transcript
+                        let onset = ensureUtteranceOnset()
                         self.finishingNs = nil
                         pendingNativeFinal = nil
                         if transcript == words { transcript = "" }
                         silenceMs = 0
                         voicedRun = 0
                         interrupted = false
+                        clearActiveUtteranceOnset()
                         if !words.isEmpty {
                             lastVadFallbackText = words
                             lastVadFallbackNs = MachClock.nowNanos()
-                            deliverFinal(words)
+                            deliverFinal(words, startedAt: onset.0, startedUptimeNs: onset.1)
                         }
                     }
                     continue
                 }
 
                 let stableMs = MachClock.elapsedMs(since: changedNs)
+                let thresholds = endpointThresholds(for: transcript)
                 let endpoint = !transcript.isEmpty
-                    && ((silenceMs >= Self.endSilenceMs && stableMs >= Self.settleMs)
+                    && ((silenceMs >= thresholds.silenceMs && stableMs >= thresholds.settleMs)
                         || (stableMs >= Self.stableFallbackMs && silenceMs >= 200))
                 if endpoint {
                     finishingNs = MachClock.nowNanos()
@@ -962,8 +1207,9 @@ private final class SpeechSession: @unchecked Sendable {
             } else {
                 // The recognizer never finalized: keep the last partial and move on.
                 let words = transcript
+                let onset = ensureUtteranceOnset()
                 rollSegment()
-                deliverFinal(words)
+                deliverFinal(words, startedAt: onset.0, startedUptimeNs: onset.1)
             }
         }
         return false

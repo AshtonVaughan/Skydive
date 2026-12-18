@@ -22,8 +22,8 @@ func checkDesktopApp() async throws {
     guard let app = menu.items.first?.submenu, let edit = menu.item(withTitle: "Edit")?.submenu,
           app.item(withTitle: "Settings…")?.keyEquivalent == ",",
           app.item(withTitle: "Toggle Capsule")?.keyEquivalentModifierMask == .control,
-          app.item(withTitle: "Reset Memory")?.target === target, app.item(withTitle: "About Skydive") != nil,
-          app.item(withTitle: "Quit Skydive")?.keyEquivalent == "q",
+          app.item(withTitle: "Reset Memory")?.target === target, app.item(withTitle: "About Slipstream") != nil,
+          app.item(withTitle: "Quit Slipstream")?.keyEquivalent == "q",
           ["c", "v", "a", "z"].allSatisfy({ key in edit.items.contains { $0.keyEquivalent == key && $0.target == nil } })
     else { throw AgentError("Standard desktop menu or responder-chain binding failed.") }
 

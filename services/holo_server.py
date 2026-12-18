@@ -69,20 +69,34 @@ def parse_coordinates(text: str, width: int, height: int):
             if len(vals) == 4:
                 return _normalize_pair((vals[0] + vals[2]) / 2.0, (vals[1] + vals[3]) / 2.0, width, height)
             return _normalize_pair(vals[0], vals[1], width, height)
-    return None, None, None, None
+    return None, None, None, None, None
 
 
 def _normalize_pair(x: float, y: float, width: int, height: int):
-    # Holo-3.1 / Qwen3-VL outputs normalized [0, 1000] coordinates (or [0, 1] floats)
-    if 0.0 <= x <= 1.0 and 0.0 <= y <= 1.0:
+    """Normalize Holo / Qwen3-VL coordinates into integer pixels and explicit coord space.
+
+    Holo-3.1 outputs integer coordinates in [0, 1000] per HOLO_SCHEMA. Never
+    misinterpret integer (1, 1) (or (0, 1), (1, 0)) as [0, 1] float coordinates;
+    only treat a pair as [0, 1] floats if at least one component is strictly
+    fractional (0 < v < 1) while both lie in [0, 1].
+    """
+    is_unit_float = (
+        0.0 <= x <= 1.0
+        and 0.0 <= y <= 1.0
+        and ((0.0 < x < 1.0) or (0.0 < y < 1.0))
+    )
+    if is_unit_float:
         nx, ny = x, y
+        source_space = "norm_1000"
     elif 0.0 <= x <= 1000.0 and 0.0 <= y <= 1000.0:
         nx, ny = x / 1000.0, y / 1000.0
+        source_space = "norm_1000"
     else:
         nx, ny = x / max(1, width), y / max(1, height)
+        source_space = "px"
     px = max(0, min(width - 1, int(round(nx * width))))
     py = max(0, min(height - 1, int(round(ny * height))))
-    return px, py, round(nx, 4), round(ny, 4)
+    return px, py, round(nx, 4), round(ny, 4), source_space
 
 
 HOLO_SCHEMA = json.dumps({
@@ -135,13 +149,19 @@ def _run_holo_once(img: Image.Image, instruction: str, orig_w: int, orig_h: int,
 
     total_ms = (time.perf_counter() - t0) * 1000.0
     raw = "".join(tokens).strip()
-    x, y, nx, ny = parse_coordinates(raw, orig_w, orig_h)
+    x, y, nx, ny, raw_coord_space = parse_coordinates(raw, orig_w, orig_h)
+    norm_1000_x = None if nx is None else max(0, min(1000, int(round(nx * 1000.0))))
+    norm_1000_y = None if ny is None else max(0, min(1000, int(round(ny * 1000.0))))
     return {
         "ok": x is not None,
+        "coord_space": "px",
+        "raw_coord_space": raw_coord_space or "norm_1000",
         "x": x,
         "y": y,
         "norm_x": nx,
         "norm_y": ny,
+        "norm_1000_x": norm_1000_x,
+        "norm_1000_y": norm_1000_y,
         "preprocess_ms": round(pre_ms, 2),
         "ttft_ms": round(ttft_ms or total_ms, 2),
         "total_ms": round(total_ms, 2),
@@ -201,13 +221,19 @@ def ground_image(
         abs_img_y = y0 + fine["y"]
         out_x = max(0, min(orig_w - 1, int(round(abs_img_x * orig_w / max(1, img.width)))))
         out_y = max(0, min(orig_h - 1, int(round(abs_img_y * orig_h / max(1, img.height)))))
+        out_nx = out_x / max(1, orig_w)
+        out_ny = out_y / max(1, orig_h)
         return {
             "ok": True,
             "mode": "foveated",
+            "coord_space": "px",
+            "raw_coord_space": fine.get("raw_coord_space", "norm_1000"),
             "x": out_x,
             "y": out_y,
-            "norm_x": round(out_x / max(1, orig_w), 4),
-            "norm_y": round(out_y / max(1, orig_h), 4),
+            "norm_x": round(out_nx, 4),
+            "norm_y": round(out_ny, 4),
+            "norm_1000_x": max(0, min(1000, int(round(out_nx * 1000.0)))),
+            "norm_1000_y": max(0, min(1000, int(round(out_ny * 1000.0)))),
             "preprocess_ms": round(coarse["preprocess_ms"] + fine["preprocess_ms"], 2),
             "ttft_ms": coarse["ttft_ms"],
             "total_ms": round(total_ms, 2),
@@ -223,10 +249,17 @@ def ground_image(
     # Fall back to coarse result if fine pass failed to parse
     out_x = max(0, min(orig_w - 1, int(round(cx * orig_w / max(1, img.width)))))
     out_y = max(0, min(orig_h - 1, int(round(cy * orig_h / max(1, img.height)))))
+    out_nx = out_x / max(1, orig_w)
+    out_ny = out_y / max(1, orig_h)
     coarse.update({
         "mode": "foveated-coarse-fallback",
+        "coord_space": "px",
         "x": out_x,
         "y": out_y,
+        "norm_x": round(out_nx, 4),
+        "norm_y": round(out_ny, 4),
+        "norm_1000_x": max(0, min(1000, int(round(out_nx * 1000.0)))),
+        "norm_1000_y": max(0, min(1000, int(round(out_ny * 1000.0)))),
         "total_ms": round(total_ms, 2),
     })
     return coarse

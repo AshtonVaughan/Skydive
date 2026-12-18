@@ -27,6 +27,8 @@ struct SpeechOptions {
     var outPath: String? = nil
     var cwd: String? = nil
     var statusFile: String? = nil
+    var productionPath = false
+    var audioDir: String? = nil
     var passthrough: [String] = []
 }
 
@@ -38,6 +40,7 @@ struct SpeechCommandSpec: Codable {
     var file = ""
     var durationMs: Double = 0
     var onsetMs: Double = 0   // leading silence before speech energy
+    var lastVoicedMs: Double? = nil // last 10 ms voiced window (populated in --production-path mode)
 }
 
 struct SpeechTrial: Codable {
@@ -51,6 +54,14 @@ struct SpeechTrial: Codable {
     var routeMs: Double? = nil               // router cost on the final transcript
     var finalPlusRouteMs: Double? = nil
     var earliestCorrectIntentMs: Double? = nil // relative to audio end (negative = before audio ended)
+    // Production-path adaptive-endpointing breakdown (nil in legacy endAudio() mode)
+    var lastVoicedFromOnsetMs: Double? = nil     // speech onset → last voiced 20 ms chunk
+    var endpointAfterLastVoicedMs: Double? = nil // last voiced chunk → adaptive endpoint commitment
+    var onsetToEndpointMs: Double? = nil         // speech onset → adaptive endpoint commitment
+    var endpointToFinalMs: Double? = nil         // endpoint commitment → recognizer isFinal
+    var localParseMs: Double? = nil              // committed transcript → local command parse
+    var lastVoicedToParseMs: Double? = nil       // last voiced chunk → local command parse complete
+    var endpointReason: String? = nil            // vad_silence_settled | stable_fallback | recognizer_final | timeout
     var intent = ""
     var intentCorrect = false
     var wordAccuracyPct: Double = 0
@@ -72,6 +83,12 @@ struct SpeechReport: Codable {
     let speechSimple: LatencyStats?
     let finalAfterAudioEndAll: LatencyStats?
     let complexFinalPlusRoute: LatencyStats?
+    // Production-path adaptive-endpointing summary stats (nil in legacy endAudio() mode)
+    var benchmarkMode: String? = nil
+    var voicedDuration: LatencyStats? = nil
+    var endpointAfterLastVoiced: LatencyStats? = nil
+    var lastVoicedToCommandParse: LatencyStats? = nil
+    var localCommandParse: LatencyStats? = nil
     let wordAccuracyPct: Double
     let intentAccuracyPct: Double
     let methodology: [String]
@@ -239,35 +256,60 @@ final class SpeechRunner: @unchecked Sendable {
         q.qualityOfService = .userInteractive
         recognizer.queue = q
 
-        // Synthesis.
+        // Synthesis (or load recorded audio from --audio-dir if supplied).
+        let productionMode = opts.productionPath
+            || ProcessInfo.processInfo.environment["MACH_SPEECH_PRODUCTION_PATH"] == "1"
         let voice = voiceAvailable(opts.voice) ? opts.voice : nil
         var specs = Self.commandSpecs
         var buffers: [AVAudioPCMBuffer] = []
         for i in specs.indices {
-            let path = "/tmp/mach-speech-\(specs[i].id).aiff"
-            var args = ["-r", "\(opts.rate)", "--data-format=BEI16@16000", "-o", path, specs[i].text]
-            if let voice { args = ["-v", voice] + args }
-            let say = Process()
-            say.executableURL = URL(fileURLWithPath: "/usr/bin/say")
-            say.arguments = args
-            do { try say.run(); say.waitUntilExit() } catch { print("say failed: \(error)"); return 2 }
-            guard say.terminationStatus == 0, let buf = loadPCM(path) else { print("could not synthesise '\(specs[i].text)'"); return 2 }
+            let loaded: (path: String, buf: AVAudioPCMBuffer)?
+            if let dir = opts.audioDir, let recorded = findRecordedAudio(in: dir, commandId: specs[i].id),
+               let buf = loadPCM(recorded) {
+                loaded = (recorded, buf)
+            } else {
+                let path = "/tmp/mach-speech-\(specs[i].id).aiff"
+                var args = ["-r", "\(opts.rate)", "--data-format=BEI16@16000", "-o", path, specs[i].text]
+                if let voice { args = ["-v", voice] + args }
+                let say = Process()
+                say.executableURL = URL(fileURLWithPath: "/usr/bin/say")
+                say.arguments = args
+                do { try say.run(); say.waitUntilExit() } catch { print("say failed: \(error)"); return 2 }
+                guard say.terminationStatus == 0, let buf = loadPCM(path) else { print("could not synthesise '\(specs[i].text)'"); return 2 }
+                loaded = (path, buf)
+            }
+            guard let (path, buf) = loaded else { return 2 }
             specs[i].file = path
             specs[i].durationMs = round3(Double(buf.frameLength) / buf.format.sampleRate * 1000)
             specs[i].onsetMs = round3(onsetMs(buf))
+            if productionMode {
+                specs[i].lastVoicedMs = round3(lastVoicedOffsetMs(buf))
+            }
             buffers.append(buf)
         }
-        benchLog("speech-e", "synthesised \(specs.count) commands with voice \(voice ?? "system default") @ \(opts.rate) wpm")
+        let modeNote = productionMode ? " [production-path adaptive endpointer]" : ""
+        benchLog("speech-e", "prepared \(specs.count) commands with voice \(voice ?? "system default") @ \(opts.rate) wpm\(modeNote)")
 
         var trials: [SpeechTrial] = []
         for rep in 0..<opts.repeats {
             for (i, spec) in specs.enumerated() {
-                let t = await runTrial(recognizer: recognizer, spec: spec, buffer: buffers[i], repeatIndex: rep)
-                benchLog("speech-e", String(format: "rep %d #%d %-48@ → %-40@ partial %@ final+route %@ %@",
-                                            rep, spec.id, "\"\(spec.text)\"" as NSString, "\"\(t.transcript)\"" as NSString,
-                                            t.firstPartialMs.map { String(format: "%.0fms", $0) } ?? "-",
-                                            t.finalPlusRouteMs.map { String(format: "%.0fms", $0) } ?? "-",
-                                            t.intentCorrect ? "✓" : "✗ \(t.intent)"))
+                let t: SpeechTrial
+                if productionMode {
+                    t = await runProductionPathTrial(recognizer: recognizer, spec: spec, buffer: buffers[i], repeatIndex: rep)
+                    benchLog("speech-e", String(format: "rep %d #%d %-38@ → %-32@ partial %@ endpoint %@ parse %@ %@",
+                                                rep, spec.id, "\"\(spec.text)\"" as NSString, "\"\(t.transcript)\"" as NSString,
+                                                t.firstPartialMs.map { String(format: "%.0fms", $0) } ?? "-",
+                                                t.endpointAfterLastVoicedMs.map { String(format: "%.0fms", $0) } ?? "-",
+                                                t.lastVoicedToParseMs.map { String(format: "%.0fms", $0) } ?? "-",
+                                                t.intentCorrect ? "✓" : "✗ \(t.intent)"))
+                } else {
+                    t = await runTrial(recognizer: recognizer, spec: spec, buffer: buffers[i], repeatIndex: rep)
+                    benchLog("speech-e", String(format: "rep %d #%d %-48@ → %-40@ partial %@ final+route %@ %@",
+                                                rep, spec.id, "\"\(spec.text)\"" as NSString, "\"\(t.transcript)\"" as NSString,
+                                                t.firstPartialMs.map { String(format: "%.0fms", $0) } ?? "-",
+                                                t.finalPlusRouteMs.map { String(format: "%.0fms", $0) } ?? "-",
+                                                t.intentCorrect ? "✓" : "✗ \(t.intent)"))
+                }
                 trials.append(t)
                 try? await Task.sleep(nanoseconds: 250_000_000)
             }
@@ -276,30 +318,50 @@ final class SpeechRunner: @unchecked Sendable {
         func stats(_ xs: [Double]) -> LatencyStats? { xs.isEmpty ? nil : LatencyStats.compute(from: xs) }
         let byId = Dictionary(grouping: trials, by: \.commandId)
         let simpleIds: Set<Int> = [1, 2]
+        let baseMethodology: [String] = productionMode ? [
+            "Mode: --production-path (--replay-endpoint). Streams 20 ms chunks followed by live trailing silence chunks without manually calling endAudio() at EOF.",
+            "Adaptive endpointer (matches SpeechEngine.swift): tracks noise floor [0.0005, 0.018], voiced = RMS > max(0.006, noiseFloor * 3), commits when !transcript.isEmpty && ((silenceMs >= 1150 && stableMs >= 350) || (stableMs >= 2600 && silenceMs >= 200)).",
+            "Breakdown: speech onset → last voiced sample (voicedDuration), onset → first partial (speechPartial), last voiced → endpoint commit (endpointAfterLastVoiced), endpoint commit → local command parse (localCommandParse), and last voiced → local command parse (lastVoicedToCommandParse).",
+            "speech-interrupt = first partial containing stop/wait/cancel − onset (triggers immediately on partial without waiting for endpointing).",
+            "Accuracy: word accuracy = 1 − WER vs reference text; intent accuracy = router(committed/final transcript) == expected intent."
+        ] : [
+            "Audio: /usr/bin/say, fixed voice/rate, 16 kHz mono 16-bit; onset = first 10 ms window with RMS > 0.01.",
+            "Streaming: 20 ms chunks appended at streamStart + 20·(k+1) ms (real-time mic-equivalent pacing, MachClock-scheduled). SFSpeechRecognizer en-US, requiresOnDeviceRecognition = true, shouldReportPartialResults = true, results on a dedicated userInteractive OperationQueue.",
+            "speech-partial = first non-empty partial − speech onset (onset = streamStart + onsetMs). Includes ≥20 ms chunk buffering inherent to live capture.",
+            "speech-interrupt = first partial containing stop/wait/cancel − onset, over commands 4 and 5.",
+            "speech-simple = (isFinal − audio end, after endAudio()) + router time, over commands 1 (Save) and 2 (Scroll down). Note the recognizer is told the utterance ended via endAudio(); a live system would need an endpointer, which adds its own silence timeout.",
+            "earliestCorrectIntentMs = first partial whose routed intent is correct, relative to audio end (negative = actionable before speech finished).",
+            "Accuracy: word accuracy = 1 − WER vs the synthesis text; intent accuracy = router(final transcript) == expected intent.",
+        ]
         let report = SpeechReport(
-            suite: "E", benchmark: "Project Mach — Benchmark E (On-Device Speech & Voice Interruption)",
+            suite: "E",
+            benchmark: productionMode
+                ? "Project Mach — Benchmark E (Production-Path Adaptive Endpointing)"
+                : "Project Mach — Benchmark E (On-Device Speech & Voice Interruption)",
             timestamp: ISO8601DateFormatter().string(from: Date()), runTag: opts.runTag, status: "ok", note: "",
             recognizer: ["locale": "en-US", "onDevice": "true", "supportsOnDevice": "\(recognizer.supportsOnDeviceRecognition)"],
             synthesis: ["voice": voice ?? "system default", "rateWpm": "\(opts.rate)", "format": "16 kHz mono 16-bit AIFF", "chunkMs": "20"],
             commands: specs,
             speechPartial: stats(trials.compactMap(\.firstPartialMs)),
             speechInterrupt: stats(trials.filter { [4, 5].contains($0.commandId) }.compactMap(\.interruptMs)),
-            speechSimple: stats(trials.filter { simpleIds.contains($0.commandId) }.compactMap(\.finalPlusRouteMs)),
+            speechSimple: productionMode
+                ? stats(trials.filter { simpleIds.contains($0.commandId) }.compactMap(\.lastVoicedToParseMs))
+                : stats(trials.filter { simpleIds.contains($0.commandId) }.compactMap(\.finalPlusRouteMs)),
             finalAfterAudioEndAll: stats(trials.compactMap(\.finalAfterAudioEndMs)),
-            complexFinalPlusRoute: stats((byId[6] ?? []).compactMap(\.finalPlusRouteMs)),
+            complexFinalPlusRoute: productionMode
+                ? stats((byId[6] ?? []).compactMap(\.lastVoicedToParseMs))
+                : stats((byId[6] ?? []).compactMap(\.finalPlusRouteMs)),
+            benchmarkMode: productionMode ? "production-path" : nil,
+            voicedDuration: productionMode ? stats(trials.compactMap(\.lastVoicedFromOnsetMs)) : nil,
+            endpointAfterLastVoiced: productionMode ? stats(trials.compactMap(\.endpointAfterLastVoicedMs)) : nil,
+            lastVoicedToCommandParse: productionMode ? stats(trials.compactMap(\.lastVoicedToParseMs)) : nil,
+            localCommandParse: productionMode ? stats(trials.compactMap(\.localParseMs)) : nil,
             wordAccuracyPct: round3(trials.map(\.wordAccuracyPct).reduce(0, +) / Double(max(1, trials.count))),
             intentAccuracyPct: round3(Double(trials.filter(\.intentCorrect).count) / Double(max(1, trials.count)) * 100),
-            methodology: [
-                "Audio: /usr/bin/say, fixed voice/rate, 16 kHz mono 16-bit; onset = first 10 ms window with RMS > 0.01.",
-                "Streaming: 20 ms chunks appended at streamStart + 20·(k+1) ms (real-time mic-equivalent pacing, MachClock-scheduled). SFSpeechRecognizer en-US, requiresOnDeviceRecognition = true, shouldReportPartialResults = true, results on a dedicated userInteractive OperationQueue.",
-                "speech-partial = first non-empty partial − speech onset (onset = streamStart + onsetMs). Includes ≥20 ms chunk buffering inherent to live capture.",
-                "speech-interrupt = first partial containing stop/wait/cancel − onset, over commands 4 and 5.",
-                "speech-simple = (isFinal − audio end, after endAudio()) + router time, over commands 1 (Save) and 2 (Scroll down). Note the recognizer is told the utterance ended via endAudio(); a live system would need an endpointer, which adds its own silence timeout.",
-                "earliestCorrectIntentMs = first partial whose routed intent is correct, relative to audio end (negative = actionable before speech finished).",
-                "Accuracy: word accuracy = 1 − WER vs the synthesis text; intent accuracy = router(final transcript) == expected intent.",
-            ],
+            methodology: baseMethodology,
             trials: trials)
-        let path = writeBenchJSON(report, outPath: opts.outPath, prefix: "benchE")
+        let prefix = productionMode ? "benchE-production" : "benchE"
+        let path = writeBenchJSON(report, outPath: opts.outPath, prefix: prefix)
         printTable(report, path: path)
         if opts.pushDashboard { push(report) }
         return 0
@@ -330,6 +392,40 @@ final class SpeechRunner: @unchecked Sendable {
         guard let buf = AVAudioPCMBuffer(pcmFormat: f.processingFormat, frameCapacity: AVAudioFrameCount(f.length)) else { return nil }
         try? f.read(into: buf)
         return buf.frameLength > 0 ? buf : nil
+    }
+
+    private func findRecordedAudio(in dir: String, commandId: Int) -> String? {
+        let fm = FileManager.default
+        for ext in ["wav", "aiff", "aif", "caf", "m4a"] {
+            let candidate = URL(fileURLWithPath: dir).appendingPathComponent("\(commandId).\(ext)").path
+            if fm.isReadableFile(atPath: candidate) { return candidate }
+        }
+        return nil
+    }
+
+    private func lastVoicedOffsetMs(_ buf: AVAudioPCMBuffer) -> Double {
+        guard let ch = buf.floatChannelData?[0] else { return 0 }
+        let win = max(1, Int(buf.format.sampleRate / 100))
+        var i = 0
+        var lastEnd = 0
+        while i + win <= Int(buf.frameLength) {
+            var sum: Float = 0
+            for k in i..<(i + win) { sum += ch[k] * ch[k] }
+            if sqrt(sum / Float(win)) > 0.006 { lastEnd = i + win }
+            i += win
+        }
+        return Double(lastEnd) / buf.format.sampleRate * 1000
+    }
+
+    private static func chunkRMS(_ buf: AVAudioPCMBuffer) -> Float {
+        guard let ch = buf.floatChannelData?[0], buf.frameLength > 0 else { return 0 }
+        var sum: Float = 0
+        let count = Int(buf.frameLength)
+        for i in 0..<count {
+            let s = ch[i]
+            sum += s * s
+        }
+        return sqrt(sum / Float(count))
     }
 
     private func onsetMs(_ buf: AVAudioPCMBuffer) -> Double {
@@ -452,18 +548,254 @@ final class SpeechRunner: @unchecked Sendable {
         }
     }
 
+    /// Production-path adaptive-endpointing replay trial.
+    /// Does NOT manually call `endAudio()` when the utterance buffer ends; instead,
+    /// continues streaming real-time 20 ms silence chunks while running the same
+    /// adaptive VAD + transcript-stability endpointer as `SpeechEngine.swift`.
+    private func runProductionPathTrial(
+        recognizer: SFSpeechRecognizer,
+        spec: SpeechCommandSpec,
+        buffer: AVAudioPCMBuffer,
+        repeatIndex: Int
+    ) async -> SpeechTrial {
+        var trial = SpeechTrial(commandId: spec.id, repeatIndex: repeatIndex)
+        let req = SFSpeechAudioBufferRecognitionRequest()
+        req.requiresOnDeviceRecognition = true
+        req.shouldReportPartialResults = true
+        req.addsPunctuation = false
+
+        final class ProdState: @unchecked Sendable {
+            let lock = NSLock()
+            var firstPartialNs: UInt64?
+            var lastChangeNs: UInt64 = 0
+            var triggerNs: UInt64?
+            var correctIntentNs: UInt64?
+            var finalNs: UInt64?
+            var transcript = ""
+            var finalTranscript = ""
+            var partials = 0
+            var error: String?
+            var done = false
+        }
+
+        let st = ProdState()
+        let isInterrupt = spec.category == "interrupt"
+
+        let task = recognizer.recognitionTask(with: req) { result, error in
+            let now = MachClock.nowNanos()
+            st.lock.lock(); defer { st.lock.unlock() }
+            if let result {
+                let text = result.bestTranscription.formattedString
+                if !text.isEmpty {
+                    st.partials += 1
+                    if st.firstPartialNs == nil { st.firstPartialNs = now }
+                    if text != st.transcript {
+                        st.lastChangeNs = now
+                        st.transcript = text
+                    }
+                    let w = Set(Self.words(text))
+                    if isInterrupt, st.triggerNs == nil, !w.isDisjoint(with: ["stop", "wait", "cancel"]) {
+                        st.triggerNs = now
+                    }
+                    if st.correctIntentNs == nil, Self.route(text) == spec.expectedIntent {
+                        st.correctIntentNs = now
+                    }
+                }
+                if result.isFinal {
+                    st.finalNs = now
+                    st.finalTranscript = text.isEmpty ? st.transcript : text
+                    st.done = true
+                }
+            }
+            if let error, !st.done {
+                st.error = error.localizedDescription
+                st.done = true
+            }
+        }
+
+        // Production adaptive endpointer constants (mirrors SpeechEngine.swift).
+        let chunkMs = 20
+        let endSilenceMs = 1150
+        let settleMs = 350.0
+        let stableFallbackMs = 2600.0
+        let maxTrailingSilenceChunks = 250 // 5.0 s hard ceiling after audio buffer ends
+
+        let fmt = buffer.format
+        let chunkFrames = AVAudioFrameCount(fmt.sampleRate * Double(chunkMs) / 1000.0)
+        let totalFrames = buffer.frameLength
+        let start = MachClock.nowNanos()
+        st.lock.withLock { st.lastChangeNs = start }
+
+        var noiseFloor: Float = 0.004
+        var silenceMs = 0
+        var lastVoicedNs: UInt64? = nil
+        var endpointCommitNs: UInt64? = nil
+        var endpointReason: String? = nil
+        var committedText = ""
+        var audioEndNs: UInt64 = start
+
+        func updateEndpointer(rms: Float, chunkDeliveredNs: UInt64) -> Bool {
+            let voiced = rms > max(0.006, noiseFloor * 3)
+            if voiced {
+                silenceMs = 0
+                lastVoicedNs = chunkDeliveredNs
+                noiseFloor += (rms - noiseFloor) * 0.0005
+            } else {
+                silenceMs += chunkMs
+                noiseFloor += (rms - noiseFloor) * (rms < noiseFloor ? 0.2 : 0.02)
+            }
+            noiseFloor = min(max(noiseFloor, 0.0005), 0.018)
+
+            let (currentTranscript, lastChange, alreadyFinal) = st.lock.withLock {
+                (st.transcript, st.lastChangeNs, st.finalNs != nil)
+            }
+            if alreadyFinal {
+                endpointCommitNs = st.lock.withLock { st.finalNs } ?? chunkDeliveredNs
+                endpointReason = "recognizer_final"
+                committedText = st.lock.withLock { st.finalTranscript.isEmpty ? st.transcript : st.finalTranscript }
+                return true
+            }
+            guard !currentTranscript.isEmpty else { return false }
+            let stableMs = msBetween(lastChange, chunkDeliveredNs)
+            if silenceMs >= endSilenceMs && stableMs >= settleMs {
+                endpointCommitNs = chunkDeliveredNs
+                endpointReason = "vad_silence_settled"
+                committedText = currentTranscript
+                return true
+            }
+            if stableMs >= stableFallbackMs && silenceMs >= 200 {
+                endpointCommitNs = chunkDeliveredNs
+                endpointReason = "stable_fallback"
+                committedText = currentTranscript
+                return true
+            }
+            return false
+        }
+
+        // Phase 1: Stream utterance audio at real-time 20 ms pacing (no endAudio() at EOF).
+        var offset: AVAudioFrameCount = 0
+        var k: UInt64 = 0
+        while offset < totalFrames {
+            let n = min(chunkFrames, totalFrames - offset)
+            guard let c = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: chunkFrames) else { break }
+            c.frameLength = n
+            for ch in 0..<Int(fmt.channelCount) {
+                memcpy(c.floatChannelData![ch], buffer.floatChannelData![ch].advanced(by: Int(offset)), Int(n) * MemoryLayout<Float>.size)
+            }
+            sleepUntil(start + (k + 1) * UInt64(chunkMs) * 1_000_000)
+            let now = MachClock.nowNanos()
+            req.append(c)
+            let rms = Self.chunkRMS(c)
+            if updateEndpointer(rms: rms, chunkDeliveredNs: now) {
+                audioEndNs = now
+                break
+            }
+            offset += n
+            k += 1
+        }
+        if endpointCommitNs == nil {
+            audioEndNs = MachClock.nowNanos()
+        }
+
+        // Phase 2: Continue streaming 20 ms silence chunks until the adaptive endpointer commits.
+        if endpointCommitNs == nil, let silenceChunk = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: chunkFrames) {
+            silenceChunk.frameLength = chunkFrames
+            for ch in 0..<Int(fmt.channelCount) {
+                memset(silenceChunk.floatChannelData![ch], 0, Int(chunkFrames) * MemoryLayout<Float>.size)
+            }
+            var trailing = 0
+            while endpointCommitNs == nil && trailing < maxTrailingSilenceChunks {
+                sleepUntil(start + (k + 1) * UInt64(chunkMs) * 1_000_000)
+                let now = MachClock.nowNanos()
+                req.append(silenceChunk)
+                if updateEndpointer(rms: 0, chunkDeliveredNs: now) {
+                    break
+                }
+                k += 1
+                trailing += 1
+            }
+        }
+
+        if endpointCommitNs == nil {
+            endpointCommitNs = MachClock.nowNanos()
+            endpointReason = "timeout"
+            committedText = st.lock.withLock { st.transcript }
+        }
+
+        // Local command parse right at adaptive endpoint commitment.
+        let parseStartNs = MachClock.nowNanos()
+        let parsedIntent = Self.route(committedText)
+        let parseEndNs = MachClock.nowNanos()
+
+        // Only now notify recognizer to flush isFinal (mirrors SpeechSession.finishSegment()).
+        req.endAudio()
+        let flushDeadline = MachClock.nowNanos() + 2_500_000_000
+        while MachClock.nowNanos() < flushDeadline {
+            if st.lock.withLock({ st.done }) { break }
+            try? await Task.sleep(nanoseconds: 2_000_000)
+        }
+        task.cancel()
+
+        let onsetNs = start + UInt64(spec.onsetMs * 1_000_000)
+        let effectiveLastVoicedNs = lastVoicedNs ?? (start + UInt64((spec.lastVoicedMs ?? spec.durationMs) * 1_000_000))
+        let commitNs = endpointCommitNs!
+
+        return st.lock.withLock { () -> SpeechTrial in
+            let bestText = !st.finalTranscript.isEmpty ? st.finalTranscript : (!committedText.isEmpty ? committedText : st.transcript)
+            trial.transcript = bestText
+            trial.partials = st.partials
+            trial.error = (endpointReason == "timeout" && bestText.isEmpty) ? (st.error ?? "endpointer timed out with no transcript") : nil
+
+            if let p = st.firstPartialNs { trial.firstPartialMs = round3(msBetween(onsetNs, p)) }
+            if let t = st.triggerNs { trial.interruptMs = round3(msBetween(onsetNs, t)) }
+            if let c = st.correctIntentNs { trial.earliestCorrectIntentMs = round3(msBetween(audioEndNs, c)) }
+
+            trial.lastVoicedFromOnsetMs = round3(msBetween(onsetNs, effectiveLastVoicedNs))
+            trial.endpointAfterLastVoicedMs = round3(msBetween(effectiveLastVoicedNs, commitNs))
+            trial.onsetToEndpointMs = round3(msBetween(onsetNs, commitNs))
+            trial.localParseMs = round3(msBetween(parseStartNs, parseEndNs))
+            trial.lastVoicedToParseMs = round3(msBetween(effectiveLastVoicedNs, parseEndNs))
+            trial.endpointReason = endpointReason
+
+            if let f = st.finalNs {
+                trial.endpointToFinalMs = round3(msBetween(commitNs, f))
+                trial.finalAfterAudioEndMs = round3(msBetween(audioEndNs, f))
+                trial.routeMs = trial.localParseMs
+                trial.finalPlusRouteMs = round3(msBetween(audioEndNs, f) + (trial.localParseMs ?? 0))
+            }
+
+            trial.intent = parsedIntent.isEmpty ? Self.route(bestText) : parsedIntent
+            trial.intentCorrect = trial.intent == spec.expectedIntent
+            trial.wordAccuracyPct = round3(Self.wordAccuracy(spec.text, bestText))
+            return trial
+        }
+    }
+
     private func printTable(_ r: SpeechReport, path: String?) {
         let line = " " + String(repeating: "─", count: 104) + "\n"
-        var out = "\n Project Mach — Benchmark E (on-device streaming speech)   voice \(r.synthesis["voice"] ?? "?") · \(r.trials.count) trials · 20 ms chunks\n" + line
+        let isProduction = r.benchmarkMode == "production-path"
+        let title = isProduction
+            ? "Project Mach — Benchmark E (production-path adaptive endpointing)"
+            : "Project Mach — Benchmark E (on-device streaming speech)"
+        var out = "\n \(title)   voice \(r.synthesis["voice"] ?? "?") · \(r.trials.count) trials · 20 ms chunks\n" + line
         out += " \(padCol("metric", 44)) \(padCol("n", 4))     mean      p50      p95   budget (primary/stretch)\n" + line
         func row(_ name: String, _ s: LatencyStats?, _ budget: String) {
             out += " \(padCol(name, 44)) \(padCol(s.map { "\($0.count)" } ?? "-", 4)) \(fmtMs(s?.meanMs)) \(fmtMs(s?.medianMs)) \(fmtMs(s?.p95Ms))   \(budget)\n"
         }
-        row("speech-partial (onset → first partial)", r.speechPartial, "100 / 50 ms")
-        row("speech-interrupt (onset → stop/wait trigger)", r.speechInterrupt, "100 / 50 ms")
-        row("speech-simple (audio end → final + route)", r.speechSimple, "200 / 100 ms")
-        row("all commands: audio end → final", r.finalAfterAudioEndAll, "")
-        row("complex command: audio end → final + route", r.complexFinalPlusRoute, "")
+        if isProduction {
+            row("speech onset → first partial", r.speechPartial, "100 / 50 ms")
+            row("speech-interrupt (onset → stop/wait)", r.speechInterrupt, "100 / 50 ms")
+            row("speech onset → last voiced sample", r.voicedDuration, "(utterance length)")
+            row("last voiced → adaptive endpoint commit", r.endpointAfterLastVoiced, "VAD 1150ms + settle")
+            row("endpoint commit → local command parse", r.localCommandParse, "< 1 ms")
+            row("last voiced → local command parse (e2e)", r.lastVoicedToCommandParse, "honest live path")
+        } else {
+            row("speech-partial (onset → first partial)", r.speechPartial, "100 / 50 ms")
+            row("speech-interrupt (onset → stop/wait trigger)", r.speechInterrupt, "100 / 50 ms")
+            row("speech-simple (audio end → final + route)", r.speechSimple, "200 / 100 ms")
+            row("all commands: audio end → final", r.finalAfterAudioEndAll, "")
+            row("complex command: audio end → final + route", r.complexFinalPlusRoute, "")
+        }
         out += line
         out += String(format: " word accuracy %.1f%%   intent accuracy %.1f%%\n", r.wordAccuracyPct, r.intentAccuracyPct)
         for c in r.commands {
@@ -476,6 +808,19 @@ final class SpeechRunner: @unchecked Sendable {
     }
 
     private func push(_ r: SpeechReport) {
+        let isProduction = r.benchmarkMode == "production-path"
+        if isProduction {
+            if let s = r.lastVoicedToCommandParse {
+                DashboardClient.shared.recordBenchmark(
+                    suite: "E", name: "E-speech-production-path", tag: r.runTag,
+                    agent: "SFSpeechRecognizer(on-device+adaptive-VAD)", stats: s,
+                    accuracyPct: r.intentAccuracyPct,
+                    config: "mode=production-path voice=\(r.synthesis["voice"] ?? "?") rate=\(r.synthesis["rateWpm"] ?? "?") chunks=20ms trials=\(r.trials.count)",
+                    notes: "partial p50 \(r.speechPartial?.medianMs ?? 0) ms · endpoint p50 \(r.endpointAfterLastVoiced?.medianMs ?? 0) ms · parse p50 \(r.localCommandParse?.medianMs ?? 0) ms · word acc \(r.wordAccuracyPct)%")
+            }
+            benchLog("speech-e", "pushed production-path suite E benchmark")
+            return
+        }
         if let s = r.speechSimple {
             DashboardClient.shared.recordBenchmark(
                 suite: "E", name: "E-speech-ondevice", tag: r.runTag, agent: "SFSpeechRecognizer(on-device)", stats: s,

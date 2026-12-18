@@ -21,6 +21,7 @@ final class GoalObservation {
     let isLightweight: Bool
     var focusHandle: AXUIElement? { tree.focus?.handle }
     var focusedNode: UniversalAppObserver.Node? { tree.focus }
+    var maskedScreenRects: [CGRect] { tree.masked }
 
     private static func selectionOf(_ node: UniversalAppObserver.Node?) -> String? {
         guard let node, !node.secure,
@@ -97,6 +98,17 @@ final class GoalObservation {
         return try UniversalAppObserver.validate(entry, context: context).handle
     }
 
+    func backgroundElement(_ id: Int) -> UniversalAppObserver.Node? {
+        guard let entry = tree.byID[id], !entry.isMenu, !entry.secure,
+              context.windowID != kCGNullWindowID else { return nil }
+        return entry
+    }
+
+    func backgroundMenuItem(_ id: Int) -> AXUIElement? {
+        guard let entry = tree.byID[id], entry.isMenu else { return nil }
+        return entry.handle
+    }
+
     func verifyFocus() throws {
         let live = UniversalAppObserver.focus(in: context)
         guard !snapshot.secureFocus, !live.secure,
@@ -133,56 +145,17 @@ final class GoalObservation {
         let value: UniversalAppObserver.Discovery
     }
 
-    private static let cloudCIContext: CIContext = {
-        if let device = MTLCreateSystemDefaultDevice() {
-            return CIContext(mtlDevice: device, options: [.cacheIntermediates: false])
-        }
-        return CIContext(options: [.cacheIntermediates: false])
-    }()
-
     /// Fast 1024px / 0.62-quality GPU JPEG crop for cloud vision prefill (~45% smaller upload)
     /// while preserving original capture pixelRect so 0...1000 coordinates map with pixel accuracy.
+    /// Routed through `ObservationImage.maskedCrop` so secure-field redaction is centralized.
     static func fastCloudCrop(_ frame: CapturedFrame, masking secure: [CGRect],
                               maxDimension: CGFloat = 1024, quality: CGFloat = 0.62) throws -> DeepSeekCloudBrain.Crop {
-        let bounds = frame.contentPixels.integral.intersection(CGRect(
-            x: 0, y: 0, width: frame.texture.width, height: frame.texture.height
-        ))
-        let input = CIImage(cvPixelBuffer: frame.pixelBuffer)
-        guard !bounds.isEmpty, input.extent.contains(bounds),
-              let space = CGColorSpace(name: CGColorSpace.sRGB) else {
-            throw DesktopStateEngine.Failure.offDisplay
-        }
-        let screen = frame.screenFrame
-        let masks = secure.map { rect in
-            CGRect(x: (rect.minX - screen.minX) * bounds.width / screen.width,
-                   y: (screen.maxY - rect.maxY) * bounds.height / screen.height,
-                   width: rect.width * bounds.width / screen.width,
-                   height: rect.height * bounds.height / screen.height)
-        }
-        let ciRect = CGRect(x: bounds.minX, y: input.extent.height - bounds.maxY,
-                            width: bounds.width, height: bounds.height)
-        var image = input.cropped(to: ciRect)
-            .transformed(by: .init(translationX: -ciRect.minX, y: -ciRect.minY))
-        for mask in masks {
-            let rect = mask.insetBy(dx: -2, dy: -2).integral.intersection(image.extent)
-            if !rect.isEmpty { image = CIImage(color: .black).cropped(to: rect).composited(over: image) }
-        }
-        let maxSide = max(image.extent.width, image.extent.height)
-        if maxSide > maxDimension {
-            let factor = maxDimension / maxSide
-            let width = max(1, (image.extent.width * factor).rounded())
-            let height = max(1, (image.extent.height * factor).rounded())
-            let sy = height / bounds.height
-            image = image.clampedToExtent().applyingFilter("CILanczosScaleTransform", parameters: [
-                kCIInputScaleKey: sy, kCIInputAspectRatioKey: width / bounds.width / sy
-            ]).cropped(to: CGRect(x: 0, y: 0, width: width, height: height))
-        }
-        let qualityKey = CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String)
-        guard let data = cloudCIContext.jpegRepresentation(of: image, colorSpace: space,
-                                                           options: [qualityKey: quality]) else {
-            throw DesktopStateEngine.Failure.offDisplay
-        }
-        return .init(jpeg: data, pixelRect: bounds)
+        try ObservationImage.maskedCrop(
+            frame,
+            maskingScreenRects: secure,
+            maxDimension: maxDimension,
+            quality: quality
+        )
     }
 
     /// Lightweight observation for intermediate semantic-reflex batch steps:

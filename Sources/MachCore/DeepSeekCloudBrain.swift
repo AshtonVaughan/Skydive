@@ -253,12 +253,18 @@ package enum PlanningModel: String, Codable, Sendable {
 }
 
 private enum CloudError: LocalizedError {
-    case missingKey, invalidCrop, invalidContext, invalidSession, invalidAction, invalidStream, http(Int)
+    case missingKey, missingKeyForProvider(ModelProviderID), invalidConfiguration(String)
+    case invalidCrop, invalidContext, invalidSession, invalidAction, invalidStream, http(Int)
 
     var errorDescription: String? {
         switch self {
         case .missingKey:
             return "Set DEEPSEEK_API_KEY or OPENROUTER_API_KEY, or store it as a generic password in Keychain under service ProjectMach and the corresponding account name."
+        case .missingKeyForProvider(let provider):
+            let preset = ProviderRegistry.preset(for: provider)
+            return "Set \(preset.environmentVariable) or store your \(preset.displayName) API key in Settings (Keychain)."
+        case .invalidConfiguration(let detail):
+            return detail
         case .invalidCrop: return "Cannot encode an empty or invalid dirty region."
         case .invalidContext: return "Desktop elements need unique nonnegative IDs and valid frames."
         case .invalidSession: return "Conversation history must be a JSON object."
@@ -321,7 +327,7 @@ package struct ActionDecoder {
                 throw CloudError.invalidStream
             }
             if let reason = chunk.choices.first?.finish_reason {
-                if reason == "stop" {
+                if reason == "stop" || reason == "end_turn" {
                     finishedNormally = true
                 } else if reason == "length", planning, count > 0 {
                     truncatedAtLength = true
@@ -341,11 +347,29 @@ package struct ActionDecoder {
         return result
     }
 
+    /// Feeds a complete non-streaming response body (such as Anthropic `/v1/messages`
+    /// `content[].text`) through the exact same line parser and protocol validator.
+    package mutating func receiveFullText(_ text: String, elapsedMs: Double,
+                                          truncated: Bool = false) throws -> [DesktopAction] {
+        guard !ended else { throw CloudError.invalidStream }
+        if !text.isEmpty {
+            if ttftMs == nil { ttftMs = elapsedMs }
+            pending.append(text)
+        }
+        if truncated {
+            truncatedAtLength = true
+        } else {
+            finishedNormally = true
+        }
+        return try finalizeStream(fromEOF: false)
+    }
+
     private mutating func finalizeStream(fromEOF: Bool) throws -> [DesktopAction] {
         if !pending.isEmpty {
             pending.append("\n")
         }
         var result = try drainLines(isFinal: true)
+        if ended { return result }
         if let verb = pendingDSMLVerb {
             let combined = Self.composeDSMLCommand(verb: verb, params: pendingDSMLParams)
             pendingDSMLVerb = nil
@@ -705,30 +729,82 @@ public struct DeepSeekCloudBrain: Sendable {
         }
     }
 
-    private static let imageContext = CIContext(options: [.cacheIntermediates: false])
-
     /// Clip first, then union damage in top-left texture pixels. Never substitute the full frame for no damage.
-    public static func dirtyJPEG(_ buffer: CVPixelBuffer, dirtyRects: [CGRect]) async throws -> Crop {
+    /// Any `redactionRects` (in top-left buffer pixel coordinates) are masked opaque black via
+    /// `ObservationImage.encodedMaskedJPEG` before JPEG encoding.
+    public static func dirtyJPEG(_ buffer: CVPixelBuffer, dirtyRects: [CGRect],
+                                 redactionRects: [CGRect] = []) async throws -> Crop {
         try Task.checkCancellation()
-        let image = CIImage(cvPixelBuffer: buffer)
+        let extent = CGRect(x: 0, y: 0, width: CVPixelBufferGetWidth(buffer),
+                            height: CVPixelBufferGetHeight(buffer))
         let rect = dirtyRects.reduce(CGRect.null) { bounds, dirty in
             guard !dirty.isEmpty, dirty.origin.x.isFinite, dirty.origin.y.isFinite,
                   dirty.width.isFinite, dirty.height.isFinite else { return bounds }
-            let clipped = image.extent.intersection(dirty)
+            let clipped = extent.intersection(dirty)
             return clipped.isEmpty ? bounds : bounds.union(clipped)
         }.integral
         guard !rect.isEmpty else { throw CloudError.invalidCrop }
-        let ciRect = CGRect(x: rect.minX, y: image.extent.height - rect.maxY,
-                            width: rect.width, height: rect.height)
-        guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
-              let jpeg = imageContext.jpegRepresentation(
-            of: image.cropped(to: ciRect), colorSpace: colorSpace,
-            options: [.init(rawValue: kCGImageDestinationLossyCompressionQuality as String): 0.8]
-        ) else { throw CloudError.invalidCrop }
-        return Crop(jpeg: jpeg, pixelRect: rect)
+        do {
+            let jpeg = try ObservationImage.encodedMaskedJPEG(
+                buffer, bounds: rect, redactionPixelRects: redactionRects, quality: 0.8
+            )
+            return Crop(jpeg: jpeg, pixelRect: rect)
+        } catch {
+            throw CloudError.invalidCrop
+        }
     }
 
-    public init() {}
+    package struct BrainConfig: Sendable, Equatable {
+        package var provider: ModelProviderID
+        package var customBaseURL: String
+        package var customModelName: String
+
+        package static let `default` = BrainConfig()
+
+        package init(
+            provider: ModelProviderID = .deepseek,
+            customBaseURL: String = "",
+            customModelName: String = ""
+        ) {
+            self.provider = provider
+            self.customBaseURL = customBaseURL
+            self.customModelName = customModelName
+        }
+
+        package static func fromSettings(_ settings: AppSettings) -> BrainConfig {
+            BrainConfig(
+                provider: settings.provider,
+                customBaseURL: settings.customBaseURL,
+                customModelName: settings.customModelName
+            )
+        }
+    }
+
+    package let config: BrainConfig
+
+    public init() {
+        self.config = .default
+    }
+
+    package init(config: BrainConfig) {
+        self.config = config
+    }
+
+    package init(
+        provider: ModelProviderID = .deepseek,
+        customBaseURL: String = "",
+        customModelName: String = ""
+    ) {
+        self.config = BrainConfig(
+            provider: provider,
+            customBaseURL: customBaseURL,
+            customModelName: customModelName
+        )
+    }
+
+    package static func fromSettings(_ settings: AppSettings) -> DeepSeekCloudBrain {
+        DeepSeekCloudBrain(config: .fromSettings(settings))
+    }
 
     /// URLSession negotiates HTTP/2 over TLS and reuses the connection between prompts.
     private static let session: URLSession = {
@@ -747,11 +823,13 @@ public struct DeepSeekCloudBrain: Sendable {
                         thinking: Bool = false, pushDashboard: Bool = false,
                         customInstructions: String = "",
                         onTiming: (@Sendable (Timing) -> Void)? = nil) -> AsyncThrowingStream<DesktopAction, Error> {
-        AsyncThrowingStream { stream in
+        let activeConfig = config
+        return AsyncThrowingStream { stream in
             let producer = Task(priority: .utility) {
                 do {
                     let timing = try await Self.consume(prompt: prompt, context: context, crop: crop,
                                                         model: thinking ? .thinking : .flash,
+                                                        config: activeConfig,
                                                         customInstructions: customInstructions) {
                         stream.yield($0)
                     }
@@ -772,6 +850,7 @@ public struct DeepSeekCloudBrain: Sendable {
         var result: [DesktopAction] = []
         let timing = try await Self.consume(prompt: prompt, context: context, crop: crop,
                                             model: thinking ? .thinking : .flash,
+                                            config: config,
                                             customInstructions: customInstructions) {
             result.append($0)
         }
@@ -787,8 +866,69 @@ public struct DeepSeekCloudBrain: Sendable {
         var actions: [DesktopAction] = []
         let timing = try await Self.consume(prompt: prompt, context: context, crop: crop,
                                             model: model, stateJSON: stateJSON, sessionJSON: sessionJSON,
+                                            config: config,
                                             customInstructions: customInstructions) {
             actions.append($0)
+        }
+        return Reply(actions: actions, timing: timing)
+    }
+
+    /// Multi-turn planning request routed through the configured BYOK provider
+    /// (OpenAI-compatible or Anthropic `/v1/messages`), supporting history and optional zoom crops.
+    package func planTurn(systemPrompt: String,
+                          history: [(userSummary: String, assistantLines: [String])],
+                          stateJSON: String,
+                          crop: Crop? = nil,
+                          zoomCrop: Crop? = nil,
+                          context: StructuredDesktopContext,
+                          model: PlanningModel = .flash,
+                          onAction: (@Sendable (DesktopAction) -> Void)? = nil) async throws -> Reply {
+        try Task.checkCancellation()
+        guard context.visibleElements.allSatisfy({ context.element($0.id) != nil }),
+              (try? JSONSerialization.jsonObject(with: Data(stateJSON.utf8))) is [String: Any]
+        else { throw CloudError.invalidContext }
+
+        let resolved = try await Self.resolveCredentials(for: config)
+        let speed: ModelSpeed = model.thinkingEnabled ? .deep : .fast
+        let modelID = ProviderRegistry.resolvedModel(
+            for: resolved.provider, speed: speed, customModelName: config.customModelName
+        )
+        guard !modelID.isEmpty else {
+            let name = ProviderRegistry.preset(for: resolved.provider).displayName
+            throw CloudError.invalidConfiguration("Set a model name for \(name) in Settings.")
+        }
+        guard let endpoint = ProviderRegistry.resolvedEndpoint(
+            for: resolved.provider, customBaseURL: config.customBaseURL
+        ) else {
+            let name = ProviderRegistry.preset(for: resolved.provider).displayName
+            throw CloudError.invalidConfiguration("Set a valid Base URL for \(name) in Settings.")
+        }
+
+        let images = [crop?.jpeg, zoomCrop?.jpeg].compactMap { $0 }
+        let preset = ProviderRegistry.preset(for: resolved.provider)
+        let request = try Self.makeProviderURLRequest(
+            endpoint: endpoint,
+            wireFormat: preset.wireFormat,
+            provider: resolved.provider,
+            apiKey: resolved.apiKey,
+            modelID: modelID,
+            planningModel: model,
+            systemPrompt: systemPrompt,
+            history: history,
+            userText: stateJSON,
+            imagesJPEG: images
+        )
+        let rect = (crop ?? zoomCrop)?.pixelRect
+        var actions: [DesktopAction] = []
+        let timing = try await Self.executeWithRetry(
+            request: request,
+            wireFormat: preset.wireFormat,
+            planning: true,
+            context: context,
+            imageRect: rect
+        ) { action in
+            actions.append(action)
+            onAction?(action)
         }
         return Reply(actions: actions, timing: timing)
     }
@@ -852,17 +992,35 @@ public struct DeepSeekCloudBrain: Sendable {
         return false
     }
 
-    private static func consume(prompt: String, context: StructuredDesktopContext?, crop: Crop?,
-                                model: PlanningModel, stateJSON: String? = nil, sessionJSON: String? = nil,
-                                customInstructions: String, emit: (DesktopAction) -> Void) async throws -> Timing {
+    private struct AnthropicResponse: Decodable {
+        struct ContentBlock: Decodable {
+            let type: String
+            let text: String?
+        }
+        let content: [ContentBlock]
+        let stop_reason: String?
+    }
+
+    private static func executeWithRetry(
+        request: URLRequest,
+        wireFormat: ProviderWireFormat,
+        planning: Bool,
+        context: StructuredDesktopContext?,
+        imageRect: CGRect?,
+        emit: (DesktopAction) -> Void
+    ) async throws -> Timing {
         var lastError: Error?
         for attempt in 0..<2 {
             try Task.checkCancellation()
             var buffered: [DesktopAction] = []
             do {
-                let timing = try await consumeOnce(prompt: prompt, context: context, crop: crop,
-                                                   model: model, stateJSON: stateJSON, sessionJSON: sessionJSON,
-                                                   customInstructions: customInstructions) { action in
+                let timing = try await executeOnce(
+                    request: request,
+                    wireFormat: wireFormat,
+                    planning: planning,
+                    context: context,
+                    imageRect: imageRect
+                ) { action in
                     buffered.append(action)
                 }
                 for action in buffered { emit(action) }
@@ -879,25 +1037,54 @@ public struct DeepSeekCloudBrain: Sendable {
         throw lastError ?? CloudError.invalidStream
     }
 
-    private static func consumeOnce(prompt: String, context: StructuredDesktopContext?, crop: Crop?,
-                                    model: PlanningModel, stateJSON: String?, sessionJSON: String?,
-                                    customInstructions: String, emit: (DesktopAction) -> Void) async throws -> Timing {
-        try Task.checkCancellation()
-        let request = try await request(prompt: prompt, context: context, crop: crop, model: model,
-                                        stateJSON: stateJSON, sessionJSON: sessionJSON,
-                                        customInstructions: customInstructions)
+    private static func executeOnce(
+        request: URLRequest,
+        wireFormat: ProviderWireFormat,
+        planning: Bool,
+        context: StructuredDesktopContext?,
+        imageRect: CGRect?,
+        emit: (DesktopAction) -> Void
+    ) async throws -> Timing {
         try Task.checkCancellation()
         let start = MachClock.nowNanos()
+        if wireFormat == .anthropic {
+            let (data, response) = try await session.data(for: request)
+            try Task.checkCancellation()
+            guard let http = response as? HTTPURLResponse else { throw CloudError.invalidStream }
+            guard (200..<300).contains(http.statusCode) else { throw CloudError.http(http.statusCode) }
+            guard let decoded = try? JSONDecoder().decode(AnthropicResponse.self, from: data) else {
+                throw CloudError.invalidStream
+            }
+            let text = decoded.content
+                .compactMap { $0.text }
+                .joined(separator: "\n")
+            let elapsed = MachClock.elapsedMs(since: start)
+            var decoder = ActionDecoder(planning: planning)
+            var firstActionMs: Double?
+            let actions = try decoder.receiveFullText(
+                text, elapsedMs: elapsed, truncated: decoded.stop_reason == "max_tokens"
+            )
+            for action in actions {
+                let resolved = try resolveModelAction(action, context: context, imageRect: imageRect)
+                if firstActionMs == nil { firstActionMs = MachClock.elapsedMs(since: start) }
+                emit(resolved)
+            }
+            guard decoder.ended, let ttftMs = decoder.ttftMs, let firstActionMs else {
+                throw CloudError.invalidStream
+            }
+            return Timing(ttftMs: ttftMs, firstActionMs: firstActionMs, totalMs: MachClock.elapsedMs(since: start))
+        }
+
         let (bytes, response) = try await session.bytes(for: request)
         defer { bytes.task.cancel() }
         guard let http = response as? HTTPURLResponse else { throw CloudError.invalidStream }
         guard (200..<300).contains(http.statusCode) else { throw CloudError.http(http.statusCode) }
-        var decoder = ActionDecoder(planning: stateJSON != nil)
+        var decoder = ActionDecoder(planning: planning)
         var firstActionMs: Double?
         for try await line in bytes.lines {
             try Task.checkCancellation()
             for action in try decoder.receive(line, elapsedMs: MachClock.elapsedMs(since: start)) {
-                let resolved = try resolveModelAction(action, context: context, imageRect: crop?.pixelRect)
+                let resolved = try resolveModelAction(action, context: context, imageRect: imageRect)
                 if firstActionMs == nil { firstActionMs = MachClock.elapsedMs(since: start) }
                 emit(resolved)
             }
@@ -909,7 +1096,7 @@ public struct DeepSeekCloudBrain: Sendable {
         }
         if decoder.canFinishAtEOF {
             for action in try decoder.finishEOF() {
-                let resolved = try resolveModelAction(action, context: context, imageRect: crop?.pixelRect)
+                let resolved = try resolveModelAction(action, context: context, imageRect: imageRect)
                 if firstActionMs == nil { firstActionMs = MachClock.elapsedMs(since: start) }
                 emit(resolved)
             }
@@ -921,52 +1108,74 @@ public struct DeepSeekCloudBrain: Sendable {
         throw CloudError.invalidStream
     }
 
-    private enum Provider: CaseIterable {
-        case deepSeek, openRouter
-
-        var account: String {
-            switch self {
-            case .deepSeek: return DeepSeekKeychain.account
-            case .openRouter: return "OPENROUTER_API_KEY"
-            }
-        }
-
-        var endpoint: URL {
-            switch self {
-            case .deepSeek: return URL(string: "https://api.deepseek.com/chat/completions")!
-            case .openRouter: return URL(string: "https://openrouter.ai/api/v1/chat/completions")!
-            }
-        }
+    private static func consume(prompt: String, context: StructuredDesktopContext?, crop: Crop?,
+                                model: PlanningModel, stateJSON: String? = nil, sessionJSON: String? = nil,
+                                config: BrainConfig = .default,
+                                customInstructions: String, emit: (DesktopAction) -> Void) async throws -> Timing {
+        try Task.checkCancellation()
+        let (request, wireFormat) = try await buildRequest(
+            prompt: prompt, context: context, crop: crop, model: model,
+            stateJSON: stateJSON, sessionJSON: sessionJSON, config: config,
+            customInstructions: customInstructions
+        )
+        return try await executeWithRetry(
+            request: request,
+            wireFormat: wireFormat,
+            planning: stateJSON != nil,
+            context: context,
+            imageRect: crop?.pixelRect,
+            emit: emit
+        )
     }
 
-    private static func credentials() async throws -> (Provider, String) {
-        func fromEnvironment() -> (Provider, String)? {
-            let env = ProcessInfo.processInfo.environment
-            for provider in Provider.allCases {
-                if let key = DeepSeekKeychain.sanitized(env[provider.account]) { return (provider, key) }
-            }
-            return nil
+    private struct ResolvedCredentials: Sendable {
+        let provider: ModelProviderID
+        let apiKey: String?
+    }
+
+    private static func loadKeySync(for provider: ModelProviderID) -> String? {
+        let preset = ProviderRegistry.preset(for: provider)
+        let env = ProcessInfo.processInfo.environment
+        let envKey = DeepSeekKeychain.sanitized(env[preset.environmentVariable])
+        let isApp = Bundle.main.bundlePath.hasSuffix(".app")
+        if isApp {
+            return DeepSeekKeychain.load(provider: provider) ?? envKey
         }
-        // Respect shell overrides for explicit CLI invocations. The desktop
-        // app uses the credential saved in Settings across process launches.
-        if !Bundle.main.bundlePath.hasSuffix(".app"), let keys = fromEnvironment() { return keys }
-        // Even a noninteractive Keychain lookup can block. Allow a revoked
-        // request to leave promptly while the synchronous lookup completes.
-        let lookup = AsyncStream<(Provider, String)> { result in
+        return envKey ?? DeepSeekKeychain.load(provider: provider)
+    }
+
+    private static func resolveCredentials(for config: BrainConfig) async throws -> ResolvedCredentials {
+        let targetProvider = config.provider
+        let preset = ProviderRegistry.preset(for: targetProvider)
+        let allowOpenRouterFallback = config == .default
+
+        let lookup = AsyncStream<ResolvedCredentials?> { result in
             DispatchQueue.global(qos: .utility).async {
                 defer { result.finish() }
-                for provider in Provider.allCases {
-                    if let key = DeepSeekKeychain.read(account: provider.account) {
-                        result.yield((provider, key))
-                        return
-                    }
+                if let key = loadKeySync(for: targetProvider) {
+                    result.yield(ResolvedCredentials(provider: targetProvider, apiKey: key))
+                    return
                 }
+                if allowOpenRouterFallback, let orKey = loadKeySync(for: .openrouter) {
+                    result.yield(ResolvedCredentials(provider: .openrouter, apiKey: orKey))
+                    return
+                }
+                if !preset.requiresAPIKey {
+                    result.yield(ResolvedCredentials(provider: targetProvider, apiKey: nil))
+                    return
+                }
+                result.yield(nil)
             }
         }
-        for await credential in lookup { return credential }
+        for await resolved in lookup {
+            try Task.checkCancellation()
+            if let resolved { return resolved }
+        }
         try Task.checkCancellation()
-        if let keys = fromEnvironment() { return keys }
-        throw CloudError.missingKey
+        if allowOpenRouterFallback {
+            throw CloudError.missingKey
+        }
+        throw CloudError.missingKeyForProvider(targetProvider)
     }
 
     private static func routeInstruction(image: Bool, closedLoop: Bool) -> String {
@@ -1066,11 +1275,14 @@ public struct DeepSeekCloudBrain: Sendable {
         """
     }
 
-    /// Construct the exact production payload independently of credentials.
-    /// The planner state already contains the observation's element table.
-    package static func requestBody(prompt: String, context: StructuredDesktopContext?, crop: Crop?,
-                                    model: PlanningModel, stateJSON: String?, sessionJSON: String? = nil,
-                                    openRouter: Bool = false, customInstructions: String = "") throws -> Data {
+    private static func buildPromptComponents(
+        prompt: String,
+        context: StructuredDesktopContext?,
+        hasImage: Bool,
+        stateJSON: String?,
+        sessionJSON: String?,
+        customInstructions: String
+    ) throws -> (instruction: String, task: String) {
         var instruction: String
         let task: String
         if let stateJSON {
@@ -1084,9 +1296,9 @@ public struct DeepSeekCloudBrain: Sendable {
                 turn["sessionHistory"] = history
             }
             task = String(decoding: try JSONSerialization.data(withJSONObject: turn, options: .sortedKeys), as: UTF8.self)
-            instruction = planningInstruction(image: crop != nil)
+            instruction = planningInstruction(image: hasImage)
         } else {
-            instruction = routeInstruction(image: crop != nil, closedLoop: context?.stepHistory != nil)
+            instruction = routeInstruction(image: hasImage, closedLoop: context?.stepHistory != nil)
             if let context {
                 let json = try context.json()
                 task = context.objective == prompt ? json : prompt + "\n" + json
@@ -1102,6 +1314,138 @@ public struct DeepSeekCloudBrain: Sendable {
             \(preferences)
             """
         }
+        return (instruction, task)
+    }
+
+    private static func serializeProviderBody(
+        wireFormat: ProviderWireFormat,
+        provider: ModelProviderID,
+        modelID: String,
+        planningModel: PlanningModel,
+        systemPrompt: String,
+        history: [(userSummary: String, assistantLines: [String])],
+        userText: String,
+        imagesJPEG: [Data]
+    ) throws -> Data {
+        switch wireFormat {
+        case .anthropic:
+            var messages: [[String: Any]] = []
+            for turn in history {
+                messages.append(["role": "user", "content": "[Frame omitted] " + turn.userSummary])
+                messages.append(["role": "assistant", "content": turn.assistantLines.joined(separator: "\n")])
+            }
+            let currentContent: Any
+            if imagesJPEG.isEmpty {
+                currentContent = userText
+            } else {
+                var blocks: [[String: Any]] = [["type": "text", "text": userText]]
+                for jpeg in imagesJPEG {
+                    blocks.append([
+                        "type": "image",
+                        "source": [
+                            "type": "base64",
+                            "media_type": "image/jpeg",
+                            "data": jpeg.base64EncodedString()
+                        ]
+                    ])
+                }
+                currentContent = blocks
+            }
+            messages.append(["role": "user", "content": currentContent])
+            let body: [String: Any] = [
+                "model": modelID,
+                "max_tokens": planningModel.tokenLimit,
+                "system": systemPrompt,
+                "messages": messages
+            ]
+            return try JSONSerialization.data(withJSONObject: body)
+
+        case .openAICompatible:
+            var messages: [[String: Any]] = [["role": "system", "content": systemPrompt]]
+            for turn in history {
+                messages.append(["role": "user", "content": "[Frame omitted] " + turn.userSummary])
+                messages.append(["role": "assistant", "content": turn.assistantLines.joined(separator: "\n")])
+            }
+            let currentContent: Any
+            if imagesJPEG.isEmpty {
+                currentContent = userText
+            } else {
+                var blocks: [[String: Any]] = [["type": "text", "text": userText]]
+                for jpeg in imagesJPEG {
+                    blocks.append([
+                        "type": "image_url",
+                        "image_url": ["url": "data:image/jpeg;base64," + jpeg.base64EncodedString()]
+                    ])
+                }
+                currentContent = blocks
+            }
+            messages.append(["role": "user", "content": currentContent])
+            var body: [String: Any] = [
+                "model": modelID,
+                "stream": true,
+                "max_tokens": planningModel.tokenLimit,
+                "messages": messages
+            ]
+            if provider == .deepseek {
+                body["thinking"] = ["type": planningModel.thinkingEnabled ? "enabled" : "disabled"]
+            } else if provider == .openrouter {
+                body["reasoning"] = ["enabled": planningModel.thinkingEnabled]
+            }
+            return try JSONSerialization.data(withJSONObject: body)
+        }
+    }
+
+    private static func makeProviderURLRequest(
+        endpoint: URL,
+        wireFormat: ProviderWireFormat,
+        provider: ModelProviderID,
+        apiKey: String?,
+        modelID: String,
+        planningModel: PlanningModel,
+        systemPrompt: String,
+        history: [(userSummary: String, assistantLines: [String])],
+        userText: String,
+        imagesJPEG: [Data]
+    ) throws -> URLRequest {
+        var request = URLRequest(url: endpoint)
+        request.httpMethod = "POST"
+        request.timeoutInterval = planningModel.thinkingEnabled ? 60 : 25
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        switch wireFormat {
+        case .anthropic:
+            if let apiKey, !apiKey.isEmpty {
+                request.setValue(apiKey, forHTTPHeaderField: "x-api-key")
+            }
+            request.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
+            request.setValue("application/json", forHTTPHeaderField: "Accept")
+        case .openAICompatible:
+            if let apiKey, !apiKey.isEmpty {
+                request.setValue("Bearer " + apiKey, forHTTPHeaderField: "Authorization")
+            }
+            request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+        }
+        request.httpBody = try serializeProviderBody(
+            wireFormat: wireFormat,
+            provider: provider,
+            modelID: modelID,
+            planningModel: planningModel,
+            systemPrompt: systemPrompt,
+            history: history,
+            userText: userText,
+            imagesJPEG: imagesJPEG
+        )
+        return request
+    }
+
+    /// Construct the exact production payload independently of credentials.
+    /// The planner state already contains the observation's element table.
+    package static func requestBody(prompt: String, context: StructuredDesktopContext?, crop: Crop?,
+                                    model: PlanningModel, stateJSON: String?, sessionJSON: String? = nil,
+                                    openRouter: Bool = false, customInstructions: String = "") throws -> Data {
+        let (instruction, task) = try buildPromptComponents(
+            prompt: prompt, context: context, hasImage: crop != nil,
+            stateJSON: stateJSON, sessionJSON: sessionJSON, customInstructions: customInstructions
+        )
         let content: Any
         if let crop {
             content = [
@@ -1127,20 +1471,69 @@ public struct DeepSeekCloudBrain: Sendable {
         return try JSONSerialization.data(withJSONObject: body)
     }
 
-    private static func request(prompt: String, context: StructuredDesktopContext?,
-                                crop: Crop?, model: PlanningModel, stateJSON: String?, sessionJSON: String?,
-                                customInstructions: String) async throws -> URLRequest {
-        let (provider, key) = try await credentials()
-        var request = URLRequest(url: provider.endpoint)
-        request.httpMethod = "POST"
-        request.timeoutInterval = model.thinkingEnabled ? 60 : 25
-        request.setValue("Bearer " + key, forHTTPHeaderField: "Authorization")
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
-        request.httpBody = try requestBody(prompt: prompt, context: context, crop: crop, model: model,
-                                           stateJSON: stateJSON, sessionJSON: sessionJSON, openRouter: provider == .openRouter,
-                                           customInstructions: customInstructions)
-        return request
+    /// Construct a provider-aware request body (OpenAI-compatible or Anthropic `/v1/messages`)
+    /// without touching Keychain or the network.
+    package static func requestBody(prompt: String, context: StructuredDesktopContext?, crop: Crop?,
+                                    model: PlanningModel, stateJSON: String?, sessionJSON: String? = nil,
+                                    config: BrainConfig, customInstructions: String = "") throws -> Data {
+        let (instruction, task) = try buildPromptComponents(
+            prompt: prompt, context: context, hasImage: crop != nil,
+            stateJSON: stateJSON, sessionJSON: sessionJSON, customInstructions: customInstructions
+        )
+        let preset = ProviderRegistry.preset(for: config.provider)
+        let speed: ModelSpeed = model.thinkingEnabled ? .deep : .fast
+        let modelID = ProviderRegistry.resolvedModel(
+            for: config.provider, speed: speed, customModelName: config.customModelName
+        )
+        guard !modelID.isEmpty else {
+            throw CloudError.invalidConfiguration("Set a model name for \(preset.displayName) in Settings.")
+        }
+        return try serializeProviderBody(
+            wireFormat: preset.wireFormat,
+            provider: config.provider,
+            modelID: modelID,
+            planningModel: model,
+            systemPrompt: instruction,
+            history: [],
+            userText: task,
+            imagesJPEG: crop.map { [$0.jpeg] } ?? []
+        )
+    }
+
+    private static func buildRequest(prompt: String, context: StructuredDesktopContext?,
+                                     crop: Crop?, model: PlanningModel, stateJSON: String?, sessionJSON: String?,
+                                     config: BrainConfig, customInstructions: String) async throws -> (URLRequest, ProviderWireFormat) {
+        let resolved = try await resolveCredentials(for: config)
+        let preset = ProviderRegistry.preset(for: resolved.provider)
+        let speed: ModelSpeed = model.thinkingEnabled ? .deep : .fast
+        let modelID = ProviderRegistry.resolvedModel(
+            for: resolved.provider, speed: speed, customModelName: config.customModelName
+        )
+        guard !modelID.isEmpty else {
+            throw CloudError.invalidConfiguration("Set a model name for \(preset.displayName) in Settings.")
+        }
+        guard let endpoint = ProviderRegistry.resolvedEndpoint(
+            for: resolved.provider, customBaseURL: config.customBaseURL
+        ) else {
+            throw CloudError.invalidConfiguration("Set a valid Base URL for \(preset.displayName) in Settings.")
+        }
+        let (instruction, task) = try buildPromptComponents(
+            prompt: prompt, context: context, hasImage: crop != nil,
+            stateJSON: stateJSON, sessionJSON: sessionJSON, customInstructions: customInstructions
+        )
+        let urlRequest = try makeProviderURLRequest(
+            endpoint: endpoint,
+            wireFormat: preset.wireFormat,
+            provider: resolved.provider,
+            apiKey: resolved.apiKey,
+            modelID: modelID,
+            planningModel: model,
+            systemPrompt: instruction,
+            history: [],
+            userText: task,
+            imagesJPEG: crop.map { [$0.jpeg] } ?? []
+        )
+        return (urlRequest, preset.wireFormat)
     }
 }
 

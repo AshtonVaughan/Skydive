@@ -8,6 +8,8 @@ package enum OperatingMode: String, CaseIterable, Codable, Sendable {
     case teach = "Teach"
     case observe = "Observe"
     case execute = "Execute"
+    /// Work-in-Background AX mode: executes accessibility actions without stealing the user's cursor.
+    case background = "Background"
 }
 
 package enum ModelSpeed: String, CaseIterable, Codable, Sendable {
@@ -27,6 +29,11 @@ package struct AppSettings: Codable, Equatable, Sendable {
     package var readOnlyNativeToolsEnabled = true
     package var autoSkillDistillationEnabled = true
     package var voiceRepliesEnabled = true
+    package var provider: ModelProviderID = .deepseek
+    package var customBaseURL: String = ""
+    package var customModelName: String = ""
+    package var completedOnboarding: Bool = false
+    package var adaptiveVoiceEndpointing: Bool = true
 
     private enum CodingKeys: String, CodingKey {
         case mode
@@ -39,6 +46,11 @@ package struct AppSettings: Codable, Equatable, Sendable {
         case readOnlyNativeToolsEnabled
         case autoSkillDistillationEnabled
         case voiceRepliesEnabled
+        case provider
+        case customBaseURL
+        case customModelName
+        case completedOnboarding
+        case adaptiveVoiceEndpointing
     }
 
     package init() {}
@@ -56,6 +68,11 @@ package struct AppSettings: Codable, Equatable, Sendable {
         readOnlyNativeToolsEnabled = try values.decodeIfPresent(Bool.self, forKey: .readOnlyNativeToolsEnabled) ?? readOnlyNativeToolsEnabled
         autoSkillDistillationEnabled = try values.decodeIfPresent(Bool.self, forKey: .autoSkillDistillationEnabled) ?? autoSkillDistillationEnabled
         voiceRepliesEnabled = try values.decodeIfPresent(Bool.self, forKey: .voiceRepliesEnabled) ?? voiceRepliesEnabled
+        provider = try values.decodeIfPresent(ModelProviderID.self, forKey: .provider) ?? provider
+        customBaseURL = try values.decodeIfPresent(String.self, forKey: .customBaseURL) ?? customBaseURL
+        customModelName = try values.decodeIfPresent(String.self, forKey: .customModelName) ?? customModelName
+        completedOnboarding = try values.decodeIfPresent(Bool.self, forKey: .completedOnboarding) ?? completedOnboarding
+        adaptiveVoiceEndpointing = try values.decodeIfPresent(Bool.self, forKey: .adaptiveVoiceEndpointing) ?? adaptiveVoiceEndpointing
     }
 
     package func encode(to encoder: Encoder) throws {
@@ -72,6 +89,21 @@ package struct AppSettings: Codable, Equatable, Sendable {
         if !voiceRepliesEnabled {
             try container.encode(voiceRepliesEnabled, forKey: .voiceRepliesEnabled)
         }
+        if provider != .deepseek {
+            try container.encode(provider, forKey: .provider)
+        }
+        if !customBaseURL.isEmpty {
+            try container.encode(customBaseURL, forKey: .customBaseURL)
+        }
+        if !customModelName.isEmpty {
+            try container.encode(customModelName, forKey: .customModelName)
+        }
+        if completedOnboarding {
+            try container.encode(completedOnboarding, forKey: .completedOnboarding)
+        }
+        if !adaptiveVoiceEndpointing {
+            try container.encode(adaptiveVoiceEndpointing, forKey: .adaptiveVoiceEndpointing)
+        }
     }
 }
 
@@ -79,6 +111,14 @@ package struct AppSettings: Codable, Equatable, Sendable {
 /// Commit small edits immediately so quitting never loses a pending setting.
 @MainActor
 package final class AppSettingsStore: ObservableObject {
+    nonisolated package static var defaultSettingsURL: URL {
+        URL.applicationSupportDirectory.appending(path: "Slipstream/settings.json")
+    }
+
+    nonisolated package static var legacySkydiveSettingsURL: URL {
+        URL.applicationSupportDirectory.appending(path: "Skydive/settings.json")
+    }
+
     @Published package var settings: AppSettings {
         didSet {
             guard oldValue != settings else { return }
@@ -86,18 +126,27 @@ package final class AppSettingsStore: ObservableObject {
                 try file.save(settings)
                 saveError = nil
             } catch {
-                saveError = "Couldn’t save settings. Changes apply only until Skydive quits."
+                saveError = "Couldn’t save settings. Changes apply only until Slipstream quits."
             }
         }
     }
     @Published package private(set) var saveError: String?
     private let file: SettingsFile
 
-    package init(file url: URL = URL.applicationSupportDirectory.appending(path: "Skydive/settings.json")) {
+    package init(file url: URL = AppSettingsStore.defaultSettingsURL, legacyFallback: URL? = nil) {
         let file = SettingsFile(url: url)
         self.file = file
+        let fallbackURL = legacyFallback ?? (url == Self.defaultSettingsURL ? Self.legacySkydiveSettingsURL : nil)
         do {
-            settings = try file.read() ?? AppSettings()
+            if let existing = try file.read() {
+                settings = existing
+            } else if let fallbackURL,
+                      FileManager.default.fileExists(atPath: fallbackURL.path),
+                      let migrated = try SettingsFile(url: fallbackURL).read() {
+                settings = migrated
+            } else {
+                settings = AppSettings()
+            }
         } catch {
             // A damaged preference file must never silently re-enable cloud
             // inference or input. Leave it intact until a preference changes.
