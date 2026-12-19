@@ -929,7 +929,7 @@ package final class CoherentAgentEngine {
                         return GoalObservation.DispatchOutcome(sent: ok)
                     }
                     let dispatchApproval: (@MainActor @Sendable (String) async -> Bool)? =
-                        options.onActionApproval != nil ? { _ in true } : options.onApproval
+                        options.onActionApproval != nil ? { @MainActor @Sendable _ in true } : options.onApproval
                     return try await observed.dispatch(
                         turn.action, input: input, answer: answer,
                         overlay: options.overlay, session: activeSession,

@@ -461,7 +461,7 @@ extension GoalObservation {
         func ok(_ sent: Bool) -> DispatchOutcome { DispatchOutcome(sent: sent) }
         let declined = Mutex(false)
         let trackedApproval: (@MainActor @Sendable (String) async -> Bool)? = approveCommand.map { handler in
-            { prompt in
+            { @MainActor @Sendable prompt in
                 let allowed = await handler(prompt)
                 if !allowed { declined.withLock { $0 = true } }
                 return allowed

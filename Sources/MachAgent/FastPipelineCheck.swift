@@ -88,7 +88,16 @@ package enum FastPipelineCheck {
         guard let device = MTLCreateSystemDefaultDevice() else { return }
         // An unstarted pipeline has no frames. Only the predicate can signal.
         let stream = try ScreenCapturePipeline(device: device)
-        defer { await stream.stop() }
+        do {
+            try await checkSettleTiming(stream: stream)
+        } catch {
+            await stream.stop()
+            throw error
+        }
+        await stream.stop()
+    }
+
+    private static func checkSettleTiming(stream: ScreenCapturePipeline) async throws {
         let instant = try await AdaptiveSettle.waitUntilSettled(
             stream: stream, baselineSequence: 0, afterNs: MachClock.nowNanos(),
             profile: AdaptiveSettle.profile(for: .clearOverlay), transitioned: { true })
@@ -110,7 +119,17 @@ package enum FastPipelineCheck {
 
     private static func checkPool() async throws {
         let pool = FastCapturePool()
-        defer { await pool.closeAll() }
+        do {
+            try await checkPoolReuse(pool)
+        } catch {
+            await pool.closeAll()
+            throw error
+        }
+        await pool.closeAll()
+        guard await pool.activeStreamCount == 0 else { throw Failure("Capture survived closeAll().") }
+    }
+
+    private static func checkPoolReuse(_ pool: FastCapturePool) async throws {
         guard await pool.activeStreamCount == 0, await pool.hits == 0, await pool.misses == 0,
               await pool.reuseRate == 0 else { throw Failure("Capture pool was not initially empty.") }
         let invalid = DesktopContext(appPID: getpid(), windowID: kCGNullWindowID, frame: .zero)
@@ -133,7 +152,5 @@ package enum FastPipelineCheck {
         } else {
             print("Live capture check skipped because no capturable foreground window is available.")
         }
-        await pool.closeAll()
-        guard await pool.activeStreamCount == 0 else { throw Failure("Capture survived closeAll().") }
     }
 }

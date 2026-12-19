@@ -669,7 +669,7 @@ private final class SpeechSession: @unchecked Sendable {
         try Task.checkCancellation()
         guard !cancelled.load(ordering: .acquiring) else { throw CancellationError() }
 
-        let options = SpeechAnalyzer.Options(priority: .userInteractive, modelRetention: .lingering)
+        let options = SpeechAnalyzer.Options(priority: .userInitiated, modelRetention: .lingering)
         let analyzer = SpeechAnalyzer(modules: [transcriber], options: options)
         let context = AnalysisContext()
         context.contextualStrings[.general] = SpeechEngine.phrases

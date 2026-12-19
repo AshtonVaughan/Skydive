@@ -437,6 +437,7 @@ package final class LiveMCPBackend: MCPBackend, @unchecked Sendable {
             engine = nil
         }
 
+        @MainActor
         private static func nsColor(named name: String) -> NSColor {
             switch name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
             case "green": return SlipstreamOverlayEngine.green
