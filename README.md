@@ -5,6 +5,8 @@
 **100% Local-Only by default on Apple Silicon — your Mac sees the screen, hears you, and acts with Wi-Fi OFF and $0 API bills.**
 
 <p>
+  <a href="https://github.com/AshtonVaughan/Slipstream/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/AshtonVaughan/Slipstream/actions/workflows/ci.yml/badge.svg" /></a>
+  <a href="https://github.com/AshtonVaughan/Slipstream/releases/latest"><img alt="Release v1.0.0" src="https://img.shields.io/github/v/release/AshtonVaughan/Slipstream?style=flat-square&color=0A84FF" /></a>
   <img alt="100% Local-Only Default" src="https://img.shields.io/badge/Default-100%25%20Local--Only-30D158?style=flat-square" />
   <img alt="macOS 15+ Apple Silicon" src="https://img.shields.io/badge/macOS-15%2B%20Apple%20Silicon-0A84FF?style=flat-square&logo=apple&logoColor=white" />
   <img alt="5.35 MB Native DMG" src="https://img.shields.io/badge/DMG-5.35%20MB%20Native%20Swift-00D4FF?style=flat-square&logo=swift&logoColor=white" />

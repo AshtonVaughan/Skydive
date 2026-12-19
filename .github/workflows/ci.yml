@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-verify:
+    name: Apple Silicon Release Build & Checks
+    runs-on: macos-26
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Print toolchain info
+        run: |
+          sw_vers
+          uname -m
+          swift --version
+          xcodebuild -version
+
+      - name: Verify shell scripts
+        run: bash -n scripts/*.sh
+
+      - name: Verify local Python services
+        run: python3 -m py_compile services/*.py
+
+      - name: Verify dashboard scripts
+        run: |
+          node --check dashboard/initial-state.mjs
+          node --check dashboard/public/app.js
+
+      - name: Build release targets (Swift + Metal 4)
+        run: swift build -c release
+
+      - name: Verify standalone app bundle assembly
+        run: |
+          SLIPSTREAM_CODESIGN_IDENTITY="-" ./scripts/build-app.sh --no-install
+          test -x dist/Slipstream.app/Contents/MacOS/Slipstream
+          if grep -E "SkydiveProjectRoot|/Users/" dist/Slipstream.app/Contents/Info.plist; then
+            echo "Developer path leaked into Info.plist" >&2
+            exit 1
+          fi
+          codesign --verify --strict dist/Slipstream.app
