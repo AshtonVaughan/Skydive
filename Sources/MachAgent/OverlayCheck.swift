@@ -5,7 +5,7 @@ import QuartzCore
 
 @MainActor
 func checkOverlay() async throws {
-    let guide = SkydiveOverlayEngine()
+    let guide = SlipstreamOverlayEngine()
     defer { guide.close() }
     guard guide.panels.count == NSScreen.screens.count, let primary = guide.panels.first,
           let root = primary.contentView, guide.panels.allSatisfy({
@@ -23,7 +23,7 @@ func checkOverlay() async throws {
         throw AgentError("Retained card and leader failed to render.")
     }
     let original = card.frame
-    let green = SkydiveOverlayEngine.green.cgColor
+    let green = SlipstreamOverlayEngine.green.cgColor
     guard guide.handleCommand("Make the background green!"),
           let pixels = card.bitmapImageRepForCachingDisplay(in: card.bounds) else {
         throw AgentError("Could not render retained card.")
@@ -43,7 +43,7 @@ func checkOverlay() async throws {
     var samples: [Double] = []
     for index in 0..<40 {
         let start = MachClock.nowNanos()
-        guide.updateAnnotation(id: "instruction", color: index.isMultiple(of: 2) ? .white : SkydiveOverlayEngine.green)
+        guide.updateAnnotation(id: "instruction", color: index.isMultiple(of: 2) ? .white : SlipstreamOverlayEngine.green)
         card.displayIfNeeded()
         CATransaction.flush()
         samples.append(MachClock.elapsedMs(since: start))

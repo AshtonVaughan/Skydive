@@ -18,7 +18,7 @@ func checkDesktopApp() async throws {
     }
     let target = NSObject()
     let selector = #selector(getter: NSObject.description)
-    let menu = SkydiveMenus.main(target: target, settings: selector, toggle: selector, reset: selector)
+    let menu = SlipstreamMenus.main(target: target, settings: selector, toggle: selector, reset: selector)
     guard let app = menu.items.first?.submenu, let edit = menu.item(withTitle: "Edit")?.submenu,
           app.item(withTitle: "Settings…")?.keyEquivalent == ",",
           app.item(withTitle: "Toggle Capsule")?.keyEquivalentModifierMask == .control,

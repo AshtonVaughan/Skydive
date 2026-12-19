@@ -4,7 +4,7 @@
 // verified from ground truth the driver cannot fake: the HTTP POST received by a local server, the
 // entries of a real .zip, the text of a real PDF (PDFKit), and files on disk.
 //
-// Fixtures live in /tmp/skydive-real-bench (wiped before and after unless --keep-fixtures).
+// Fixtures live in /tmp/slipstream-real-bench (wiped before and after unless --keep-fixtures).
 // The user's clipboard is snapshotted and restored. Apps that were not running are quit afterwards;
 // apps that were running only lose the windows/tabs this benchmark opened.
 //
@@ -20,7 +20,7 @@ import ApplicationServices
 import PDFKit
 import MachShared
 
-let realBenchRoot = URL(fileURLWithPath: "/tmp/skydive-real-bench", isDirectory: true)
+let realBenchRoot = URL(fileURLWithPath: "/tmp/slipstream-real-bench", isDirectory: true)
 
 struct RealAppsOptions {
     var tasks: Set<Int> = [1, 2, 3, 4, 5]
@@ -390,7 +390,7 @@ final class RealAppsRunner: @unchecked Sendable {
             totalClicks: results.map(\.clicks).reduce(0, +), totalKeystrokes: results.map(\.keystrokes).reduce(0, +),
             totalMisclicks: results.map(\.misclicks).reduce(0, +),
             methodology: [
-                "Real apps only: Safari, Finder, TextEdit, Preview, Calculator. Fixtures under /tmp/skydive-real-bench; clipboard snapshotted and restored; apps not running beforehand are quit afterwards.",
+                "Real apps only: Safari, Finder, TextEdit, Preview, Calculator. Fixtures under /tmp/slipstream-real-bench; clipboard snapshotted and restored; apps not running beforehand are quit afterwards.",
                 "Outcomes are verified from ground truth: the JSON body received by the local HTTP server (task 1), entries listed by /usr/bin/zipinfo (task 2), PDFKit text and page count (task 3), file contents on disk (tasks 4–5), plus AX state of the apps.",
                 opts.driver == "reference"
                     ? "Driver = reference: scripted live-AX lookups + CGEvent clicks, drags and keystrokes; menu items via AXPress. Every click requires the topmost window under the point to belong to the target app; every keystroke requires that app frontmost with the expected window focused, and no foreign modal window on screen. Typed fields are read back via AX. This measures the primitives, not a planner, and is not an agent score."
@@ -663,7 +663,7 @@ final class RealAppsRunner: @unchecked Sendable {
 
     static func isFixtureDocument(_ w: AXUIElement) -> Bool {
         let doc = AX.string(w, kAXDocumentAttribute) ?? ""
-        return doc.contains("/tmp/skydive-real-bench") || doc.contains("/private/tmp/skydive-real-bench")
+        return doc.contains("/tmp/slipstream-real-bench") || doc.contains("/private/tmp/slipstream-real-bench")
     }
 
     /// Discard-type buttons only — never "Save", which could write elsewhere.

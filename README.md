@@ -7,7 +7,7 @@
 <p>
   <img alt="100% Local-Only Default" src="https://img.shields.io/badge/Default-100%25%20Local--Only-30D158?style=flat-square" />
   <img alt="macOS 15+ Apple Silicon" src="https://img.shields.io/badge/macOS-15%2B%20Apple%20Silicon-0A84FF?style=flat-square&logo=apple&logoColor=white" />
-  <img alt="5.27 MB Native DMG" src="https://img.shields.io/badge/DMG-5.27%20MB%20Native%20Swift-00D4FF?style=flat-square&logo=swift&logoColor=white" />
+  <img alt="5.35 MB Native DMG" src="https://img.shields.io/badge/DMG-5.35%20MB%20Native%20Swift-00D4FF?style=flat-square&logo=swift&logoColor=white" />
   <img alt="Metal 4 Ready" src="https://img.shields.io/badge/GPU-Metal%204%20(macOS%2026%2B)-FF9F0A?style=flat-square" />
   <img alt="MCP Ready" src="https://img.shields.io/badge/MCP-Stdio%20Ready-BF5AF2?style=flat-square" />
   <img alt="MIT License" src="https://img.shields.io/badge/License-MIT-30D158?style=flat-square" />
@@ -17,7 +17,7 @@
 
 ---
 
-Slipstream is an open-source native macOS computer-use app and Model Context Protocol (MCP) server built for Apple Silicon by **Ashton Vaughan** — distributed as a **5.27 MB** Apple Silicon `.dmg`. It combines zero-copy `ScreenCaptureKit` + Metal perception, background Accessibility co-presence, low-latency on-device voice steering, deterministic human takeover, and **100% local-only reasoning by default** (`localOnly = true`, `Local MLX` `Qwen3.5-9B-4bit` on `127.0.0.1:4791` or `Ollama` `qwen3.5:9b` on `127.0.0.1:11434`).
+Slipstream is an open-source native macOS computer-use app and Model Context Protocol (MCP) server built for Apple Silicon by **Ashton Vaughan** — distributed as a **5.35 MB** Apple Silicon `.dmg`. It combines zero-copy `ScreenCaptureKit` + Metal perception, background Accessibility co-presence, low-latency on-device voice steering, deterministic human takeover, and **100% local-only reasoning by default** (`localOnly = true`, `Local MLX` `Qwen3.5-9B-4bit` on `127.0.0.1:4791` or `Ollama` `qwen3.5:9b` on `127.0.0.1:11434`).
 
 - **Works with Wi-Fi OFF** — perception, voice, grounding, and reasoning all run on your Mac.
 - **$0 API bills** — no subscriptions, no cloud relay, no telemetry.
@@ -82,13 +82,13 @@ Slipstream defaults to **Local-Only Mode** (`localOnly = true`). Cloud BYOK prov
 
 ## Install & Run 100% Local
 
-### 1. One-line Apple Silicon install (**5.27 MB** native `.dmg`)
+### 1. One-line Apple Silicon install (**5.35 MB** native `.dmg`)
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/AshtonVaughan/Slipstream/main/scripts/install.sh | bash
 ```
 
-Installs the latest verified GitHub Release `arm64` DMG (**5.27 MB**, verifying `.sha256` when available), or falls back cleanly to building from source if run before a release binary is published.
+Installs the latest verified GitHub Release `arm64` DMG (**5.35 MB**, verifying `.sha256` when available), or falls back cleanly to building from source if run before a release binary is published.
 
 ### 2. Start your local brain (choose MLX or Ollama — both 0 bytes egress)
 
@@ -125,7 +125,7 @@ Press `⌘,` inside Slipstream to configure macOS permissions (Screen Recording,
 
 ```bash
 ./scripts/build-dmg.sh --version 1.0.0
-# Output (~5.27 MB Apple Silicon DMG):
+# Output (~5.35 MB Apple Silicon DMG):
 #   dist/Slipstream-1.0.0-arm64.dmg
 #   dist/Slipstream-1.0.0-arm64.dmg.sha256
 ```
@@ -289,9 +289,9 @@ Slipstream routes desktop actions through a **6-tier local-first pipeline** so e
 | Path | Contents |
 |---|---|
 | `Sources/MachShared` | `MachClock`, `LatencyStats`, telemetry types |
-| `Sources/MachCore` | `ScreenCapturePipeline`, `MetalPerceptionEngine`, `InputLease`/`InputFence`, `ActionSafetyPolicy`, `VoiceSteeringEngine`, `SpeechEngine`, `ObservationImage`, `ProviderRegistry`, `AdaptiveRouter`, `ExperienceCache`, `UniversalAppObserver`, `SkydiveOverlayEngine` |
+| `Sources/MachCore` | `ScreenCapturePipeline`, `MetalPerceptionEngine`, `InputLease`/`InputFence`, `ActionSafetyPolicy`, `VoiceSteeringEngine`, `SpeechEngine`, `ObservationImage`, `ProviderRegistry`, `AdaptiveRouter`, `ExperienceCache`, `UniversalAppObserver`, `SlipstreamOverlayEngine` |
 | `Sources/MachAgent` | `Slipstream` / `mach-agent` app & CLI (`hud`, `mcp`, `doctor`, `react`, `self-test`, `complete-goal`, `route`, `assist`, `voice`) |
-| `Sources/MachBench` | `mach-bench` suite (Benchmarks A–D, `real-apps`, `ux-guard`, `micro`, `skydive-real`) |
+| `Sources/MachBench` | `mach-bench` suite (Benchmarks A–D, `real-apps`, `ux-guard`, `micro`, `slipstream-real`) |
 | `assets/` | Product screenshots (`slipstream-capsule.png`, `slipstream-practice-sandbox.png`, `slipstream-settings-local.png`) & `1280×640` social banner (`slipstream-social-banner.png`) |
 | `scripts/` | [`build-app.sh`](scripts/build-app.sh) · [`build-dmg.sh`](scripts/build-dmg.sh) · [`install.sh`](scripts/install.sh) · [`generate_icon.swift`](scripts/generate_icon.swift) |
 | `services/` | Local loopback servers: `local_brain_server.py` (MLX `Qwen3.5-9B-4bit` on `127.0.0.1:4791`), `holo_server.py` (Holo-3.1-0.8B MLX on `127.0.0.1:4790`), & scaling benchmark |

@@ -309,7 +309,7 @@ package enum CursorMotion {
 /// handed to Core Animation as keyframes, so interpolation stays on the
 /// compositor with no polling or idle display link.
 @MainActor
-public final class SkydiveCursorOverlay: NSObject {
+public final class SlipstreamCursorOverlay: NSObject {
     public var cursorSpeed: CursorSpeed
     private var canvases: [CursorCanvas] = []
     private var dismissal: Task<Void, Never>?

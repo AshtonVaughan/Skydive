@@ -12,7 +12,7 @@ package final class MemoryStore: Sendable {
     private let directory: URL?
 
     static var defaultDirectory: URL {
-        URL.applicationSupportDirectory.appending(path: "Skydive", directoryHint: .isDirectory)
+        URL.applicationSupportDirectory.appending(path: "Slipstream", directoryHint: .isDirectory)
     }
 
     package static func live() -> MemoryStore {
@@ -193,8 +193,8 @@ struct MemoryRecord<Value: Codable & Sendable>: Sendable {
 }
 
 private enum MemoryDisk {
-    private static let resetMarker = ".skydive-memory-reset"
-    private static let stagingFile = ".skydive-memory-write"
+    private static let resetMarker = ".slipstream-memory-reset"
+    private static let stagingFile = ".slipstream-memory-write"
 
     static func withDirectory<T>(_ url: URL, _ body: (Int32) throws -> T) throws -> T {
         guard url.isFileURL else { throw CocoaError(.fileWriteUnsupportedScheme) }

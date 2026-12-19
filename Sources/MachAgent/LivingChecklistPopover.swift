@@ -288,7 +288,7 @@ private final class ChecklistPanel: NSPanel {
     init(size: CGSize) {
         super.init(contentRect: CGRect(origin: .zero, size: size), styleMask: [.borderless, .nonactivatingPanel],
                    backing: .buffered, defer: false)
-        title = "Skydive Checklist"
+        title = "Slipstream Checklist"
         isOpaque = false
         backgroundColor = .clear
         hasShadow = true

@@ -387,7 +387,7 @@ package final class LiveMCPBackend: MCPBackend, @unchecked Sendable {
     private let overlayHolder = OverlayHolder()
 
     private final class OverlayHolder: @unchecked Sendable {
-        @MainActor private var engine: SkydiveOverlayEngine?
+        @MainActor private var engine: SlipstreamOverlayEngine?
         @MainActor private var dismissTasks: [String: Task<Void, Never>] = [:]
 
         init() {}
@@ -402,7 +402,7 @@ package final class LiveMCPBackend: MCPBackend, @unchecked Sendable {
             }
             if engine == nil {
                 _ = NSApplication.shared.setActivationPolicy(.accessory)
-                engine = SkydiveOverlayEngine(hoverDismissal: true)
+                engine = SlipstreamOverlayEngine(hoverDismissal: true)
             }
             guard let engine else { return }
             let color = Self.nsColor(named: req.color)
@@ -439,7 +439,7 @@ package final class LiveMCPBackend: MCPBackend, @unchecked Sendable {
 
         private static func nsColor(named name: String) -> NSColor {
             switch name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
-            case "green": return SkydiveOverlayEngine.green
+            case "green": return SlipstreamOverlayEngine.green
             case "blue": return .systemBlue
             case "cyan": return .systemCyan
             case "yellow": return .systemYellow
@@ -1628,7 +1628,7 @@ package final class MCPProtocolHandler: Sendable {
             ],
             [
                 "name": "desktop_annotate",
-                "description": "Display a read-only, click-through teaching overlay (callout card, region highlight, or arrow) via SkydiveOverlayEngine. Never posts mouse or keyboard input.",
+                "description": "Display a read-only, click-through teaching overlay (callout card, region highlight, or arrow) via SlipstreamOverlayEngine. Never posts mouse or keyboard input.",
                 "annotations": [
                     "readOnlyHint": true,
                     "destructiveHint": false

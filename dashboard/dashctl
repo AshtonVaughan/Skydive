@@ -28,7 +28,7 @@ def post(path: str, payload: dict):
 
 
 def main():
-    parser = argparse.ArgumentParser(prog="dashctl", description="Update Project Mach dashboard")
+    parser = argparse.ArgumentParser(prog="dashctl", description="Update Slipstream dashboard")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     # agent

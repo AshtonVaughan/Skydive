@@ -6,13 +6,13 @@ Ready-to-publish launch thread, 30-second hero demo shot list, social card asset
 
 ## 1. 4-Part X Launch Thread
 
-> **Editorial rules baked into every post:** lead with the killer 100% Local-Only Apple Silicon hook (works with Wi-Fi OFF, $0 API bills, 5.27 MB native Swift + Metal 4 DMG), stay sharp and technical, zero hype filler, zero fabricated numbers, and keep reflex perception speed, real-app workflow latency, and held-out grounding accuracy strictly separated.
+> **Editorial rules baked into every post:** lead with the killer 100% Local-Only Apple Silicon hook (works with Wi-Fi OFF, $0 API bills, 5.35 MB native Swift + Metal 4 DMG), stay sharp and technical, zero hype filler, zero fabricated numbers, and keep reflex perception speed, real-app workflow latency, and held-out grounding accuracy strictly separated.
 
 ### Post 1/4 — The Hook + Hero 30s Demo Video
 ```text
 I built Slipstream — a 100% Local-Only Apple Silicon computer-use app that works with Wi-Fi OFF and $0 API bills.
 
-5.27 MB native Swift + Metal 4 DMG. Your Mac sees the screen, hears you, and acts — without hijacking your cursor or shipping a single byte to the cloud.
+5.35 MB native Swift + Metal 4 DMG. Your Mac sees the screen, hears you, and acts — without hijacking your cursor or shipping a single byte to the cloud.
 
 • Local-Only by default: Qwen3.5-9B via MLX (127.0.0.1:4791) or Ollama (127.0.0.1:11434), enforced by a hard non-loopback network guard
 • 12.87 ms local visual reflex (zero-copy SCStream + Metal 4)
@@ -21,7 +21,7 @@ I built Slipstream — a 100% Local-Only Apple Silicon computer-use app that wor
 • Built-in stdio MCP server for Claude Code, Codex, Cursor & Gemini CLI
 • Cloud BYOK (OpenAI / Anthropic / OpenRouter / DeepSeek) strictly opt-in
 
-MIT licensed. Code + 5.27 MB DMG ↓
+MIT licensed. Code + 5.35 MB DMG ↓
 https://github.com/AshtonVaughan/Slipstream
 ```
 *(Attach the 30-second uncut hero demo video from Section 2. `assets/slipstream-social-banner.png` (`1280×640`) is ready to upload as the GitHub Social Preview & X link card.)*
@@ -67,7 +67,7 @@ What we built into Slipstream's core:
 ```text
 Want your Mac — plus Claude Code, Codex, Cursor, or Gemini CLI — to see and act safely with $0 API bills?
 
-1. Install the 5.27 MB Apple Silicon DMG:
+1. Install the 5.35 MB Apple Silicon DMG:
 curl -fsSL https://raw.githubusercontent.com/AshtonVaughan/Slipstream/main/scripts/install.sh | bash
 
 2. Run local Qwen3.5-9B (MLX or Ollama):
@@ -102,16 +102,16 @@ Record at **1920×1080 (or 2560×1440 HiDPI) @ 60 fps**, clean desktop wallpaper
 | **0:15–0:19** | Switch to `Teach` mode / `desktop_annotate`: click-through translucent highlight + callout card appears over a target button; user clicks straight through the overlay onto the underlying macOS control. | `Click-Through Teach Overlays · 0 Leaked Perception Pixels` | Guides the human without blocking clicks or polluting capture. |
 | **0:19–0:23** | Start a multi-step action; user physically flicks the mouse mid-flight. Capsule instantly flips to yielding state (`Waiting for mouse to stop moving`), synthetic cursor freezes/releases cleanly. | `Instant Human Takeover · 0.57 ms p50 Halt` | Deterministic `InputLease` / `InputFence` safety in live action. |
 | **0:23–0:26** | Quick 3-second cut of the 16×16 Visual Reaction Grid flashing targets and hitting every cell without a miss. | `Local Reflex Layer · 12.87 ms mean · 4,500 hits/min` | Shows Metal 4 zero-copy perception speed with explicit reflex label. |
-| **0:26–0:30** | Split terminal / end card showing `Slipstream mcp --print-config` output (Claude Code / Codex / Cursor) + `5.27 MB` Apple Silicon DMG & GitHub URL. | `5.27 MB Native DMG · Local MLX/Ollama · MCP · MIT` | Immediate developer call-to-action. |
+| **0:26–0:30** | Split terminal / end card showing `Slipstream mcp --print-config` output (Claude Code / Codex / Cursor) + `5.35 MB` Apple Silicon DMG & GitHub URL. | `5.35 MB Native DMG · Local MLX/Ollama · MCP · MIT` | Immediate developer call-to-action. |
 
 ---
 
 ## 3. Pre-Flight X & GitHub Publishing Checklist
 
 ### Repository & Metadata
-- [ ] **GitHub repo slug & remote:** Verify repository is live at `https://github.com/AshtonVaughan/Slipstream`.
+- [x] **GitHub repo slug & remote:** Repository is already live at `https://github.com/AshtonVaughan/Slipstream`.
 - [ ] **Repository description (≤ 160 chars):**
-  `100% Local-Only Apple Silicon computer-use app & MCP server — 5.27 MB native Swift + Metal 4 DMG, Qwen3.5-9B MLX/Ollama, $0 API bills.`
+  `100% Local-Only Apple Silicon computer-use app & MCP server — 5.35 MB native Swift + Metal 4 DMG, Qwen3.5-9B MLX/Ollama, $0 API bills.`
 - [ ] **GitHub Topics:**
   `macos`, `apple-silicon`, `swift`, `metal`, `mlx`, `ollama`, `mcp`, `computer-use`, `local-llm`, `ai-agent`, `accessibility`, `screencapturekit`, `open-source`
 - [ ] **Social Preview Card & X Card (`1280×640` PNG) — Ready to upload:**
@@ -120,7 +120,7 @@ Record at **1920×1080 (or 2560×1440 HiDPI) @ 60 fps**, clean desktop wallpaper
 
 ### Release Build & Verification
 - [ ] Run `./scripts/build-dmg.sh --version 1.0.0` (with `SLIPSTREAM_CODESIGN_IDENTITY` + `SLIPSTREAM_NOTARY_PROFILE` set for Developer ID notarized distribution).
-- [ ] Confirm release DMG size (**5.27 MB** Apple Silicon `arm64`) and verify `dist/Slipstream.app/Contents/Info.plist` contains **zero** developer paths and `CFBundleIdentifier == com.ashtonvaughan.slipstream`.
+- [ ] Confirm release DMG size (**5.35 MB** Apple Silicon `arm64`) and verify `dist/Slipstream.app/Contents/Info.plist` contains **zero** developer paths and `CFBundleIdentifier == com.ashtonvaughan.slipstream`.
 - [ ] Verify `codesign --verify --strict --verbose=2 dist/Slipstream.app` passes (and `spctl --assess` passes when notarized).
 - [ ] Create GitHub Release `v1.0.0` and attach both:
   - `dist/Slipstream-1.0.0-arm64.dmg`

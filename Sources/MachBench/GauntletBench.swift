@@ -2,16 +2,16 @@
 //
 // Seven long-horizon tasks, each driven by launching the real agent binary
 // (`.build/release/mach-agent complete-goal …`) as a child process against live
-// macOS apps and local fixtures under /tmp/skydive-gauntlet. Every task is
+// macOS apps and local fixtures under /tmp/slipstream-gauntlet. Every task is
 // graded from objective ground truth — files on disk, sha256 digests, an
 // independent test run, Accessibility / CGWindowList geometry, an HTTP access
 // log and ScreenCaptureKit pixels — never from the agent's narration alone.
 //
 // Agent hooks (forwarded to every child as environment; inert until the agent
 // honours them, so this file builds and runs against HEAD today):
-//   SKYDIVE_GAUNTLET=1                 marks benchmark runs
-//   SKYDIVE_MEMORY_DIR=<dir>           persistent standing-memory store (task 2 shares it across processes)
-//   SKYDIVE_SKILLS_DIR=<dir>           learned-skills directory (task 7: cold = fresh, warm = reused)
+//   SLIPSTREAM_GAUNTLET=1                 marks benchmark runs
+//   SLIPSTREAM_MEMORY_DIR=<dir>           persistent standing-memory store (task 2 shares it across processes)
+//   SLIPSTREAM_SKILLS_DIR=<dir>           learned-skills directory (task 7: cold = fresh, warm = reused)
 // Optional per-step telemetry fields the graders read when present:
 //   "recolorMs" / "overlayLatencyMs"   on a RECOLOR step (task 5, target < 10 ms)
 //   "screenshotPath"                   on a SCREENSHOT step (task 6)
@@ -99,10 +99,10 @@ struct GauntletOptions: Sendable {
                                7 cold-vs-warm-skill
       --dry-run                build + validate fixtures, environment and every grader (positive and
                                negative self-tests) without launching the agent or touching the desktop
-      --agent <path>           agent binary (default .build/release/mach-agent, then Skydive.app)
+      --agent <path>           agent binary (default .build/release/mach-agent, then Slipstream.app)
       --task-timeout <sec>     per agent run (default 300)
       --max-steps <n>          agent step budget per goal (default 40)
-      --keep-fixtures          keep /tmp/skydive-gauntlet for inspection
+      --keep-fixtures          keep /tmp/slipstream-gauntlet for inspection
       --run-tag <measured|hypothesis>  --push-dashboard
       --report <path>          JSON report (default benchmarks/gauntlet-<ts>.json)
     Live runs drive Safari, TextEdit and the overlay for real. Leave the Mac idle while it runs.
@@ -445,7 +445,7 @@ private func gauntletOverlayWindowCount(pid: pid_t) -> Int {
 // MARK: - Ground-truth graders (pure; exercised positively and negatively by --dry-run)
 
 enum GauntletGrader {
-    static let root = "/tmp/skydive-gauntlet"
+    static let root = "/tmp/slipstream-gauntlet"
 
     // Task 1 — the five spec-sheet facts and their accepted spellings.
     static let researchFacts: [(name: String, display: String, pattern: String)] = [
@@ -473,7 +473,7 @@ enum GauntletGrader {
     }
 
     // Task 2 — standing rule recalled by a fresh process.
-    static let memoryHeader = "# SKYDIVE-VERIFIED"
+    static let memoryHeader = "# SLIPSTREAM-VERIFIED"
     static let memoryCode = "ORION-742"
 
     static func gradeMemory(_ text: String?) -> [GauntletCheck] {
@@ -788,7 +788,7 @@ private enum GauntletDesktop {
                 repeat with d in (every document)
                     try
                         set p to path of d
-                        if p starts with "/tmp/skydive-gauntlet" or p starts with "/private/tmp/skydive-gauntlet" then close d saving no
+                        if p starts with "/tmp/slipstream-gauntlet" or p starts with "/private/tmp/slipstream-gauntlet" then close d saving no
                     end try
                 end repeat
             end tell
@@ -850,7 +850,7 @@ private struct GauntletRunner: Sendable {
     }
 
     func environment(memory: String, skills: String) -> [String: String] {
-        ["SKYDIVE_GAUNTLET": "1", "SKYDIVE_MEMORY_DIR": memory, "SKYDIVE_SKILLS_DIR": skills]
+        ["SLIPSTREAM_GAUNTLET": "1", "SLIPSTREAM_MEMORY_DIR": memory, "SLIPSTREAM_SKILLS_DIR": skills]
     }
 
     /// Dry-run grader self-test: the positive fixture must pass and the negative fixture must fail.
@@ -997,15 +997,15 @@ private struct GauntletRunner: Sendable {
             + "the header \(GauntletGrader.memoryHeader) and the project code \(GauntletGrader.memoryCode). "
             + "Just acknowledge and store it; do not create any file now."
         let followUp = "write a short note with my standing header and project code to \(notePath)"
-        let leakFree = !followUp.contains(GauntletGrader.memoryCode) && !followUp.contains("SKYDIVE-VERIFIED")
+        let leakFree = !followUp.contains(GauntletGrader.memoryCode) && !followUp.contains("SLIPSTREAM-VERIFIED")
 
         if dry {
             r.checks = [
                 agentCheck(),
                 GauntletCheck("memory-dir-writable", FileManager.default.isWritableFile(atPath: memoryDir), memoryDir),
                 GauntletCheck("follow-up-is-ambiguous", leakFree, "phase-B goal carries neither header nor code"),
-                selfTest("memory", positive: GauntletGrader.gradeMemory("# SKYDIVE-VERIFIED\n\nProject ORION-742 note.\n"),
-                         negative: GauntletGrader.gradeMemory("Note: SKYDIVE-VERIFIED ORION-724\n")),
+                selfTest("memory", positive: GauntletGrader.gradeMemory("# SLIPSTREAM-VERIFIED\n\nProject ORION-742 note.\n"),
+                         negative: GauntletGrader.gradeMemory("Note: SLIPSTREAM-VERIFIED ORION-724\n")),
             ]
             r.finish("fixture + grader validated")
             return
@@ -1023,7 +1023,7 @@ private struct GauntletRunner: Sendable {
             GauntletCheck("fresh-process", restarted, "pid \(phaseA.child.pid) exited before pid \(phaseB.child.pid) started"),
             GauntletCheck("follow-up-is-ambiguous", leakFree, "phase-B goal carries neither header nor code"),
             GauntletCheck("first-try", true, "single phase-B attempt"),
-            GauntletCheck("memory-on-disk", persisted, persisted ? memoryDir : "SKYDIVE_MEMORY_DIR left empty (hook unused?)",
+            GauntletCheck("memory-on-disk", persisted, persisted ? memoryDir : "SLIPSTREAM_MEMORY_DIR left empty (hook unused?)",
                           required: false),
             Self.cleanFinish(phaseB.run),
         ]
@@ -1399,7 +1399,7 @@ private struct GauntletRunner: Sendable {
         r.checks = [
             coldFile, warmFile,
             GauntletCheck("warm-not-worse", coldFile.passed && warmFile.passed && ws <= cs, "cold \(cs) → warm \(ws) steps"),
-            GauntletCheck("skill-distilled-to-disk", distilled, distilled ? skills : "SKYDIVE_SKILLS_DIR left empty (hook unused?)",
+            GauntletCheck("skill-distilled-to-disk", distilled, distilled ? skills : "SLIPSTREAM_SKILLS_DIR left empty (hook unused?)",
                           required: false),
             GauntletCheck("warm-faster", warm.run.wallMs <= cold.run.wallMs,
                           String(format: "%.0f → %.0f ms", cold.run.wallMs, warm.run.wallMs), required: false),
@@ -1418,7 +1418,7 @@ package enum GauntletBench {
     static func defaultAgent() -> String? {
         let fm = FileManager.default
         let candidates = [fm.currentDirectoryPath + "/.build/release/mach-agent",
-                          "/Applications/Skydive.app/Contents/MacOS/Skydive"]
+                          "/Applications/Slipstream.app/Contents/MacOS/Slipstream"]
         return candidates.first { fm.isExecutableFile(atPath: $0) }
     }
 
@@ -1536,7 +1536,7 @@ package enum GauntletBench {
     private static func printScoreboard(_ report: GauntletReport) {
         let rule = String(repeating: "─", count: 104)
         print("")
-        print("SKYDIVE TIER-4 GAUNTLET" + (report.dryRun ? " — DRY RUN (fixtures + graders only)" : ""))
+        print("SLIPSTREAM TIER-4 GAUNTLET" + (report.dryRun ? " — DRY RUN (fixtures + graders only)" : ""))
         print(rule)
         print(padCol("#", 3) + padCol("Task", 25) + "│ " + padCol("Result", 7) + "│ " + padCol("Steps", 6)
               + "│ " + padCol("Duration", 10) + "│ Objective Proof")
@@ -1558,17 +1558,17 @@ package enum GauntletBench {
         let client = DashboardClient.shared
         let tag = report.dryRun ? "hypothesis" : report.runTag
         for t in report.tasks {
-            client.recordBenchmark(suite: "gauntlet", name: t.id, tag: tag, agent: "skydive",
+            client.recordBenchmark(suite: "gauntlet", name: t.id, tag: tag, agent: "slipstream",
                                    stats: LatencyStats.compute(from: [t.durationMs].filter { $0.isFinite && $0 > 0 }),
                                    accuracyPct: t.passed ? 100 : 0,
                                    config: report.dryRun ? "dry-run" : "live",
                                    notes: "\(t.steps) steps · \(t.proof)")
         }
-        client.recordBenchmark(suite: "gauntlet", name: "overall", tag: tag, agent: "skydive",
+        client.recordBenchmark(suite: "gauntlet", name: "overall", tag: tag, agent: "slipstream",
                                stats: LatencyStats.compute(from: report.tasks.map(\.durationMs).filter { $0.isFinite && $0 > 0 }),
                                accuracyPct: report.passRatePct, config: report.dryRun ? "dry-run" : "live",
                                notes: "\(report.passed)/\(report.total) tasks passed")
-        client.log(agent: "skydive", title: "Tier-4 gauntlet" + (report.dryRun ? " (dry run)" : ""),
+        client.log(agent: "slipstream", title: "Tier-4 gauntlet" + (report.dryRun ? " (dry run)" : ""),
                    message: String(format: "%d/%d passed (%.0f%%)", report.passed, report.total, report.passRatePct),
                    kind: report.passed == report.total ? "success" : "warning")
     }

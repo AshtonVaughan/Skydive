@@ -258,7 +258,7 @@ package enum FileAndWebTools {
         }
 
         func replace(_ name: String, with payload: Payload, expected: Version?, privateFile: Bool = false) throws {
-            let temporary = ".skydive-\(UUID().uuidString)"
+            let temporary = ".slipstream-\(UUID().uuidString)"
             let output = openat(fd, temporary, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0o600)
             guard output >= 0 else { throw FileError.io }
             defer { unlinkat(fd, temporary, 0) }
@@ -454,7 +454,7 @@ extension FileAndWebTools {
     }
 
     private static func manifestPath(_ url: URL?) throws -> FilePath {
-        guard let url else { return try FilePath("~/.cache/skydive-undo/last_organize.json") }
+        guard let url else { return try FilePath("~/.cache/slipstream-undo/last_organize.json") }
         guard url.isFileURL else { throw FileError.unsafe }
         return try FilePath(url.hasDirectoryPath ? url.appending(path: "last_organize.json").path : url.path)
     }

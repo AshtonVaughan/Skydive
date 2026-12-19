@@ -1,4 +1,4 @@
-# Project Mach — Implemented Architecture on Apple M6
+# Slipstream — Implemented Architecture on Apple M6
 
 *Describes the code as it exists on 2026-12-16 (`Sources/MachCore`, `Sources/MachAgent`, `services/holo_server.py`, `Sources/MachBench`). This is not the target design. Latencies are measured on the M6 (see `docs/BENCHMARK-RESULTS.md`). "Unmeasured" means no artifact exists.*
 
@@ -72,7 +72,7 @@ SFSpeechRecognizer, on-device, partial results, 20 ms buffers from the mic or fr
 | Metal textures (2× 1080p + tiles) | ≈ 17 MB | computed |
 | `mach-agent` / `mach-bench` | < 100 MB each | |
 | Speech (on-device model) | unmeasured | system-managed (`speechrecognitiond`) |
-| **Project Mach total** | **≈ 2.5–3 GB peak** | |
+| **Slipstream total** | **≈ 2.5–3 GB peak** | |
 | Rest of the system at measurement time | 6.6 GB active, 6.5 GB inactive, 3.1 GB wired, 4.7 GB compressed; 66 % free per `memory_pressure` | the user's IDEs and assistants are running |
 
 Conclusion: the 24 GB budget is not the constraint for an 0.8B local model. A 3–7B local VLM (4-bit, ~2.5–5 GB) would also fit. Holo latency, not memory, limits the local tier. There has been no concurrent soak test.
@@ -81,7 +81,7 @@ Conclusion: the 24 GB budget is not the constraint for an 0.8B local model. A 3�
 
 | Concern | Mechanism | Evidence |
 |---|---|---|
-| Agent cursor | `SkydiveCursorOverlay` + `CursorCanvas`: separate click-through cursor layer, glide + click ripple, `preferredFrameRateRange` capped at min(120, display max) | code; 75 Hz on the reference panel |
+| Agent cursor | `SlipstreamCursorOverlay` + `CursorCanvas`: separate click-through cursor layer, glide + click ripple, `preferredFrameRateRange` capped at min(120, display max) | code; 75 Hz on the reference panel |
 | HUD / modes | `FloatingHUD`: Guide, Assist, Execute, Local-Only (only Execute posts events) | code |
 | No self-observation | Capture uses `SCContentFilter(display:excludingApplications:[agent]:exceptingWindows:)` instead of relying on `sharingType = .none` alone | `ux-guard` M3: 0 overlay pixels with exclusion vs 39,211 in the control capture |
 | Background-first actions | Prefer `AXPress` / `AXValue` on the target element; no cursor travel, no activation | `ux-guard` CP: 50/50 verified, 0 px cursor displacement, 0 focus steals. `AXPress` on a non-key window can return `kAXErrorFailure` (−25200) after the action ran, so success must be judged on the verified effect |

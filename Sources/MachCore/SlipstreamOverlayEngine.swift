@@ -10,7 +10,7 @@ private final class GuidePanel: NSPanel {
 
     init(frame: CGRect, interactive: Bool = false) {
         super.init(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
-        title = interactive ? "Dismiss guide" : "Skydive guidance"
+        title = interactive ? "Dismiss guide" : "Slipstream guidance"
         // Leave the command capsule and Stop above even a full-width guide.
         level = NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue - (interactive ? 1 : 2))
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
@@ -131,7 +131,7 @@ private struct GuideMark {
 /// Session-local scene in top-left Quartz points. The scene owns the only
 /// mutable references to its views. Callers retain IDs, never panel pointers.
 @MainActor
-public final class SkydiveOverlayEngine: NSObject {
+public final class SlipstreamOverlayEngine: NSObject {
     public static let green = NSColor(srgbRed: 52/255, green: 198/255, blue: 88/255, alpha: 1)
     public var onDismiss: ((String) -> Void)?
 

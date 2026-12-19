@@ -15,7 +15,7 @@ USAGE
   mach-bench speech-e   [options] Benchmark E: on-device streaming speech + barge-in
   mach-bench real-apps  [options] Real macOS apps: Safari, Finder, TextEdit, Preview, Calculator (5 tasks)
   mach-bench ux-guard   [options] Takeover fence, overlay isolation, AX co-presence, clarification slot-fill
-  mach-bench skydive-real [opts]  Autonomous real-app suite (6 tasks)
+  mach-bench slipstream-real [opts] Autonomous real-app suite (6 tasks)
   mach-bench gauntlet   [options] Tier-4 Insane Hard Gauntlet (7 long-horizon objective tasks)
   mach-bench realworld  [options] 9-Domain Real-World Mastery & UX Smoothness suite (7 tasks)
   mach-bench --help
@@ -73,7 +73,7 @@ REAL-APPS OPTIONS
   --driver <reference|external>  reference = scripted AX + CGEvent driver (primitives, not an agent score);
                            external = fixtures + instructions only, an agent performs the task
   --task-timeout <sec>     per task (default 90 reference / 300 external)
-  --keep-fixtures          keep /tmp/skydive-real-bench for inspection
+  --keep-fixtures          keep /tmp/slipstream-real-bench for inspection
   --run-tag <measured|hypothesis>  --push-dashboard  --out <path> (default benchmarks/realapps-<ts>.json)
 
 UX-GUARD OPTIONS
@@ -380,10 +380,10 @@ case "ux-guard":
     MainActor.assumeIsolated { runHeadlessAppTask { await runner.run() } }
 case "speech-e":
     runSpeechBenchmark(parseSpeech(rest))
-case "skydive-real":
+case "slipstream-real":
     MainActor.assumeIsolated {
         runHeadlessAppTask {
-            do { try await runSkydiveRealSuite(ArraySlice(rest)); return 0 }
+            do { try await runSlipstreamRealSuite(ArraySlice(rest)); return 0 }
             catch {
                 FileHandle.standardError.write(Data("mach-bench: \(error.localizedDescription)\n".utf8))
                 return 1

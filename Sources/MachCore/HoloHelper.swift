@@ -93,7 +93,7 @@ package final class HoloHelper: ObservableObject {
     package convenience init() {
         let client = LocalGroundingClient(baseURL: "http://127.0.0.1:4790")
         let env = ProcessInfo.processInfo.environment
-        let root = env["SKYDIVE_PROJECT_ROOT"] ?? Bundle.main.object(forInfoDictionaryKey: "SkydiveProjectRoot") as? String
+        let root = env["SLIPSTREAM_PROJECT_ROOT"] ?? Bundle.main.object(forInfoDictionaryKey: "SlipstreamProjectRoot") as? String
         self.init(probe: { try await client.healthReport() }, makeChild: Self.launcher(root: root, env: env))
     }
 

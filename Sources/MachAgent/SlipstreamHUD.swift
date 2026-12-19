@@ -693,13 +693,13 @@ private struct HUDSpring {
 
 @MainActor
 private final class DisplayLinkProxy: NSObject {
-    weak var owner: SkydiveHUD?
-    init(owner: SkydiveHUD) { self.owner = owner }
+    weak var owner: SlipstreamHUD?
+    init(owner: SlipstreamHUD) { self.owner = owner }
     @objc func tick(_ link: CADisplayLink) { owner?.tick(link) }
 }
 
 @MainActor
-final class SkydiveHUD: NSObject, NSTextFieldDelegate, NSWindowDelegate {
+final class SlipstreamHUD: NSObject, NSTextFieldDelegate, NSWindowDelegate {
     private let composer = HUDPanel(title: "Slipstream", size: CGSize(width: 276, height: 48), acceptsText: true)
     private let badge = HUDPanel(title: "Task status", size: CGSize(width: 110, height: 31))
     private let orb = HUDPanel(title: "Voice", size: CGSize(width: VoiceOrb.diameter, height: VoiceOrb.diameter))

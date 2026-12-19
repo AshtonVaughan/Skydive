@@ -33,7 +33,7 @@ package struct GoalConfiguration: Sendable {
     package var session: ConversationSession?
     package var memoryStore: MemoryStore?
     package var skillEngine: SkillEngine?
-    package var overlay: SkydiveOverlayEngine?
+    package var overlay: SlipstreamOverlayEngine?
     package init() {}
 }
 

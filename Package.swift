@@ -2,7 +2,7 @@
 import PackageDescription
 
 let package = Package(
-    name: "ProjectMach",
+    name: "Slipstream",
     platforms: [
         .macOS(.v15)
     ],

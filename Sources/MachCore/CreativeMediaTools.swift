@@ -486,7 +486,7 @@ package enum CreativeMediaTools {
     }
 
     private static func temporaryDirectory(in parent: URL) throws -> URL {
-        let folder = parent.appendingPathComponent(".skydive-\(UUID().uuidString)", isDirectory: true)
+        let folder = parent.appendingPathComponent(".slipstream-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false,
                                                 attributes: [.posixPermissions: 0o700])
         return folder

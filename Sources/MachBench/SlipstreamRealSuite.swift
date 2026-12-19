@@ -1,6 +1,6 @@
-// SkydiveRealSuite.swift — end-to-end autonomous Skydive verification on real macOS apps.
+// SlipstreamRealSuite.swift — end-to-end autonomous Slipstream verification on real macOS apps.
 //
-// Every task launches the real agent binary (Skydive.app or mach-agent) as a
+// Every task launches the real agent binary (Slipstream.app or mach-agent) as a
 // child process, gives it a natural-language goal, and scores what actually
 // happened on the desktop: completion evidence read back through
 // Accessibility, step count, wall-clock latency, spurious clicks, errors and
@@ -15,11 +15,11 @@ import Synchronization
 
 // MARK: - Options
 
-struct SkydiveRealSuiteOptions: Sendable {
+struct SlipstreamRealSuiteOptions: Sendable {
     static let allTasks = ["conversation", "calculator", "transfer", "web", "fast-path", "takeover"]
 
     var agentPath: String?
-    var tasks: [String] = SkydiveRealSuiteOptions.allTasks
+    var tasks: [String] = SlipstreamRealSuiteOptions.allTasks
     var taskTimeout: Double = 180
     var maxSteps = 25
     var outPath: String?
@@ -32,7 +32,7 @@ struct SkydiveRealSuiteOptions: Sendable {
             func value() throws -> String {
                 guard let v = rest.popFirst(), !v.hasPrefix("--"),
                       !v.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                    throw SkydiveRealSuiteError("Missing value for \(option).")
+                    throw SlipstreamRealSuiteError("Missing value for \(option).")
                 }
                 return v
             }
@@ -44,19 +44,19 @@ struct SkydiveRealSuiteOptions: Sendable {
                 }
                 let unknown = requested.filter { !Self.allTasks.contains($0) }
                 guard unknown.isEmpty, !requested.isEmpty else {
-                    throw SkydiveRealSuiteError("Unknown task(s) \(unknown.joined(separator: ",")). "
+                    throw SlipstreamRealSuiteError("Unknown task(s) \(unknown.joined(separator: ",")). "
                         + "Choose from \(Self.allTasks.joined(separator: ",")).")
                 }
                 tasks = Self.allTasks.filter(requested.contains)
             case "--no-takeover": tasks.removeAll { $0 == "takeover" }
             case "--task-timeout":
                 guard let s = Double(try value()), s.isFinite, s > 0 else {
-                    throw SkydiveRealSuiteError("--task-timeout must be a positive number of seconds.")
+                    throw SlipstreamRealSuiteError("--task-timeout must be a positive number of seconds.")
                 }
                 taskTimeout = s
             case "--max-steps":
                 guard let n = Int(try value()), n > 0 else {
-                    throw SkydiveRealSuiteError("--max-steps must be a positive integer.")
+                    throw SlipstreamRealSuiteError("--max-steps must be a positive integer.")
                 }
                 maxSteps = n
             case "--out": outPath = try value()
@@ -64,41 +64,41 @@ struct SkydiveRealSuiteOptions: Sendable {
             case "--run-tag":
                 let tag = try value()
                 guard tag == "measured" || tag == "hypothesis" else {
-                    throw SkydiveRealSuiteError("--run-tag must be measured or hypothesis.")
+                    throw SlipstreamRealSuiteError("--run-tag must be measured or hypothesis.")
                 }
                 runTag = tag
             case "-h", "--help":
                 print(Self.usage)
-                throw SkydiveRealSuiteError.helpShown
-            default: throw SkydiveRealSuiteError("Unknown skydive-real option \(option).")
+                throw SlipstreamRealSuiteError.helpShown
+            default: throw SlipstreamRealSuiteError("Unknown slipstream-real option \(option).")
             }
         }
     }
 
     static let usage = """
-    SKYDIVE-REAL OPTIONS
-      --agent <path>           agent binary (default /Applications/Skydive.app/Contents/MacOS/Skydive,
+    SLIPSTREAM-REAL OPTIONS
+      --agent <path>           agent binary (default /Applications/Slipstream.app/Contents/MacOS/Slipstream,
                                falling back to .build/release/mach-agent)
       --tasks <list>           subset of conversation,calculator,transfer,web,fast-path,takeover (default all)
       --no-takeover            skip the SIGINT takeover halt probe
       --task-timeout <sec>     per agent run (default 180)
       --max-steps <n>          agent step budget per goal (default 25)
       --run-tag <measured|hypothesis>  --push-dashboard  --out <path>
-                               (default benchmarks/skydive-real-suite-<ts>.json)
+                               (default benchmarks/slipstream-real-suite-<ts>.json)
     The suite drives real apps (Calculator, TextEdit, Safari) live. Leave the Mac idle while it runs;
     any physical input correctly pauses the agent and will be scored as a takeover.
     """
 }
 
-struct SkydiveRealSuiteError: LocalizedError, Sendable {
+struct SlipstreamRealSuiteError: LocalizedError, Sendable {
     let errorDescription: String?
     init(_ message: String) { errorDescription = message }
-    static let helpShown = SkydiveRealSuiteError("help shown")
+    static let helpShown = SlipstreamRealSuiteError("help shown")
 }
 
 // MARK: - Report
 
-struct SkydiveRealRun: Codable, Sendable {
+struct SlipstreamRealRun: Codable, Sendable {
     let goal: String
     let command: [String]
     let exitStatus: Int32
@@ -114,13 +114,13 @@ struct SkydiveRealRun: Codable, Sendable {
     let stderrTail: String
 }
 
-struct SkydiveRealCheck: Codable, Sendable {
+struct SlipstreamRealCheck: Codable, Sendable {
     let name: String
     let passed: Bool
     let detail: String
 }
 
-struct SkydiveRealTaskResult: Codable, Sendable {
+struct SlipstreamRealTaskResult: Codable, Sendable {
     let id: String
     let title: String
     var passed: Bool
@@ -130,12 +130,12 @@ struct SkydiveRealTaskResult: Codable, Sendable {
     var spuriousClicks: Int
     var takeoverHaltMs: Double?
     var cloudCalls: Int?
-    var checks: [SkydiveRealCheck]
-    var runs: [SkydiveRealRun]
+    var checks: [SlipstreamRealCheck]
+    var runs: [SlipstreamRealRun]
     var notes: String
 }
 
-struct SkydiveRealSuiteReport: Codable, Sendable {
+struct SlipstreamRealSuiteReport: Codable, Sendable {
     let suite: String
     let version: Int
     let runTag: String
@@ -145,7 +145,7 @@ struct SkydiveRealSuiteReport: Codable, Sendable {
     let osVersion: String
     let permissions: [String: Bool]
     let durationMs: Double
-    let tasks: [SkydiveRealTaskResult]
+    let tasks: [SlipstreamRealTaskResult]
     let passed: Int
     let total: Int
     let completionPct: Double
@@ -159,7 +159,7 @@ struct SkydiveRealSuiteReport: Codable, Sendable {
 
 /// Thread-safe line splitter for a child's stdout/stderr. Arrival time of every
 /// line is captured on the reader thread so latency excludes our own parsing.
-private final class SkydiveLineSink: Sendable {
+private final class SlipstreamLineSink: Sendable {
     struct Line: Sendable {
         let at: UInt64
         let text: String
@@ -203,14 +203,14 @@ private final class SkydiveLineSink: Sendable {
     var lines: [Line] { state.withLock { $0.lines } }
 }
 
-private struct SkydiveChildResult: Sendable {
+private struct SlipstreamChildResult: Sendable {
     let arguments: [String]
     let exitStatus: Int32
     let timedOut: Bool
     let startNs: UInt64
     let endNs: UInt64
-    let stdout: [SkydiveLineSink.Line]
-    let stderr: [SkydiveLineSink.Line]
+    let stdout: [SlipstreamLineSink.Line]
+    let stderr: [SlipstreamLineSink.Line]
     let signalNs: UInt64?
 
     var wallMs: Double { Double(endNs &- startNs) / 1e6 }
@@ -233,8 +233,8 @@ private struct SkydiveChildResult: Sendable {
 
 /// Launch the agent, optionally interrupt it once a trigger line arrives, and
 /// enforce a hard timeout (SIGINT, then SIGTERM, then SIGKILL).
-private func skydiveRunChild(executable: String, arguments: [String], timeout: Double,
-                             interruptWhen trigger: (@Sendable ([String: Any]) -> Bool)? = nil) async throws -> SkydiveChildResult {
+private func slipstreamRunChild(executable: String, arguments: [String], timeout: Double,
+                             interruptWhen trigger: (@Sendable ([String: Any]) -> Bool)? = nil) async throws -> SlipstreamChildResult {
     let process = Process()
     process.executableURL = URL(fileURLWithPath: executable)
     process.arguments = arguments
@@ -243,7 +243,7 @@ private func skydiveRunChild(executable: String, arguments: [String], timeout: D
     process.standardOutput = out
     process.standardError = err
     process.standardInput = FileHandle.nullDevice
-    let stdoutSink = SkydiveLineSink(), stderrSink = SkydiveLineSink()
+    let stdoutSink = SlipstreamLineSink(), stderrSink = SlipstreamLineSink()
     out.fileHandleForReading.readabilityHandler = { handle in
         let data = handle.availableData
         if data.isEmpty { handle.readabilityHandler = nil } else { stdoutSink.append(data) }
@@ -302,14 +302,14 @@ private func skydiveRunChild(executable: String, arguments: [String], timeout: D
     if let rest = try? err.fileHandleForReading.readToEnd(), !rest.isEmpty { stderrSink.append(rest) }
     stdoutSink.finish()
     stderrSink.finish()
-    return SkydiveChildResult(arguments: arguments, exitStatus: process.terminationStatus, timedOut: timedOut,
+    return SlipstreamChildResult(arguments: arguments, exitStatus: process.terminationStatus, timedOut: timedOut,
                               startNs: start, endNs: end, stdout: stdoutSink.lines, stderr: stderrSink.lines,
                               signalNs: signalNs)
 }
 
 // MARK: - Desktop evidence (read-only Accessibility)
 
-private enum SkydiveEvidence {
+private enum SlipstreamEvidence {
     static let calculator = "com.apple.calculator"
     static let textEdit = "com.apple.TextEdit"
     static let safari = "com.apple.Safari"
@@ -378,8 +378,8 @@ private enum SkydiveEvidence {
 
 // MARK: - Runner
 
-private struct SkydiveRealRunner {
-    let options: SkydiveRealSuiteOptions
+private struct SlipstreamRealRunner {
+    let options: SlipstreamRealSuiteOptions
     let agent: String
 
     private static let clickVerbs: Set<String> = ["C", "DC", "RC", "E", "DRAG"]
@@ -392,13 +392,13 @@ private struct SkydiveRealRunner {
     /// Run one live goal and summarise its telemetry.
     func runGoal(_ goal: String, timeout: Double? = nil,
                  interruptWhen trigger: (@Sendable ([String: Any]) -> Bool)? = nil) async throws
-        -> (run: SkydiveRealRun, child: SkydiveChildResult, report: String) {
+        -> (run: SlipstreamRealRun, child: SlipstreamChildResult, report: String) {
         let reportURL = FileManager.default.temporaryDirectory
-            .appending(path: "skydive-real-\(UUID().uuidString).json")
+            .appending(path: "slipstream-real-\(UUID().uuidString).json")
         defer { try? FileManager.default.removeItem(at: reportURL) }
         let arguments = goalArguments(goal, report: reportURL.path)
-        benchLog("skydive-real", "→ \(goal)")
-        let child = try await skydiveRunChild(executable: agent, arguments: arguments,
+        benchLog("slipstream-real", "→ \(goal)")
+        let child = try await slipstreamRunChild(executable: agent, arguments: arguments,
                                               timeout: timeout ?? options.taskTimeout, interruptWhen: trigger)
         let reportText = (try? String(contentsOf: reportURL, encoding: .utf8)) ?? ""
 
@@ -422,18 +422,18 @@ private struct SkydiveRealRunner {
             if ran, let verb = action.split(separator: " ").first, Self.clickVerbs.contains(String(verb)) { clicks += 1 }
             if let outcome = fields["outcome"] as? String, !outcome.isEmpty { transcript.append(outcome) }
         }
-        let run = SkydiveRealRun(
+        let run = SlipstreamRealRun(
             goal: goal, command: [agent] + arguments.map { $0 == reportURL.path ? "<tmp-report>" : $0 },
             exitStatus: child.exitStatus, timedOut: child.timedOut, wallMs: child.wallMs,
             firstEventMs: firstEvent.map { Double($0 &- child.startNs) / 1e6 }, endReason: endReason,
             steps: steps, executedSteps: executed, clicks: clicks, localSteps: local,
             transcript: Array(transcript.suffix(40)), stderrTail: child.stderrTail)
-        benchLog("skydive-real", String(format: "  %@ in %.0f ms, %d steps, exit %d",
+        benchLog("slipstream-real", String(format: "  %@ in %.0f ms, %d steps, exit %d",
                                         endReason ?? "no end event", child.wallMs, steps, child.exitStatus))
         return (run, child, reportText)
     }
 
-    static func isError(_ run: SkydiveRealRun) -> Bool {
+    static func isError(_ run: SlipstreamRealRun) -> Bool {
         run.exitStatus != 0 || run.timedOut || run.endReason == nil
             || ["failed", "blocked"].contains(run.endReason ?? "")
     }
@@ -444,12 +444,12 @@ private struct SkydiveRealRunner {
     }
 
     // 1. Conversational & visual Q&A.
-    func conversation() async throws -> SkydiveRealTaskResult {
-        var result = SkydiveRealTaskResult(id: "conversation", title: "Conversational & visual Q&A",
+    func conversation() async throws -> SlipstreamRealTaskResult {
+        var result = SlipstreamRealTaskResult(id: "conversation", title: "Conversational & visual Q&A",
             passed: false, latencyMs: 0, steps: 0, errors: 0, spuriousClicks: 0, takeoverHaltMs: nil,
             cloudCalls: nil, checks: [], runs: [], notes: "")
         let hello = try await runGoal("hello", timeout: min(options.taskTimeout, 30))
-        let before = SkydiveEvidence.frontmost()
+        let before = SlipstreamEvidence.frontmost()
         let question = try await runGoal("what application is currently active and what is its window title?",
                                          timeout: min(options.taskTimeout, 30))
         result.runs = [hello.run, question.run]
@@ -462,16 +462,16 @@ private struct SkydiveRealRunner {
         let namesApp = Self.mentions(before.app, answer)
         let namesWindow = before.window.map { $0.isEmpty || Self.mentions($0, answer) }
         result.checks = [
-            SkydiveRealCheck(name: "hello-reply", passed: helloReplied,
+            SlipstreamRealCheck(name: "hello-reply", passed: helloReplied,
                              detail: hello.run.transcript.last ?? "no reply text"),
-            SkydiveRealCheck(name: "hello-under-2s", passed: hello.run.wallMs < 2000,
+            SlipstreamRealCheck(name: "hello-under-2s", passed: hello.run.wallMs < 2000,
                              detail: String(format: "%.0f ms", hello.run.wallMs)),
-            SkydiveRealCheck(name: "qa-under-2s", passed: question.run.wallMs < 2000,
+            SlipstreamRealCheck(name: "qa-under-2s", passed: question.run.wallMs < 2000,
                              detail: String(format: "%.0f ms", question.run.wallMs)),
-            SkydiveRealCheck(name: "qa-names-active-app", passed: namesApp, detail: "expected \(before.app)"),
-            SkydiveRealCheck(name: "qa-names-window-title", passed: namesWindow ?? true,
+            SlipstreamRealCheck(name: "qa-names-active-app", passed: namesApp, detail: "expected \(before.app)"),
+            SlipstreamRealCheck(name: "qa-names-window-title", passed: namesWindow ?? true,
                              detail: before.window.map { "expected window title (\($0.count) chars)" } ?? "no AX title"),
-            SkydiveRealCheck(name: "zero-spurious-clicks", passed: result.spuriousClicks == 0,
+            SlipstreamRealCheck(name: "zero-spurious-clicks", passed: result.spuriousClicks == 0,
                              detail: "\(result.spuriousClicks) click(s)")
         ]
         // Window titles are reported informationally only; some apps expose none.
@@ -482,60 +482,60 @@ private struct SkydiveRealRunner {
     }
 
     // 2. Multi-step Calculator.
-    func calculator() async throws -> SkydiveRealTaskResult {
+    func calculator() async throws -> SlipstreamRealTaskResult {
         let goal = try await runGoal("open Calculator, clear it, and compute 48 * 17")
-        let ax = SkydiveEvidence.contains("816", in: SkydiveEvidence.calculator)
+        let ax = SlipstreamEvidence.contains("816", in: SlipstreamEvidence.calculator)
         let said = Self.mentions("816", goal.run.transcript + [goal.report])
         return score(id: "calculator", title: "Multi-step Calculator problem solving", runs: [goal.run], checks: [
-            SkydiveRealCheck(name: "outcome-816", passed: said || ax.found,
+            SlipstreamRealCheck(name: "outcome-816", passed: said || ax.found,
                              detail: said ? "reported by agent" : (ax.found ? "Calculator display" : "816 not found")),
-            SkydiveRealCheck(name: "calculator-display-816", passed: ax.found, detail: ax.sample ?? "display unread"),
-            SkydiveRealCheck(name: "goal-done", passed: goal.run.endReason == "done",
+            SlipstreamRealCheck(name: "calculator-display-816", passed: ax.found, detail: ax.sample ?? "display unread"),
+            SlipstreamRealCheck(name: "goal-done", passed: goal.run.endReason == "done",
                              detail: goal.run.endReason ?? "none")
         ], required: ["outcome-816", "goal-done"])
     }
 
     // 3. Calculator → TextEdit transfer.
-    func transfer() async throws -> SkydiveRealTaskResult {
+    func transfer() async throws -> SlipstreamRealTaskResult {
         let goal = try await runGoal(
             "open Calculator, clear it, compute 23 * 19, then open TextEdit, create a new document, and write the result")
-        let doc = SkydiveEvidence.contains("437", in: SkydiveEvidence.textEdit)
-        let calc = SkydiveEvidence.contains("437", in: SkydiveEvidence.calculator)
+        let doc = SlipstreamEvidence.contains("437", in: SlipstreamEvidence.textEdit)
+        let calc = SlipstreamEvidence.contains("437", in: SlipstreamEvidence.calculator)
         return score(id: "transfer", title: "Cross-app data transfer (Calculator → TextEdit)", runs: [goal.run], checks: [
-            SkydiveRealCheck(name: "textedit-contains-437", passed: doc.found, detail: doc.sample ?? "not in any TextEdit window"),
-            SkydiveRealCheck(name: "calculator-computed-437", passed: calc.found, detail: calc.sample ?? "display unread"),
-            SkydiveRealCheck(name: "goal-done", passed: goal.run.endReason == "done", detail: goal.run.endReason ?? "none")
+            SlipstreamRealCheck(name: "textedit-contains-437", passed: doc.found, detail: doc.sample ?? "not in any TextEdit window"),
+            SlipstreamRealCheck(name: "calculator-computed-437", passed: calc.found, detail: calc.sample ?? "display unread"),
+            SlipstreamRealCheck(name: "goal-done", passed: goal.run.endReason == "done", detail: goal.run.endReason ?? "none")
         ], required: ["textedit-contains-437"], notes: "The new TextEdit document is left open and unsaved for inspection.")
     }
 
     // 4. Safari navigation and extraction.
-    func web() async throws -> SkydiveRealTaskResult {
+    func web() async throws -> SlipstreamRealTaskResult {
         let goal = try await runGoal("open Safari, open a new tab, go to example.com, and tell me the main heading")
         let said = Self.mentions("Example Domain", goal.run.transcript + [goal.report])
-        let titles = SkydiveEvidence.windowTitles(SkydiveEvidence.safari)
+        let titles = SlipstreamEvidence.windowTitles(SlipstreamEvidence.safari)
         let loaded = Self.mentions("Example Domain", titles)
         return score(id: "web", title: "Live web navigation & extraction (Safari)", runs: [goal.run], checks: [
-            SkydiveRealCheck(name: "answer-example-domain", passed: said,
+            SlipstreamRealCheck(name: "answer-example-domain", passed: said,
                              detail: said ? "heading reported" : (goal.run.transcript.last ?? "no answer")),
-            SkydiveRealCheck(name: "safari-loaded-example-com", passed: loaded,
+            SlipstreamRealCheck(name: "safari-loaded-example-com", passed: loaded,
                              detail: loaded ? "Safari window titled Example Domain" : "\(titles.count) Safari window(s)")
         ], required: ["answer-example-domain"], notes: "Requires network access to example.com.")
     }
 
     // 5. Local instant command fast path (preview only, no input posted).
-    func fastPath() async throws -> SkydiveRealTaskResult {
+    func fastPath() async throws -> SlipstreamRealTaskResult {
         let prompts = ["scroll down", "open Calculator"]
         var arguments = ["route", "--local-only"]
         for prompt in prompts { arguments += ["--prompt", prompt] }
-        let child = try await skydiveRunChild(executable: agent, arguments: arguments,
+        let child = try await slipstreamRunChild(executable: agent, arguments: arguments,
                                               timeout: min(options.taskTimeout, 30))
         let decisions = child.events.map(\.fields).filter { $0["tier"] != nil }
-        var checks: [SkydiveRealCheck] = []
+        var checks: [SlipstreamRealCheck] = []
         var cloud = 0
         var worst = 0.0
         for (index, prompt) in prompts.enumerated() {
             guard index < decisions.count else {
-                checks.append(SkydiveRealCheck(name: "\(prompt)-decided", passed: false, detail: "no decision emitted"))
+                checks.append(SlipstreamRealCheck(name: "\(prompt)-decided", passed: false, detail: "no decision emitted"))
                 continue
             }
             let d = decisions[index]
@@ -545,11 +545,11 @@ private struct SkydiveRealRunner {
             let remote = tier == "cloud" || (d["resolvedLocally"] as? Bool) != true
             if remote { cloud += 1 }
             worst = max(worst, ms)
-            checks.append(SkydiveRealCheck(name: "\(prompt)-under-20ms", passed: ms < 20,
+            checks.append(SlipstreamRealCheck(name: "\(prompt)-under-20ms", passed: ms < 20,
                                            detail: String(format: "%.3f ms via %@ → %@", ms, tier, d["action"] as? String ?? "?")))
-            checks.append(SkydiveRealCheck(name: "\(prompt)-no-cloud", passed: !remote, detail: "tier \(tier)"))
+            checks.append(SlipstreamRealCheck(name: "\(prompt)-no-cloud", passed: !remote, detail: "tier \(tier)"))
         }
-        let run = SkydiveRealRun(goal: prompts.joined(separator: " | "), command: [agent] + arguments,
+        let run = SlipstreamRealRun(goal: prompts.joined(separator: " | "), command: [agent] + arguments,
             exitStatus: child.exitStatus, timedOut: child.timedOut, wallMs: child.wallMs,
             firstEventMs: child.events.first.map { Double($0.at &- child.startNs) / 1e6 }, endReason: nil,
             steps: decisions.count, executedSteps: 0, clicks: 0,
@@ -565,7 +565,7 @@ private struct SkydiveRealRunner {
     }
 
     // 6. Takeover halt: SIGINT (same path as double-Escape → abort) once the agent acts.
-    func takeover() async throws -> SkydiveRealTaskResult {
+    func takeover() async throws -> SlipstreamRealTaskResult {
         let goal = try await runGoal("open Calculator, clear it, and compute 91 * 13", timeout: min(options.taskTimeout, 60)) {
             $0["step"] != nil || ($0["event"] as? String) == "status"
         }
@@ -576,10 +576,10 @@ private struct SkydiveRealRunner {
         }
         let stoppedCleanly = goal.run.endReason == "takeover" || (goal.child.signalNs != nil && !goal.run.timedOut)
         var result = score(id: "takeover", title: "Takeover halt time", runs: [goal.run], checks: [
-            SkydiveRealCheck(name: "interrupt-sent", passed: goal.child.signalNs != nil,
+            SlipstreamRealCheck(name: "interrupt-sent", passed: goal.child.signalNs != nil,
                              detail: goal.child.signalNs == nil ? "agent finished before first event" : "SIGINT after first event"),
-            SkydiveRealCheck(name: "halted", passed: stoppedCleanly, detail: goal.run.endReason ?? "exit \(goal.run.exitStatus)"),
-            SkydiveRealCheck(name: "halt-under-250ms", passed: (halt ?? .infinity) < 250,
+            SlipstreamRealCheck(name: "halted", passed: stoppedCleanly, detail: goal.run.endReason ?? "exit \(goal.run.exitStatus)"),
+            SlipstreamRealCheck(name: "halt-under-250ms", passed: (halt ?? .infinity) < 250,
                              detail: halt.map { String(format: "%.1f ms", $0) } ?? "n/a")
         ], required: ["interrupt-sent", "halted", "halt-under-250ms"], latencyOverride: halt)
         result.takeoverHaltMs = halt
@@ -588,11 +588,11 @@ private struct SkydiveRealRunner {
         return result
     }
 
-    func score(id: String, title: String, runs: [SkydiveRealRun], checks: [SkydiveRealCheck], required: [String],
-               latencyOverride: Double? = nil, notes: String = "") -> SkydiveRealTaskResult {
+    func score(id: String, title: String, runs: [SlipstreamRealRun], checks: [SlipstreamRealCheck], required: [String],
+               latencyOverride: Double? = nil, notes: String = "") -> SlipstreamRealTaskResult {
         let errors = runs.filter(Self.isError).count
         let passed = checks.filter { required.contains($0.name) }.allSatisfy(\.passed)
-        return SkydiveRealTaskResult(id: id, title: title, passed: passed, latencyMs: latencyOverride ?? runs.map(\.wallMs).reduce(0, +),
+        return SlipstreamRealTaskResult(id: id, title: title, passed: passed, latencyMs: latencyOverride ?? runs.map(\.wallMs).reduce(0, +),
                                      steps: runs.map(\.steps).reduce(0, +), errors: errors,
                                      spuriousClicks: 0, takeoverHaltMs: nil, cloudCalls: nil,
                                      checks: checks, runs: runs, notes: notes)
@@ -601,25 +601,25 @@ private struct SkydiveRealRunner {
 
 // MARK: - Entry point
 
-private func skydiveDefaultAgent() -> String? {
+private func slipstreamDefaultAgent() -> String? {
     let manager = FileManager.default
-    let candidates = ["/Applications/Skydive.app/Contents/MacOS/Skydive",
+    let candidates = ["/Applications/Slipstream.app/Contents/MacOS/Slipstream",
                       manager.currentDirectoryPath + "/.build/release/mach-agent"]
     return candidates.first { manager.isExecutableFile(atPath: $0) }
 }
 
-/// Run the real-world Skydive suite. Writes `benchmarks/skydive-real-suite-<ts>.json`.
-func runSkydiveRealSuite(_ args: ArraySlice<String>) async throws {
-    let options: SkydiveRealSuiteOptions
-    do { options = try SkydiveRealSuiteOptions(args) }
-    catch let error as SkydiveRealSuiteError where error.errorDescription == SkydiveRealSuiteError.helpShown.errorDescription {
+/// Run the real-world Slipstream suite. Writes `benchmarks/slipstream-real-suite-<ts>.json`.
+func runSlipstreamRealSuite(_ args: ArraySlice<String>) async throws {
+    let options: SlipstreamRealSuiteOptions
+    do { options = try SlipstreamRealSuiteOptions(args) }
+    catch let error as SlipstreamRealSuiteError where error.errorDescription == SlipstreamRealSuiteError.helpShown.errorDescription {
         return
     }
-    guard let agent = options.agentPath ?? skydiveDefaultAgent() else {
-        throw SkydiveRealSuiteError("No agent binary found. Install Skydive.app or run `swift build -c release`.")
+    guard let agent = options.agentPath ?? slipstreamDefaultAgent() else {
+        throw SlipstreamRealSuiteError("No agent binary found. Install Slipstream.app or run `swift build -c release`.")
     }
     guard FileManager.default.isExecutableFile(atPath: agent) else {
-        throw SkydiveRealSuiteError("Agent binary is not executable: \(agent)")
+        throw SlipstreamRealSuiteError("Agent binary is not executable: \(agent)")
     }
     let permissions = [
         "accessibility": AXIsProcessTrusted(),
@@ -627,18 +627,18 @@ func runSkydiveRealSuite(_ args: ArraySlice<String>) async throws {
         "postEvents": CGPreflightPostEventAccess()
     ]
     if !permissions.values.allSatisfy({ $0 }) {
-        benchLog("skydive-real", "warning: missing permissions \(permissions.filter { !$0.value }.keys.sorted()); "
+        benchLog("slipstream-real", "warning: missing permissions \(permissions.filter { !$0.value }.keys.sorted()); "
                  + "desktop evidence and live goals may fail.")
     }
 
-    let runner = SkydiveRealRunner(options: options, agent: agent)
+    let runner = SlipstreamRealRunner(options: options, agent: agent)
     let started = MachClock.nowNanos()
     let startedAt = ISO8601DateFormatter().string(from: Date())
-    var results: [SkydiveRealTaskResult] = []
+    var results: [SlipstreamRealTaskResult] = []
     for task in options.tasks {
         try Task.checkCancellation()
-        benchLog("skydive-real", "task \(task)")
-        let result: SkydiveRealTaskResult
+        benchLog("slipstream-real", "task \(task)")
+        let result: SlipstreamRealTaskResult
         switch task {
         case "conversation": result = try await runner.conversation()
         case "calculator": result = try await runner.calculator()
@@ -658,8 +658,8 @@ func runSkydiveRealSuite(_ args: ArraySlice<String>) async throws {
     let errors = results.map(\.errors).reduce(0, +)
     let latencies = results.map(\.latencyMs).filter { $0.isFinite && $0 > 0 }.sorted()
     let halt = results.compactMap(\.takeoverHaltMs).first
-    let report = SkydiveRealSuiteReport(
-        suite: "skydive-real-suite", version: 1, runTag: options.runTag, startedAt: startedAt,
+    let report = SlipstreamRealSuiteReport(
+        suite: "slipstream-real-suite", version: 1, runTag: options.runTag, startedAt: startedAt,
         agent: agent, host: ProcessInfo.processInfo.hostName,
         osVersion: ProcessInfo.processInfo.operatingSystemVersionString, permissions: permissions,
         durationMs: MachClock.elapsedMs(since: started), tasks: results, passed: passed, total: results.count,
@@ -680,19 +680,19 @@ func runSkydiveRealSuite(_ args: ArraySlice<String>) async throws {
                  passed, results.count, report.completionPct, report.errorRatePct,
                  halt.map { String(format: "%.1f ms", $0) } ?? "n/a"))
 
-    if let path = writeBenchJSON(report, outPath: options.outPath, prefix: "skydive-real-suite") {
+    if let path = writeBenchJSON(report, outPath: options.outPath, prefix: "slipstream-real-suite") {
         print("Report: \(path)")
     }
 
     if options.pushDashboard {
         let client = DashboardClient.shared
         for r in results {
-            client.recordBenchmark(suite: "skydive-real", name: r.id, tag: options.runTag, agent: "skydive",
+            client.recordBenchmark(suite: "slipstream-real", name: r.id, tag: options.runTag, agent: "slipstream",
                                    stats: LatencyStats.compute(from: [r.latencyMs].filter(\.isFinite)),
                                    accuracyPct: r.passed ? 100 : 0, config: "maxSteps=\(options.maxSteps)",
                                    notes: "\(r.steps) steps, \(r.errors) errors, \(r.spuriousClicks) clicks")
         }
-        client.log(agent: "skydive", title: "Skydive real suite",
+        client.log(agent: "slipstream", title: "Slipstream real suite",
                    message: String(format: "%d/%d passed, error rate %.1f%%, halt %@", passed, results.count,
                                    report.errorRatePct, halt.map { String(format: "%.1f ms", $0) } ?? "n/a"),
                    kind: passed == results.count ? "success" : "warning")

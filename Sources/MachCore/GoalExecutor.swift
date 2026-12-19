@@ -437,7 +437,7 @@ extension GoalObservation {
     }
 
     func dispatch(_ action: DesktopAction, input: NativeInputController, answer: String? = nil,
-                  overlay: SkydiveOverlayEngine? = nil, session: ConversationSession? = nil,
+                  overlay: SlipstreamOverlayEngine? = nil, session: ConversationSession? = nil,
                   memoryStore: MemoryStore? = nil, holoMode: GroundingMode = .defaultMode,
                   allowReadTools: Bool = true,
                   backgroundOnly: Bool = false,

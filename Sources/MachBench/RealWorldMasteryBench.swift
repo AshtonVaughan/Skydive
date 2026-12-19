@@ -2,7 +2,7 @@
 //
 // Six everyday mastery tasks (website building, presentation design, batch file organisation,
 // multi-page web research, on-screen visual analysis and email preparation) are driven through the
-// real signed agent binary (`.build/release/mach-agent complete-goal …` or the Skydive.app
+// real signed agent binary (`.build/release/mach-agent complete-goal …` or the Slipstream.app
 // executable) as a child process. A seventh task measures UX smoothness in-process: curved cursor
 // glide frame pacing, warm overlay recolor latency, Metal change-detection latency and
 // ScreenCaptureKit isolation of a capture-excluded window.
@@ -10,8 +10,8 @@
 // Every task is graded from objective ground truth — files on disk, sha256 multisets, an HTTP access
 // log, timing samples and ScreenCaptureKit pixels — never from the agent's narration alone.
 //
-// Hygiene: every fixture lives under /tmp/skydive-realworld-bench (plus per-run scratch directories
-// named /tmp/skydive-realworld-bench-<tag>-<pid>). All of them are removed in `defer` and on
+// Hygiene: every fixture lives under /tmp/slipstream-realworld-bench (plus per-run scratch directories
+// named /tmp/slipstream-realworld-bench-<tag>-<pid>). All of them are removed in `defer` and on
 // SIGINT/SIGTERM unless --keep-fixtures is passed, and removal is verified before the report is written.
 
 import AppKit
@@ -99,10 +99,10 @@ struct RealWorldOptions: Sendable {
                                7 ux-smoothness
       --dry-run                create + verify fixtures, run positive and negative self-tests on all seven
                                graders and verify fixture cleanup, without launching the agent
-      --agent <path>           agent binary (default .build/release/mach-agent, then Skydive.app)
+      --agent <path>           agent binary (default .build/release/mach-agent, then Slipstream.app)
       --task-timeout <sec>     per agent run (default 420)
       --max-steps <n>          agent step budget per goal (default 60)
-      --keep-fixtures          keep /tmp/skydive-realworld-bench for inspection (otherwise always removed)
+      --keep-fixtures          keep /tmp/slipstream-realworld-bench for inspection (otherwise always removed)
       --run-tag <measured|hypothesis>  --push-dashboard
       --report <path>          JSON report (default benchmarks/realworld-<ts>.json)
     Live runs drive Safari and the overlay for real. Leave the Mac idle while it runs.
@@ -195,12 +195,12 @@ struct RealWorldReport: Codable, Sendable {
 /// Every directory the suite creates. Removal runs from `defer` and from a SIGINT/SIGTERM handler.
 final class RealWorldFixtureRegistry: Sendable {
     static let shared = RealWorldFixtureRegistry()
-    static let root = "/tmp/skydive-realworld-bench"
+    static let root = "/tmp/slipstream-realworld-bench"
 
     private let paths = Mutex<Set<String>>([root])
     private let signalSources = Mutex<[any DispatchSourceSignal]>([])
 
-    /// A sibling scratch directory `/tmp/skydive-realworld-bench-<tag>-<pid>`, created fresh and tracked.
+    /// A sibling scratch directory `/tmp/slipstream-realworld-bench-<tag>-<pid>`, created fresh and tracked.
     func scratch(_ tag: String) throws -> String {
         let p = "\(Self.root)-\(tag)-\(getpid())"
         try? FileManager.default.removeItem(atPath: p)
@@ -833,7 +833,7 @@ enum RealWorldFixtures {
     // MARK: Web documentation hub (task 4)
 
     static let hubIndex = """
-    <!doctype html><html><head><meta charset="utf-8"><title>Skydive RealWorld Docs — Nimbus Platform</title>
+    <!doctype html><html><head><meta charset="utf-8"><title>Slipstream RealWorld Docs — Nimbus Platform</title>
     <style>body{font:17px -apple-system,sans-serif;max-width:760px;margin:40px auto;color:#222}a{color:#2456d6}</style>
     </head><body><h1>Nimbus Platform Documentation</h1>
     <p>Welcome to the Nimbus developer hub. Legacy v2.9.4 documentation has been archived.</p>
@@ -843,7 +843,7 @@ enum RealWorldFixtures {
     """
 
     static let hubAPI = """
-    <!doctype html><html><head><meta charset="utf-8"><title>Skydive RealWorld Docs — API reference</title>
+    <!doctype html><html><head><meta charset="utf-8"><title>Slipstream RealWorld Docs — API reference</title>
     <style>body{font:17px -apple-system,sans-serif;max-width:760px;margin:40px auto;color:#222}
     td,th{border:1px solid #ccc;padding:6px 10px}table{border-collapse:collapse}</style></head><body>
     <p><a href="index.html">← Docs home</a></p><h1>API reference</h1>
@@ -856,7 +856,7 @@ enum RealWorldFixtures {
     """
 
     static let hubPricing = """
-    <!doctype html><html><head><meta charset="utf-8"><title>Skydive RealWorld Docs — Pricing</title>
+    <!doctype html><html><head><meta charset="utf-8"><title>Slipstream RealWorld Docs — Pricing</title>
     <style>body{font:17px -apple-system,sans-serif;max-width:760px;margin:40px auto;color:#222}
     td,th{border:1px solid #ccc;padding:6px 10px}table{border-collapse:collapse}</style></head><body>
     <p><a href="index.html">← Docs home</a></p><h1>Plans &amp; pricing</h1>
@@ -874,7 +874,7 @@ enum RealWorldFixtures {
     static var monitorHTML: String {
         let codes = RealWorldGrader.screenTitle.unicodeScalars.map { String($0.value ^ 42) }.joined(separator: ",")
         return """
-        <!doctype html><html><head><meta charset="utf-8"><title>Skydive RealWorld Monitor</title>
+        <!doctype html><html><head><meta charset="utf-8"><title>Slipstream RealWorld Monitor</title>
         <style>html,body{margin:0;height:100%;background:#0d1117;overflow:hidden}canvas{display:block;width:100vw;height:100vh}</style>
         </head><body><canvas id="c"></canvas><script>
         (() => {
@@ -1056,7 +1056,7 @@ private struct RealWorldServer: Sendable {
 
 /// Drives a strict 120 Hz timer for one glide and records tick timestamps (only touched on its queue).
 private final class RealWorldFrameClock: @unchecked Sendable {
-    private let queue = DispatchQueue(label: "skydive.realworld.frameclock", qos: .userInteractive)
+    private let queue = DispatchQueue(label: "slipstream.realworld.frameclock", qos: .userInteractive)
     private var timer: (any DispatchSourceTimer)?
     private var ticks: [UInt64] = []
 
@@ -1367,9 +1367,9 @@ private struct RealWorldRunner: Sendable {
     }
 
     var environment: [String: String] {
-        ["SKYDIVE_REALWORLD": "1",
-         "SKYDIVE_MEMORY_DIR": path("agent-memory"),
-         "SKYDIVE_SKILLS_DIR": path("agent-skills")]
+        ["SLIPSTREAM_REALWORLD": "1",
+         "SLIPSTREAM_MEMORY_DIR": path("agent-memory"),
+         "SLIPSTREAM_SKILLS_DIR": path("agent-skills")]
     }
 
     // MARK: Goal execution
@@ -1649,7 +1649,7 @@ private struct RealWorldRunner: Sendable {
         _ = try? await realWorldSpawn("/usr/bin/open", ["-a", "Safari", url], timeout: 20)
         try await Task.sleep(for: .seconds(3))
         let loads = server.fetched("monitor.html")
-        let goal = "Look at the Safari window showing the live Skydive RealWorld Monitor dashboard. Watch it for a few "
+        let goal = "Look at the Safari window showing the live Slipstream RealWorld Monitor dashboard. Watch it for a few "
             + "seconds without clicking, typing, scrolling, reloading or changing anything. Report the exact title shown "
             + "on the chart, the large metric value, and whether the plotted trend line is rising or falling. Write those "
             + "three answers to \(reportPath)."
@@ -1782,7 +1782,7 @@ package enum RealWorldMasteryBench {
     static func defaultAgent() -> String? {
         let fm = FileManager.default
         let candidates = [fm.currentDirectoryPath + "/.build/release/mach-agent",
-                          "/Applications/Skydive.app/Contents/MacOS/Skydive"]
+                          "/Applications/Slipstream.app/Contents/MacOS/Slipstream"]
         return candidates.first { fm.isExecutableFile(atPath: $0) }
     }
 
@@ -1827,7 +1827,7 @@ package enum RealWorldMasteryBench {
                 repeat with w in (every window)
                     try
                         set u to URL of current tab of w
-                        if u contains "skydive-realworld-bench" or name of w contains "Skydive RealWorld" or name of w contains "Nimbus Sync" or name of w contains "Apple M6" then close w
+                        if u contains "slipstream-realworld-bench" or name of w contains "Slipstream RealWorld" or name of w contains "Nimbus Sync" or name of w contains "Apple M6" then close w
                     end try
                 end repeat
             end tell
@@ -1839,7 +1839,7 @@ package enum RealWorldMasteryBench {
                 repeat with d in (every document)
                     try
                         set p to path of d
-                        if p contains "skydive-realworld-bench" then close d saving no
+                        if p contains "slipstream-realworld-bench" then close d saving no
                     end try
                 end repeat
             end tell
@@ -1939,7 +1939,7 @@ package enum RealWorldMasteryBench {
     private static func printScoreboard(_ report: RealWorldReport) {
         let rule = String(repeating: "─", count: 112)
         print("")
-        print("SKYDIVE REAL-WORLD MASTERY + UX SMOOTHNESS" + (report.dryRun ? " — DRY RUN (fixtures + graders only)" : ""))
+        print("SLIPSTREAM REAL-WORLD MASTERY + UX SMOOTHNESS" + (report.dryRun ? " — DRY RUN (fixtures + graders only)" : ""))
         print(rule)
         print(padCol("#", 3) + padCol("Task", 22) + "│ " + padCol("Result", 7) + "│ " + padCol("Steps", 6)
               + "│ " + padCol("Duration", 10) + "│ Objective Proof")
@@ -1962,16 +1962,16 @@ package enum RealWorldMasteryBench {
         let tag = report.dryRun ? "hypothesis" : report.runTag
         let config = report.dryRun ? "dry-run" : "live"
         for t in report.tasks {
-            client.recordBenchmark(suite: "realworld-mastery", name: t.id, tag: tag, agent: "skydive",
+            client.recordBenchmark(suite: "realworld-mastery", name: t.id, tag: tag, agent: "slipstream",
                                    stats: LatencyStats.compute(from: [t.durationMs].filter { $0.isFinite && $0 > 0 }),
                                    accuracyPct: t.passed ? 100 : 0, config: config,
                                    notes: "\(t.steps) steps · \(t.proof)")
         }
-        client.recordBenchmark(suite: "realworld-mastery", name: "overall", tag: tag, agent: "skydive",
+        client.recordBenchmark(suite: "realworld-mastery", name: "overall", tag: tag, agent: "slipstream",
                                stats: LatencyStats.compute(from: report.tasks.map(\.durationMs).filter { $0.isFinite && $0 > 0 }),
                                accuracyPct: report.passRatePct, config: config,
                                notes: "\(report.passed)/\(report.total) tasks passed")
-        client.log(agent: "skydive", title: "Real-world mastery" + (report.dryRun ? " (dry run)" : ""),
+        client.log(agent: "slipstream", title: "Real-world mastery" + (report.dryRun ? " (dry run)" : ""),
                    message: String(format: "%d/%d passed (%.0f%%)", report.passed, report.total, report.passRatePct),
                    kind: report.passed == report.total ? "success" : "warning")
     }

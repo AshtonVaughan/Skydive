@@ -12,7 +12,7 @@ func runHUD(_ arguments: ArraySlice<String>) throws {
     // A Finder launch may already have selected the regular policy.
     let policy: NSApplication.ActivationPolicy = bundled ? .regular : .accessory
     guard app.activationPolicy() == policy || app.setActivationPolicy(policy) else {
-        throw AgentError("Could not start Skydive.")
+        throw AgentError("Could not start Slipstream.")
     }
     let controller = FloatingHUD(options: options, arguments: arguments, destinations: destinations,
                                  bundled: bundled)
@@ -41,9 +41,9 @@ private extension OperatingMode {
 @MainActor
 private final class FloatingHUD: NSObject, NSApplicationDelegate {
     private let options: SemanticOptions
-    private let cursor: SkydiveCursorOverlay
-    private let hud = SkydiveHUD()
-    private let overlay = SkydiveOverlayEngine()
+    private let cursor: SlipstreamCursorOverlay
+    private let hud = SlipstreamHUD()
+    private let overlay = SlipstreamOverlayEngine()
     private let voiceReply = VoiceReplyEngine()
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     private let destinations: DestinationHistory
@@ -53,7 +53,7 @@ private final class FloatingHUD: NSObject, NSApplicationDelegate {
     private let localBrainHelper = LocalBrainHelper()
     private var preferences: AppSettings
     private var observer: AnyCancellable?
-    private var settingsWindow: SkydiveSettingsWindow?
+    private var settingsWindow: SlipstreamSettingsWindow?
     private var demo: Task<Void, Never>?
     private var restoringDemo = false
     private var restoreAfterUnhide = false
@@ -94,7 +94,7 @@ private final class FloatingHUD: NSObject, NSApplicationDelegate {
     private var label = ""
     private let explicitQuietMs: Bool
 
-    private nonisolated static let logQueue = DispatchQueue(label: "com.skydive.log", qos: .utility)
+    private nonisolated static let logQueue = DispatchQueue(label: "com.slipstream.log", qos: .utility)
     private nonisolated(unsafe) static let logFormatter = ISO8601DateFormatter()
     private nonisolated static let maxLogBytes: UInt64 = 2 * 1024 * 1024
 
@@ -102,12 +102,12 @@ private final class FloatingHUD: NSObject, NSApplicationDelegate {
         let now = Date()
         logQueue.async {
             let manager = FileManager.default
-            let dir = URL.homeDirectory.appending(path: "Library/Logs/Skydive")
+            let dir = URL.homeDirectory.appending(path: "Library/Logs/Slipstream")
             try? manager.createDirectory(at: dir, withIntermediateDirectories: true)
-            let url = dir.appending(path: "skydive.log")
+            let url = dir.appending(path: "slipstream.log")
             if let attrs = try? manager.attributesOfItem(atPath: url.path),
                let size = attrs[.size] as? UInt64, size > maxLogBytes {
-                let backup = dir.appending(path: "skydive.log.1")
+                let backup = dir.appending(path: "slipstream.log.1")
                 try? manager.removeItem(at: backup)
                 try? manager.moveItem(at: url, to: backup)
             }
@@ -137,7 +137,7 @@ private final class FloatingHUD: NSObject, NSApplicationDelegate {
         automaticThinking = options.thinkingEscalation
         preferences = current
         voiceReply.isEnabled = current.voiceRepliesEnabled
-        cursor = SkydiveCursorOverlay(cursorSpeed: current.cursorSpeed)
+        cursor = SlipstreamCursorOverlay(cursorSpeed: current.cursorSpeed)
         super.init()
         configureVoiceWarmup()
     }
@@ -168,7 +168,7 @@ private final class FloatingHUD: NSObject, NSApplicationDelegate {
     }
 
     func installMainMenu() {
-        NSApp.mainMenu = SkydiveMenus.main(target: self, settings: #selector(showSettings),
+        NSApp.mainMenu = SlipstreamMenus.main(target: self, settings: #selector(showSettings),
                                            toggle: #selector(toggle), reset: #selector(resetFromMenu),
                                            practice: #selector(showPracticeSandbox), settingsStore: store)
         NSApp.windowsMenu = NSApp.mainMenu?.item(withTitle: "Window")?.submenu
@@ -300,8 +300,8 @@ private final class FloatingHUD: NSObject, NSApplicationDelegate {
         let accessOK = AXIsProcessTrusted()
         Self.log("launch bundled=\(bundled) mode=\(mode.rawValue) provider=\(preferences.provider.rawValue) localOnly=\(localOnly) screen=\(screenOK) ax=\(accessOK) autoThinking=\(automaticThinking)")
         if let message = store.saveError { feedback(message, holdSeconds: 6) }
-        else if bundled && SkydiveMenus.shouldShowOnboardingOnLaunch(settings: store.settings) {
-            SkydiveMenus.showOnboardingIfNeeded(settingsStore: store)
+        else if bundled && SlipstreamMenus.shouldShowOnboardingOnLaunch(settings: store.settings) {
+            SlipstreamMenus.showOnboardingIfNeeded(settingsStore: store)
         } else if bundled && (!screenOK || !accessOK) {
             feedback("Grant Screen Recording & Accessibility in Settings", holdSeconds: 8)
             showSettings()
@@ -440,7 +440,7 @@ private final class FloatingHUD: NSObject, NSApplicationDelegate {
         cancelDemo()
         hud.releaseEditor()
         if settingsWindow == nil {
-            let window = SkydiveSettingsWindow(store: store, helper: helper, memoryStore: memoryStore,
+            let window = SlipstreamSettingsWindow(store: store, helper: helper, memoryStore: memoryStore,
                                                skillEngine: skillEngine, forceLocalOnly: options.localOnly) { [weak self] in
                 try await self?.resetMemory()
             }

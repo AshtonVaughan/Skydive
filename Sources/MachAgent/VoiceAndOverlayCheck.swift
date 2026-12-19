@@ -23,21 +23,21 @@ package enum VoiceAndOverlayCheck {
 
     private static func checkPlacement() throws {
         let screen = CGRect(x: 16, y: 16, width: 1408, height: 868)
-        let gap = SkydiveOverlayEngine.cardSpacing
+        let gap = SlipstreamOverlayEngine.cardSpacing
         let size = CGSize(width: 395, height: 120)
         func separated(_ a: CGRect, _ b: CGRect) -> Bool {
             !a.insetBy(dx: -(gap - 1), dy: -(gap - 1)).intersects(b)
         }
 
         // Nothing in the way: the request is kept exactly.
-        let free = SkydiveOverlayEngine.resolvedCardOrigin(
+        let free = SlipstreamOverlayEngine.resolvedCardOrigin(
             requested: CGPoint(x: 200, y: 400), size: size, existingFrames: [], screenBounds: screen)
         try expect(free == CGPoint(x: 200, y: 400), "An unobstructed card must stay where it was requested.")
 
         // Four cards requested at the same spot fan out without overlap.
         var placed: [CGRect] = []
         for _ in 0..<4 {
-            let origin = SkydiveOverlayEngine.resolvedCardOrigin(
+            let origin = SlipstreamOverlayEngine.resolvedCardOrigin(
                 requested: CGPoint(x: 500, y: 500), size: size, existingFrames: placed, screenBounds: screen)
             let frame = CGRect(origin: origin, size: size)
             try expect(screen.contains(frame), "A nudged card left the visible frame: \(frame).")
@@ -52,14 +52,14 @@ package enum VoiceAndOverlayCheck {
         // A request off the bottom-right corner next to an edge card is
         // clamped inside and still avoids it.
         let corner = CGRect(x: screen.maxX - size.width, y: screen.minY, width: size.width, height: size.height)
-        let edge = SkydiveOverlayEngine.resolvedCardOrigin(
+        let edge = SlipstreamOverlayEngine.resolvedCardOrigin(
             requested: CGPoint(x: 5000, y: -400), size: size, existingFrames: [corner], screenBounds: screen)
         let edgeFrame = CGRect(origin: edge, size: size)
         try expect(screen.contains(edgeFrame) && separated(edgeFrame, corner),
                    "An edge card must clamp on screen and clear its neighbour: \(edgeFrame).")
 
         // Degenerate frames are ignored rather than blocking placement.
-        let ignored = SkydiveOverlayEngine.resolvedCardOrigin(
+        let ignored = SlipstreamOverlayEngine.resolvedCardOrigin(
             requested: CGPoint(x: 100, y: 100), size: size, existingFrames: [.null, .zero, .infinite],
             screenBounds: screen)
         try expect(ignored == CGPoint(x: 100, y: 100), "Null, empty or infinite frames must not block a card.")

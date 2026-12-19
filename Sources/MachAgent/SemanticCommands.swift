@@ -188,15 +188,15 @@ private func writeTelemetry(_ telemetry: some Encodable) {
 @MainActor
 func runSemantic(_ options: SemanticOptions) async throws {
     let liveCursor = options.goal != nil && options.execute && options.cursorSpeed != .instant
-    let overlay = liveCursor ? SkydiveCursorOverlay(cursorSpeed: options.cursorSpeed) : nil
-    let screenOverlay = (options.goal != nil && options.execute) ? SkydiveOverlayEngine() : nil
+    let overlay = liveCursor ? SlipstreamCursorOverlay(cursorSpeed: options.cursorSpeed) : nil
+    let screenOverlay = (options.goal != nil && options.execute) ? SlipstreamOverlayEngine() : nil
     defer {
         overlay?.close()
         screenOverlay?.close()
     }
     let env = ProcessInfo.processInfo.environment
-    let memoryDir = env["SKYDIVE_MEMORY_DIR"].flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0, isDirectory: true) }
-    let skillsDir = env["SKYDIVE_SKILLS_DIR"].flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0, isDirectory: true) }
+    let memoryDir = env["SLIPSTREAM_MEMORY_DIR"].flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0, isDirectory: true) }
+    let skillsDir = env["SLIPSTREAM_SKILLS_DIR"].flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0, isDirectory: true) }
     let memoryStore = memoryDir.map { MemoryStore(directory: $0) } ?? MemoryStore(directory: nil)
     let skillEngine = SkillEngine(learnedDirectory: skillsDir)
     let input = NativeInputController(overlay: overlay)
@@ -223,7 +223,7 @@ func runSemantic(_ options: SemanticOptions) async throws {
                 configuration.session = memoryStore.session
                 configuration.skillEngine = skillEngine
                 configuration.overlay = screenOverlay
-                if env["SKYDIVE_GAUNTLET"] == "1" || env["SKYDIVE_REALWORLD"] == "1" {
+                if env["SLIPSTREAM_GAUNTLET"] == "1" || env["SLIPSTREAM_REALWORLD"] == "1" {
                     configuration.onApproval = { command in
                         let lower = command.lowercased()
                         let forbidden = ["sudo ", "rm -rf /", "rm -rf ~", "diskutil", "shutdown", "reboot", "mkfs", "dd if="]

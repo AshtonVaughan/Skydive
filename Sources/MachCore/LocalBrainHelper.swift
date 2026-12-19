@@ -339,7 +339,7 @@ package final class LocalBrainHelper: ObservableObject {
         currentDirectory: URL = URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true),
         executableURL: URL? = Bundle.main.executableURL,
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
-        projectRootOverride: String? = Bundle.main.object(forInfoDictionaryKey: "SkydiveProjectRoot") as? String
+        projectRootOverride: String? = Bundle.main.object(forInfoDictionaryKey: "SlipstreamProjectRoot") as? String
     ) -> LocalBrainLaunchPaths? {
         let fm = FileManager.default
         let candidateRoots = buildCandidateRoots(
@@ -445,7 +445,7 @@ package final class LocalBrainHelper: ObservableObject {
         }
 
         // Priority 2c: Project root env / Info.plist hint (parity with HoloHelper).
-        if let root = env["SKYDIVE_PROJECT_ROOT"] ?? projectRootOverride, root.hasPrefix("/") {
+        if let root = env["SLIPSTREAM_PROJECT_ROOT"] ?? projectRootOverride, root.hasPrefix("/") {
             appendUnique(URL(fileURLWithPath: root, isDirectory: true))
         }
 

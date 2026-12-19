@@ -31,7 +31,6 @@ final class DestinationHistory: NSObject {
 
     private static func eligible(_ app: NSRunningApplication) -> Bool {
         app.processIdentifier != getpid() && app.activationPolicy == .regular && !app.isTerminated &&
-            app.bundleIdentifier != "com.ashtonvaughan.skydive" &&
             app.bundleIdentifier != "com.ashtonvaughan.slipstream"
     }
 
@@ -112,7 +111,7 @@ private final class PracticeMenuAction: NSObject {
 }
 
 @MainActor
-enum SkydiveMenus {
+enum SlipstreamMenus {
     static func bindPracticeSettingsStore(_ settingsStore: AppSettingsStore) {
         PracticeMenuAction.shared.settingsStore = settingsStore
     }

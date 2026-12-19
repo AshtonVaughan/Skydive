@@ -11,7 +11,7 @@ package final class SkillEngine: Sendable {
 
     package init(learnedDirectory: URL? = nil) {
         let directory = learnedDirectory ?? FileManager.default.homeDirectoryForCurrentUser
-            .appending(path: "Library/Application Support/Skydive/skills/learned", directoryHint: .isDirectory)
+            .appending(path: "Library/Application Support/Slipstream/skills/learned", directoryHint: .isDirectory)
         let store = LearnedStore(directory: directory)
         self.store = store
         entries = Mutex((BuiltInSkills.all + store.load()).map(Entry.init))

@@ -2,7 +2,7 @@ export function createInitialState() {
   const now = new Date().toISOString();
   return {
     meta: {
-      project: "Project Mach — Native Apple Silicon CUA",
+      project: "Slipstream — Native Apple Silicon CUA",
       subtitle: "M6 Mac mini · 24 GB Unified Memory · macOS 27.2.1 · Target: Beat OpenAI Skydive",
       hardware: {
         chip: "Apple M6",
@@ -102,7 +102,7 @@ export function createInitialState() {
           },
           {
             id: "skydive-default",
-            name: "Skydive Default",
+            name: "OpenAI Skydive Default",
             source: "Official / Observed",
             tag: "published",
             meanMs: 276,
@@ -118,7 +118,7 @@ export function createInitialState() {
           },
           {
             id: "skydive-fastest",
-            name: "Skydive Fastest",
+            name: "OpenAI Skydive Fastest",
             source: "Official / Observed",
             tag: "published",
             meanMs: 178,
@@ -201,7 +201,7 @@ export function createInitialState() {
       },
       runs: [],
       suites: {
-        A: { name: "Benchmark A — Skydive 16×16 Grid", status: "not_run", runs: 0, bestMeanMs: null, bestCpm: null },
+        A: { name: "Benchmark A — OpenAI Skydive 16×16 Grid", status: "not_run", runs: 0, bestMeanMs: null, bestCpm: null },
         B: { name: "Benchmark B — Generalised Visual Reaction", status: "not_run", runs: 0, bestMeanMs: null, bestCpm: null },
         C: { name: "Benchmark C — Semantic Grounding", status: "not_run", runs: 0, bestMeanMs: null, accuracyPct: null },
         D: { name: "Benchmark D — Real macOS Workflows", status: "not_run", runs: 0, avgSec: null, successPct: null },
@@ -236,7 +236,7 @@ export function createInitialState() {
     ],
     deliverables: [
       { id: "P0-01", track: "Core Spec", title: "Source-level Freefall vs. Opensky comparison", owner: "unassigned", status: "pending", confidence: null, summary: "" },
-      { id: "P0-02", track: "Core Spec", title: "Skydive documented architecture technical analysis", owner: "unassigned", status: "pending", confidence: null, summary: "" },
+      { id: "P0-02", track: "Core Spec", title: "OpenAI Skydive documented architecture technical analysis", owner: "unassigned", status: "pending", confidence: null, summary: "" },
       { id: "P0-03", track: "Core Spec", title: "Verified comparison of latest available models", owner: "unassigned", status: "pending", confidence: null, summary: "" },
       { id: "P0-04", track: "Core Spec", title: "DeepSeek 1214 interactive computer-use speed analysis", owner: "unassigned", status: "pending", confidence: null, summary: "" },
       { id: "P0-05", track: "Core Spec", title: "Alternative inference providers & Thailand/AU network physics", owner: "unassigned", status: "pending", confidence: null, summary: "" },
@@ -254,13 +254,13 @@ export function createInitialState() {
       { id: "P0-17", track: "Core Spec", title: "Estimated operating costs across usage levels", owner: "unassigned", status: "pending", confidence: null, summary: "" },
       { id: "P0-18", track: "Core Spec", title: "Top technical risks & unresolved research questions", owner: "unassigned", status: "pending", confidence: null, summary: "" },
       { id: "P0-19", track: "Core Spec", title: "Specific reusable open-source components", owner: "unassigned", status: "pending", confidence: null, summary: "" },
-      { id: "P0-20", track: "Core Spec", title: "Final recommendation to beat Skydive, Freefall & Opensky", owner: "unassigned", status: "pending", confidence: null, summary: "" },
-      { id: "RE-01", track: "Reverse-Eng", title: "D1: Skydive technical reconstruction (≥3 hypotheses)", owner: "unassigned", status: "pending", confidence: null, summary: "" },
+      { id: "P0-20", track: "Core Spec", title: "Final recommendation to beat OpenAI Skydive, Freefall & Opensky", owner: "unassigned", status: "pending", confidence: null, summary: "" },
+      { id: "RE-01", track: "Reverse-Eng", title: "D1: OpenAI Skydive technical reconstruction (≥3 hypotheses)", owner: "unassigned", status: "pending", confidence: null, summary: "" },
       { id: "RE-02", track: "Reverse-Eng", title: "D2: Video forensic analysis (benchmark, product, Photoshop)", owner: "unassigned", status: "pending", confidence: null, summary: "" },
       { id: "RE-03", track: "Reverse-Eng", title: "D3: Latency feasibility model (276/178/100/50/25 ms)", owner: "unassigned", status: "pending", confidence: null, summary: "" },
       { id: "RE-04", track: "Reverse-Eng", title: "D4: Continuous vision & visual feature caching report", owner: "unassigned", status: "pending", confidence: null, summary: "" },
       { id: "RE-05", track: "Reverse-Eng", title: "D5: Full-duplex & streaming inference architecture report", owner: "unassigned", status: "pending", confidence: null, summary: "" },
-      { id: "RE-06", track: "Reverse-Eng", title: "D6: DeepSeek 1214 vs. Skydive capability gap analysis", owner: "unassigned", status: "pending", confidence: null, summary: "" },
+      { id: "RE-06", track: "Reverse-Eng", title: "D6: DeepSeek 1214 vs. OpenAI Skydive capability gap analysis", owner: "unassigned", status: "pending", confidence: null, summary: "" },
       { id: "RE-07", track: "Reverse-Eng", title: "D7: Recommended M6 multi-frequency architecture", owner: "unassigned", status: "pending", confidence: null, summary: "" },
       { id: "RE-08", track: "Reverse-Eng", title: "D8: Minimum high-leverage experimental roadmap", owner: "unassigned", status: "pending", confidence: null, summary: "" },
       { id: "RE-09", track: "Reverse-Eng", title: "D9: Independent critical review & assumption stress-test", owner: "unassigned", status: "pending", confidence: null, summary: "" }
@@ -283,7 +283,7 @@ export function createInitialState() {
         ts: now,
         agent: "orchestrator",
         kind: "system",
-        title: "Mission Control Dashboard Initialised",
+        title: "Slipstream Mission Control Dashboard Initialised",
         message: "Live SSE stream active. Hardware verified: Apple M6, 24 GB unified memory, 12 cores, macOS 27.2.1."
       }
     ]

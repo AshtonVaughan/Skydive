@@ -7,7 +7,7 @@ import SwiftUI
 /// Keep one window, and only the currently visible pane. Closing the window
 /// tears down its refresh tasks and discards any unsaved secure field.
 @MainActor
-final class SkydiveSettingsWindow: NSWindowController, NSWindowDelegate, NSToolbarDelegate {
+final class SlipstreamSettingsWindow: NSWindowController, NSWindowDelegate, NSToolbarDelegate {
     private enum Pane: String, CaseIterable {
         case permissions = "Permissions"
         case controls = "Controls"
@@ -66,7 +66,7 @@ final class SkydiveSettingsWindow: NSWindowController, NSWindowDelegate, NSToolb
         window.tabbingMode = .disallowed
         window.sharingType = ScreenCapturePipeline.preferredWindowSharingType
         window.delegate = self
-        let toolbar = NSToolbar(identifier: "Skydive.Settings")
+        let toolbar = NSToolbar(identifier: "Slipstream.Settings")
         toolbar.delegate = self
         toolbar.displayMode = .iconAndLabel
         toolbar.allowsDisplayModeCustomization = false

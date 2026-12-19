@@ -115,8 +115,8 @@ package final class AppSettingsStore: ObservableObject {
         URL.applicationSupportDirectory.appending(path: "Slipstream/settings.json")
     }
 
-    nonisolated package static var legacySkydiveSettingsURL: URL {
-        URL.applicationSupportDirectory.appending(path: "Skydive/settings.json")
+    nonisolated package static var legacySettingsURL: URL {
+        URL.applicationSupportDirectory.appending(path: "ProjectMach/settings.json")
     }
 
     @Published package var settings: AppSettings {
@@ -136,7 +136,7 @@ package final class AppSettingsStore: ObservableObject {
     package init(file url: URL = AppSettingsStore.defaultSettingsURL, legacyFallback: URL? = nil) {
         let file = SettingsFile(url: url)
         self.file = file
-        let fallbackURL = legacyFallback ?? (url == Self.defaultSettingsURL ? Self.legacySkydiveSettingsURL : nil)
+        let fallbackURL = legacyFallback ?? (url == Self.defaultSettingsURL ? Self.legacySettingsURL : nil)
         do {
             if let existing = try file.read() {
                 settings = existing

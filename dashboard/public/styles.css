@@ -911,7 +911,7 @@ html, body {
   font-family: var(--font-mono);
 }
 
-/* Skydive Histogram */
+/* OpenAI Skydive Fastest Histogram (external baseline) */
 .hist-chart {
   display: flex;
   align-items: flex-end;

@@ -131,7 +131,7 @@ package enum SmoothHUDCheck {
         try expect(HUDLiveBadge.latency(milliseconds: -1) == nil && HUDLiveBadge.latency(milliseconds: .nan) == nil,
                    "invalid latency")
 
-        let hud = SkydiveHUD()
+        let hud = SlipstreamHUD()
         defer { hud.close() }
         hud.setLiveBadge("  ⚡  Blender ")
         try expect(hud.liveBadge == "⚡ Blender", "HUD keeps the formatted badge")

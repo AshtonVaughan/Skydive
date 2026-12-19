@@ -1,8 +1,8 @@
-# Project Mach — Critical Review
+# Slipstream — Critical Review
 
 *Internal engineering review of the implementation (`Sources/MachCore`, `Sources/MachAgent`, `services/holo_server.py`) against the measured artifacts in `benchmarks/`. 2026-12-16.*
 
-**Bottom line.** Project Mach has a reflex layer: a pixel-change detector that clicks whatever just appeared, in 2.3 ms of compute. It beats Skydive Fastest's reaction benchmark by about 14×. That is real, verified and reproducible. But it is a different task from what makes Skydive useful. On semantic grounding, the best measured stack hits 75–83 % on 12 synthetic scenes at 350–700 ms. There is no OSWorld-style agent result at all yet. Claims of "beating Skydive" today are only valid for the reaction benchmark.
+**Bottom line.** Slipstream has a reflex layer: a pixel-change detector that clicks whatever just appeared, in 2.3 ms of compute. It beats OpenAI Skydive Fastest's reaction benchmark by about 14×. That is real, verified and reproducible. But it is a different task from what makes OpenAI Skydive useful. On semantic grounding, the best measured stack hits 75–83 % on 12 synthetic scenes at 350–700 ms. There is no OSWorld-style agent result at all yet. Claims of "beating OpenAI Skydive" today are only valid for the reaction benchmark.
 
 ---
 
@@ -15,7 +15,7 @@
 
 **Does not prove:**
 1. **Sub-frame speed.** 4,500 hits/min = 75/s = the panel refresh rate. 12.87 ms ≈ one 13.33 ms frame minus the click lead time. Any agent faster than one frame gets the same score. Below about 13 ms, A/B can no longer tell agents apart. To compare reflex agents, use a 120 Hz panel, or report agent-internal display→click (2.3 ms) as the figure of merit.
-2. **Semantic understanding.** In A and B the target is, by construction, the only thing that changes. The agent never decides *what* to click, only *where* something changed. Skydive's 178 ms includes a general perception model choosing a target. The latency comparison is apples-to-oranges, and every public statement must say so.
+2. **Semantic understanding.** In A and B the target is, by construction, the only thing that changes. The agent never decides *what* to click, only *where* something changed. OpenAI Skydive's 178 ms includes a general perception model choosing a target. The latency comparison is apples-to-oranges, and every public statement must say so.
 3. **Robustness to real desktops.** Real apps change constantly: cursors blink, animations play, notifications arrive, video plays. A change-only detector clicks all of that. A and B have no adversarial motion. `--min-reclick-ms` and `--header-mask-px` tune the agent to the benchmark's layout.
 4. **Long-horizon tasks.** Nothing in A/B exercises planning, memory, recovery or verification.
 
@@ -33,9 +33,9 @@
 | 8 | **TCC needs a bundle** | A bare SwiftPM CLI aborts (SIGABRT) on `SFSpeechRecognizer.requestAuthorization`. MachBench uses a generated ad-hoc-signed `.app`; mach-agent embeds `__TEXT,__info_plist` (present in the binary per `otool`, grant flow untested). TCC grants follow the code signature, so each rebuild can re-prompt. | Speech (Benchmark E) has **zero measurements**; voice is entirely unproven |
 | 9 | **Keychain access from unsigned CLIs** | Keychain reads use `interactionNotAllowed`. MachBench reads `ProjectMach/DEEPSEEK_API_KEY` successfully today; official runs inject the key via env as a fallback. An ad-hoc binary not on the item's ACL gets `errSecInteractionNotAllowed` with no prompt. | Cloud tier can fail silently after rebuilds; needs a stable signing identity |
 
-## 3. Unrealistic assumptions and gaps vs. beating Skydive on OSWorld 2.1
+## 3. Unrealistic assumptions and gaps vs. beating OpenAI Skydive on OSWorld 2.1
 
-1. **No agent loop has been benchmarked end-to-end.** D's built-in driver is a script that knows the control IDs. Its ~1 s/task proves the primitives (AX lookup 1 ms, CGEvent, verification), not task competence. The 120 s Skydive OSWorld comparison has **no counterpart** yet.
+1. **No agent loop has been benchmarked end-to-end.** D's built-in driver is a script that knows the control IDs. Its ~1 s/task proves the primitives (AX lookup 1 ms, CGEvent, verification), not task competence. The 120 s OpenAI Skydive OSWorld comparison has **no counterpart** yet.
 2. **Local-resolution 75 % is on a curated set.** Task 5 has 20 commands, 16 of them designed to be locally resolvable. Real OSWorld instructions are mostly multi-step ("fill this form using…"), which the router correctly sends to cloud. The real-world local rate will be far below 75 %.
 3. **Sample sizes are small.** C has n = 12, giving Wilson 95 % CIs of 55–95 % (DeepSeek) and 47–91 % (Holo). DeepSeek > Holo is **not** statistically established. The Holo scaling table is 6 trials on one image.
 4. **Synthetic scenes are cleaner than real apps.** C uses real AppKit controls but no web content, no overlapping windows, no Retina 2× scale, no non-English text, no scrolling state.
@@ -49,7 +49,7 @@
 |---|---|---|---|---|
 | **P0** | Remove the silent `max_side 720→1280` override in `holo_server.py`; make the client pick the size. Default to **ROI crops**: AX/OCR candidate region or the dirty region, ≤768 px, rather than full frames. | core | Holo 160–175 ms at ≥ 75 % (crop keeps detail where it matters) | `semantic-c --provider holo` at 728 / 1280 / crop |
 | **P0** | Port MachBench's input guard (topmost-window owner at the click point; abort when any foreign layer-3–19 window exists) into `NativeInputController`. | core | Prevents typing into TCC prompts or other apps | `workflow-d` task 3 with a prompt on screen must abort |
-| **P0** | Run a real agent: `workflow-d --driver external` with `mach-agent`, then a 10–20 task OSWorld 2.1 subset with recorded success and seconds/task. | evaluation | First honest comparison with Skydive's 120 s | `/api/osworld` populated by an agent run |
+| **P0** | Run a real agent: `workflow-d --driver external` with `mach-agent`, then a 10–20 task OSWorld 2.1 subset with recorded success and seconds/task. | evaluation | First honest comparison with OpenAI Skydive's 120 s | `/api/osworld` populated by an agent run |
 | **P1** | OCR tier: try `.fast` first, then `.accurate` on the **ROI only** when nothing matches or the region is dark (low luma); whole-word matching only (fixes `Save` matching inside `auto-save`). | core | Dark-mode OCR ~17 % → ~light parity; ~25–40 ms on ROIs | `semantic-c --provider ocr` dark vs light |
 | **P1** | Icon grounding: send cloud and Holo a ~256 px crop around the toolbar; snap the model's point to the nearest AX control box (toolbar buttons are AX-visible in real apps). | core | Icons 33 % → AX-snapped | C icon subset, n ≥ 30 |
 | **P1** | Grow Benchmark C to ≥ 60 trials (n = 12 per kind), add Retina 2× and real-app screenshots; keep a regression test that fails if DeepSeek raw coordinates leave 0–1000. | bench | CIs ±10 pp; catches prompt regressions | `semantic-c --trials 60` |
@@ -85,4 +85,4 @@
 - `ux-guard` passes 4/4 (`benchmarks/ux-guard-v1.json`). M5 and M7/M8 validate a **reference** fence and slot-fill pipeline inside `mach-bench`. The OS-level numbers are real: event-tap delivery 0.31 ms p50, verified modifier release 0.57 ms p50, AX round-trips ≈ 0.13 ms, overlay commit 6.5 ms p95. The agent's own takeover and clarification paths still have to be benchmarked once integrated; until then the dashboard `takeover` / `cancel-pending` stages describe the reference, and their notes say so.
 - **AX return codes are not ground truth.** `AXPress` on a button in a non-key window returned `kAXErrorFailure` (−25200) on 13 of 25 calls *after* the action ran. An agent that retries on that error will double-click; one that trusts it will report false failures. Verify the effect instead.
 - **Capture isolation needs a positive control.** The overlay's sRGB colour arrives colour-converted in captures (255,0,200 → 214,55,191), so a naive "0 overlay pixels" test passes trivially. `ux-guard` calibrates the signature from an unexcluded control capture (39,211 pixels found) before asserting 0 with `SCContentFilter` exclusion.
-- The Skydive-style visual shell (top-centre capsule, six-lobed voice orb, retained Teach cards, `Observe` mode) is **not yet in code**; the README marks it as such.
+- The OpenAI Skydive-style visual shell (top-centre capsule, six-lobed voice orb, retained Teach cards, `Observe` mode) is **not yet in code**; the README marks it as such.

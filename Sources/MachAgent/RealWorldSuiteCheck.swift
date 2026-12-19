@@ -11,7 +11,7 @@ package enum RealWorldSuiteCheck {
 
     private struct Expected: Error {}
 
-    private static let prefix = "skydive-realworld-check-"
+    private static let prefix = "slipstream-realworld-check-"
 
     /// 15 fixtures (14 visible + .DS_Store) with deterministic SplitMix64 payloads.
     private static func fixtures() -> [(name: String, folder: String, data: Data)] {

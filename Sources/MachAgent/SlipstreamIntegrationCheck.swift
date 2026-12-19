@@ -4,22 +4,22 @@ import Foundation
 import MachCore
 import MachShared
 
-/// Offline integration checks for the Skydive conversational planner, takeover
+/// Offline integration checks for the Slipstream conversational planner, takeover
 /// fence, window guard and default settings. Synthetic data only: no events are
 /// posted, no apps are touched, no network or Keychain access, and no user
 /// preferences are read or written.
-func checkSkydiveIntegration() async throws {
-    try checkSkydiveDecoder()
-    try checkSkydiveTakeoverFence()
-    try checkSkydiveWindowGuard()
-    try await checkSkydiveSettingsDefaults()
-    print("Skydive integration checks passed for prose replies, planner normalization, jitter deadzone, "
+func checkSlipstreamIntegration() async throws {
+    try checkSlipstreamDecoder()
+    try checkSlipstreamTakeoverFence()
+    try checkSlipstreamWindowGuard()
+    try await checkSlipstreamSettingsDefaults()
+    print("Slipstream integration checks passed for prose replies, planner normalization, jitter deadzone, "
           + "child-overlay focus and Balanced/Collaborate defaults.")
 }
 
 // MARK: - ActionDecoder
 
-private func skydiveSSE(_ content: String, stop: Bool = false) throws -> String {
+private func slipstreamSSE(_ content: String, stop: Bool = false) throws -> String {
     var choice: [String: Any] = ["delta": ["content": content]]
     if stop { choice["finish_reason"] = "stop" }
     let data = try JSONSerialization.data(withJSONObject: ["choices": [choice]])
@@ -27,39 +27,39 @@ private func skydiveSSE(_ content: String, stop: Bool = false) throws -> String 
 }
 
 /// Feed one complete planning turn and return every released action.
-private func skydivePlanningTurn(_ chunks: [String]) throws -> (actions: [DesktopAction], ended: Bool) {
+private func slipstreamPlanningTurn(_ chunks: [String]) throws -> (actions: [DesktopAction], ended: Bool) {
     var decoder = ActionDecoder(planning: true)
     var actions: [DesktopAction] = []
     for (index, chunk) in chunks.enumerated() {
-        actions += try decoder.receive(try skydiveSSE(chunk, stop: index == chunks.count - 1), elapsedMs: Double(index))
+        actions += try decoder.receive(try slipstreamSSE(chunk, stop: index == chunks.count - 1), elapsedMs: Double(index))
     }
     actions += try decoder.receive("data: [DONE]", elapsedMs: Double(chunks.count))
     return (actions, decoder.ended)
 }
 
-private func checkSkydiveDecoder() throws {
+private func checkSlipstreamDecoder() throws {
     // A greeting has no desktop action. It must become a direct reply, not a crash or a click.
-    let hello = try skydivePlanningTurn(["Hello! How can I help you today?"])
+    let hello = try slipstreamPlanningTurn(["Hello! How can I help you today?"])
     guard hello.ended, hello.actions == [.completed("Hello! How can I help you today?")] else {
         throw AgentError("Conversational prose did not fall back to a direct reply.")
     }
 
     // Multi-line prose is buffered into one reply, even across token boundaries.
-    let answer = try skydivePlanningTurn(["The active app is Safari.\nIts window ", "is titled \"Example Domain\"."])
+    let answer = try slipstreamPlanningTurn(["The active app is Safari.\nIts window ", "is titled \"Example Domain\"."])
     guard answer.ended,
           answer.actions == [.completed("The active app is Safari. Its window is titled \"Example Domain\".")] else {
         throw AgentError("Multi-line prose was split, truncated or dropped.")
     }
 
     // A short preamble before a real command is discarded; the command still runs.
-    let preamble = try skydivePlanningTurn(["Sure, opening it now.\nOPEN Calculator\nDONE"])
+    let preamble = try slipstreamPlanningTurn(["Sure, opening it now.\nOPEN Calculator\nDONE"])
     guard preamble.actions == [.open("Calculator"), .done] else {
         throw AgentError("A prose preamble swallowed the planner's command.")
     }
 
     // Bare PLAN headers are skipped, stray reasoning after a PLAN is ignored,
     // and comma/float/paren coordinates and "500ms" waits are normalized.
-    let normalized = try skydivePlanningTurn([
+    let normalized = try slipstreamPlanningTurn([
         "PLAN\nPLAN:\nPLAN Compute the product\nI will click the keypad next.\n",
         "C 500, 320\n- DC 250.4 749.6\n`RC (10, 990)`\nS 500, 500, -120\n",
         "WAIT 500ms\nK CMD + A\nDRAG 1.2, 2.8, 999.4, 1000"
@@ -73,21 +73,21 @@ private func checkSkydiveDecoder() throws {
     }
 
     // Normalization must not widen the grammar: out-of-range coordinates still fail.
-    guard (try? skydivePlanningTurn(["C 500.0, 1000.6"])) == nil,
-          (try? skydivePlanningTurn(["WAIT soonms"])) == nil else {
+    guard (try? slipstreamPlanningTurn(["C 500.0, 1000.6"])) == nil,
+          (try? slipstreamPlanningTurn(["WAIT soonms"])) == nil else {
         throw AgentError("Normalization accepted an out-of-range or malformed command.")
     }
 
     // The single-action (non-planning) decoder stays strict about prose.
     var strict = ActionDecoder()
-    guard (try? strict.receive(try skydiveSSE("Hello there\n", stop: true), elapsedMs: 1)) == nil else {
+    guard (try? strict.receive(try slipstreamSSE("Hello there\n", stop: true), elapsedMs: 1)) == nil else {
         throw AgentError("Strict decoder accepted prose as an action.")
     }
 }
 
 // MARK: - InputFence
 
-private func skydivePointer(_ type: CGEventType, _ point: CGPoint) throws -> CGEvent {
+private func slipstreamPointer(_ type: CGEventType, _ point: CGPoint) throws -> CGEvent {
     guard let event = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: point, mouseButton: .left) else {
         throw AgentError("Could not create a pointer fixture.")
     }
@@ -95,7 +95,7 @@ private func skydivePointer(_ type: CGEventType, _ point: CGPoint) throws -> CGE
     return event
 }
 
-private func skydiveKey(_ code: Int, down: Bool) throws -> CGEvent {
+private func slipstreamKey(_ code: Int, down: Bool) throws -> CGEvent {
     guard let event = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(code), keyDown: down) else {
         throw AgentError("Could not create a key fixture.")
     }
@@ -103,7 +103,7 @@ private func skydiveKey(_ code: Int, down: Bool) throws -> CGEvent {
     return event
 }
 
-private func checkSkydiveTakeoverFence() throws {
+private func checkSlipstreamTakeoverFence() throws {
     let threshold: CGFloat = 14
     let ms: UInt64 = 1_000_000
     let base: UInt64 = 10_000 * ms
@@ -118,14 +118,14 @@ private func checkSkydiveTakeoverFence() throws {
         (303, 301, 400), (300, 300, 410), (301, 302, 420)
     ]
     for (x, y, t) in jitter {
-        fence.observe(.mouseMoved, try skydivePointer(.mouseMoved, CGPoint(x: x, y: y)), now: base + t * ms)
+        fence.observe(.mouseMoved, try slipstreamPointer(.mouseMoved, CGPoint(x: x, y: y)), now: base + t * ms)
     }
     guard fence.sessionEpoch == epoch, !fence.yielded, !fence.aborted, fence.valid(lease) else {
         throw AgentError("Sub-deadzone mouse jitter revoked the agent's input lease.")
     }
 
     // Deliberate movement of at least 14 px revokes immediately.
-    let move = try skydivePointer(.mouseMoved, CGPoint(x: 316, y: 302))
+    let move = try slipstreamPointer(.mouseMoved, CGPoint(x: 316, y: 302))
     let start = MachClock.nowNanos()
     fence.observe(.mouseMoved, move, now: base + 430 * ms)
     let moveMs = MachClock.elapsedMs(since: start)
@@ -134,8 +134,8 @@ private func checkSkydiveTakeoverFence() throws {
     }
 
     // Any physical click or key revokes in under a millisecond (p95 of 200 fresh fences).
-    let click = try skydivePointer(.leftMouseDown, CGPoint(x: 500, y: 500))
-    let letter = try skydiveKey(kVK_ANSI_A, down: true)
+    let click = try slipstreamPointer(.leftMouseDown, CGPoint(x: 500, y: 500))
+    let letter = try slipstreamKey(kVK_ANSI_A, down: true)
     for (name, type, event) in [("click", CGEventType.leftMouseDown, click), ("key", .keyDown, letter)] {
         var samples: [Double] = []
         for _ in 0..<200 {
@@ -156,7 +156,7 @@ private func checkSkydiveTakeoverFence() throws {
 
     // Double Escape within one second is a hard, irreversible abort.
     let abort = InputFence(mouseMoveThreshold: threshold, post: { _ in })
-    let escDown = try skydiveKey(kVK_Escape, down: true), escUp = try skydiveKey(kVK_Escape, down: false)
+    let escDown = try slipstreamKey(kVK_Escape, down: true), escUp = try slipstreamKey(kVK_Escape, down: false)
     abort.observe(.keyDown, escDown, now: base)
     abort.observe(.keyUp, escUp, now: base + 60 * ms)
     guard abort.yielded, !abort.aborted else { throw AgentError("Single Escape hard-aborted the session.") }
@@ -170,7 +170,7 @@ private func checkSkydiveTakeoverFence() throws {
 
 // MARK: - TopmostWindowGuard
 
-private func checkSkydiveWindowGuard() throws {
+private func checkSlipstreamWindowGuard() throws {
     let app: pid_t = getpid() + 1, other = app + 1
     let parent = CGRect(x: 100, y: 100, width: 1200, height: 800)
     func window(_ owner: String, _ pid: pid_t, _ id: CGWindowID, _ layer: Int, _ frame: CGRect,
@@ -221,9 +221,9 @@ private func checkSkydiveWindowGuard() throws {
 
 // MARK: - Settings defaults
 
-private func checkSkydiveSettingsDefaults() async throws {
+private func checkSlipstreamSettingsDefaults() async throws {
     let manager = FileManager.default
-    let folder = manager.temporaryDirectory.appending(path: "skydive-integration-" + UUID().uuidString,
+    let folder = manager.temporaryDirectory.appending(path: "slipstream-integration-" + UUID().uuidString,
                                                       directoryHint: .isDirectory)
     defer { try? manager.removeItem(at: folder) }
     let file = folder.appending(path: "settings.json")
@@ -235,6 +235,6 @@ private func checkSkydiveSettingsDefaults() async throws {
           abs(CursorSpeed.balanced.glideDuration - 0.180) < 1e-9,
           AppSettings().mode == .collaborate, AppSettings().cursorSpeed == .balanced,
           !manager.fileExists(atPath: file.path) else {
-        throw AgentError("Skydive must default to Collaborate with a Balanced 180 ms glide and write nothing on read.")
+        throw AgentError("Slipstream must default to Collaborate with a Balanced 180 ms glide and write nothing on read.")
     }
 }

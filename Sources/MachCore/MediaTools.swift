@@ -38,8 +38,8 @@ public enum MediaTools {
         let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
         guard let window = content.windows.first(where: { $0.windowID == context.windowID }),
               window.isOnScreen, let owner = window.owningApplication, owner.processID == context.appPID,
-              owner.bundleIdentifier != "com.ashtonvaughan.skydive",
-              !["Skydive", "mach-agent", "Mach Agent"].contains(owner.applicationName)
+              owner.bundleIdentifier != "com.ashtonvaughan.slipstream",
+              !["Slipstream", "mach-agent", "Mach Agent"].contains(owner.applicationName)
         else { throw Failure.windowUnavailable }
 
         // The single-window filter excludes overlapping HUDs and cursor panels
@@ -102,7 +102,7 @@ public enum MediaTools {
         }
 
         package func save() throws -> URL {
-            let directory = URL.cachesDirectory.appending(path: "Skydive/captures", directoryHint: .isDirectory)
+            let directory = URL.cachesDirectory.appending(path: "Slipstream/captures", directoryHint: .isDirectory)
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
                                                     attributes: [.posixPermissions: 0o700])
             let dir = open(directory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
@@ -111,7 +111,7 @@ public enum MediaTools {
             guard fchmod(dir, 0o700) == 0 else { throw CocoaError(.fileWriteNoPermission) }
 
             // Create with owner-only access before writing the first pixel.
-            let name = "Skydive-\(UUID().uuidString).png"
+            let name = "Slipstream-\(UUID().uuidString).png"
             let fd = openat(dir, name, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0o600)
             guard fd >= 0 else { throw CocoaError(.fileWriteNoPermission) }
             let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
@@ -135,7 +135,7 @@ public enum MediaTools {
             ) else { return }
             let captures = items.compactMap { url -> (url: URL, date: Date)? in
                 let name = url.lastPathComponent
-                guard name.hasPrefix("Skydive-"), name.hasSuffix(".png"),
+                guard name.hasPrefix("Slipstream-"), name.hasSuffix(".png"),
                       let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .contentModificationDateKey, .creationDateKey]),
                       values.isRegularFile == true else { return nil }
                 let date = values.contentModificationDate ?? values.creationDate ?? .distantPast

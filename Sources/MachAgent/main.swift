@@ -205,7 +205,7 @@ private func run(_ command: String, _ options: ArraySlice<String>) async throws 
         try await checkNativeActions()
         try checkCoherence()
         try await checkSemantics()
-        try await checkSkydiveIntegration()
+        try await checkSlipstreamIntegration()
         try MemoryStoreCheck.run()
         try SkillEngineCheck.run()
         try ThreadAndMenuCheck.run()

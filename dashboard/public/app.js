@@ -1,5 +1,6 @@
 const stateRef = { data: null, feedFilter: "all", delivFilter: "all" };
 
+// Published OpenAI Skydive Fastest interval distribution (external baseline)
 const SKYDIVE_HIST = [
   { frames: "8f", ms: "133ms", count: 6 },
   { frames: "9f", ms: "150ms", count: 38 },
@@ -150,8 +151,8 @@ function renderAgents(s) {
 }
 
 function renderArena(s) {
-  const skydiveFastest = 178;
-  const maxBarMs = 300; // Clean visual scale for 0..300 ms (276ms Skydive Default sits near full width)
+  const skydiveFastest = 178; // OpenAI Skydive Fastest published baseline (ms)
+  const maxBarMs = 300; // Clean visual scale for 0..300 ms (276 ms OpenAI Skydive Default sits near full width)
 
   const measuredA = s.benchmarks.runs.filter((r) => r.suite === "A" && r.meanMs != null).slice(0, 3);
   const rows = [
@@ -190,7 +191,7 @@ function renderArena(s) {
             <span class="arena-tag ${esc(row.tag)}">${esc(row.tag)}</span>
           </div>
           <div class="arena-track">
-            <div class="arena-ref-line" style="left:${refPct}%" title="Skydive Fastest: 178 ms"></div>
+            <div class="arena-ref-line" style="left:${refPct}%" title="OpenAI Skydive Fastest: 178 ms"></div>
             <div class="arena-fill" style="width:${pct}%;background:${esc(row.color)}">
               ${pct > 18 ? `${row.meanMs} ms` : ""}
             </div>
@@ -210,7 +211,7 @@ function renderArena(s) {
 
   document.getElementById("arena-footer").innerHTML = bestMeasured
     ? `<span>Best Measured Run: <strong class="accent-cyan">${esc(bestMeasured.name)} — ${bestMeasured.meanMs} ms (${fmtNum(bestMeasured.cpm)} cpm)</strong></span>
-       <span>vs. Skydive Fastest (178 ms): <strong class="accent-emerald">${(skydiveFastest / bestMeasured.meanMs).toFixed(2)}× faster</strong></span>`
+       <span>vs. OpenAI Skydive Fastest (178 ms): <strong class="accent-emerald">${(skydiveFastest / bestMeasured.meanMs).toFixed(2)}× faster</strong></span>`
     : `<span>Legacy ChatGPT CUA baseline: <strong>4,656 ms</strong> (12 cpm) — off-scale</span>
        <span>Status: <strong>Phase 0 Research</strong> · No measured runs recorded yet</span>`;
 }
@@ -226,7 +227,7 @@ function renderOSWorld(s) {
     <div class="kpi-box">
       <div class="kpi-label">Avg Task Time</div>
       <div class="kpi-val">${o.currentAvgSec != null ? o.currentAvgSec + "s" : "—"}</div>
-      <div class="kpi-sub">Skydive ~${o.skydiveSec}s · Goal &lt;${o.targetPrimarySec}s</div>
+      <div class="kpi-sub">OpenAI Skydive ~${o.skydiveSec}s · Goal &lt;${o.targetPrimarySec}s</div>
     </div>
     <div class="kpi-box">
       <div class="kpi-label">Local Action Ratio</div>
@@ -384,7 +385,7 @@ function renderBenchmarksTab(s) {
     </tbody>
   `;
 
-  // Skydive histogram
+  // OpenAI Skydive Fastest histogram (external baseline)
   const maxC = Math.max(...SKYDIVE_HIST.map((x) => x.count));
   document.getElementById("skydive-hist").innerHTML = SKYDIVE_HIST.map((b) => {
     const h = Math.max(8, Math.round((b.count / maxC) * 115));

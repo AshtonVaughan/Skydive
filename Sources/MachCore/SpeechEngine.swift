@@ -49,7 +49,7 @@ public enum AdaptiveEndpointPolicy: Sendable {
     private static let twoWordCommands: Set<String> = [
         "scroll up", "scroll down", "scroll left", "scroll right",
         "go back", "go ahead", "hold on", "never mind",
-        "stop skydive", "stop slipstream"
+        "stop slipstream"
     ]
 
     /// Returns the trailing silence duration (in milliseconds) required before
@@ -189,9 +189,9 @@ public final class SpeechEngine: Sendable {
         current.withLock { $0 }?.utteranceTiming.lastFinalStartedUptimeNs
     }
 
-    fileprivate static let phrases = ["stop", "cancel", "abort", "halt", "stop skydive", "cancel that"]
+    fileprivate static let phrases = ["stop", "cancel", "abort", "halt", "stop slipstream", "cancel that"]
     private static let exactInterruptions: Set<String> = [
-        "stop", "cancel", "abort", "halt", "stop skydive", "cancel that"
+        "stop", "cancel", "abort", "halt", "stop slipstream", "cancel that"
     ]
 
     public static func isInterruption(_ text: String) -> Bool {

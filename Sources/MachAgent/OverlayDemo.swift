@@ -30,8 +30,8 @@ func runOverlayDemo(_ arguments: ArraySlice<String>) throws {
 @MainActor
 func playOverlayDemo(duration: Double = 5) async throws {
     guard let area = NSScreen.main?.visibleFrame else { throw AgentError("No display is available.") }
-    let hud = SkydiveHUD()
-    let overlay = SkydiveOverlayEngine(hoverDismissal: false)
+    let hud = SlipstreamHUD()
+    let overlay = SlipstreamOverlayEngine(hoverDismissal: false)
     hud.panels.forEach { $0.ignoresMouseEvents = true }
     let width = min(395, area.width * 0.63)
     let top = CGDisplayBounds(CGMainDisplayID()).height - area.maxY
@@ -61,7 +61,7 @@ func playOverlayDemo(duration: Double = 5) async throws {
     overlay.drawArrow(id: "pointer", from: CGPoint(x: point.x - 14, y: point.y + 32), to: end, owner: "guide")
     try await until(0.48)
     hud.present("Adjusting color", voice: false, busy: true, compact: true)
-    overlay.updateAnnotation(id: "guide", color: SkydiveOverlayEngine.green)
+    overlay.updateAnnotation(id: "guide", color: SlipstreamOverlayEngine.green)
     try await until(0.65)
     hud.present("Listening", voice: true, busy: true, compact: false)
     overlay.askQuestion(id: "question", text: "Saturation is 114.4. What value?", at: question)

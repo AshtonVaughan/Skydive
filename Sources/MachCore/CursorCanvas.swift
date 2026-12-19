@@ -103,7 +103,7 @@ final class CursorCanvas {
         // The tip is the layer's anchor. A rounded inner fork keeps the narrow
         // white stem distinct even on a 1x display. Tilt and press rotate and
         // scale about the tip, so the hotspot never drifts.
-        pointer.name = "Skydive pointer"
+        pointer.name = "Slipstream pointer"
         pointer.bounds = CGRect(x: 0, y: 0, width: 28, height: 34)
         pointer.anchorPoint = CGPoint(x: 2.0/28, y: 32.0/34)
         pointer.opacity = 0

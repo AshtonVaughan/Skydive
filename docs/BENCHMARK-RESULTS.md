@@ -1,4 +1,4 @@
-# Project Mach — Benchmark Results
+# Slipstream — Benchmark Results
 
 *Measured with `mach-bench` and `mach-agent`. Machine: Mac18,5, Apple M6 (12 CPU / 12 GPU cores), 24 GB, macOS 27.2.1, 1920×1080 **@ 75 Hz**. Updated 2026-12-16.*
 
@@ -180,9 +180,9 @@ Thermal state was nominal throughout. **Limitation:** 15 s of capture alone, not
 | System | Reaction / latency | Throughput | Source tag |
 |---|---|---|---|
 | Previous ChatGPT CUA | 4,656 ms mean | 12 cpm | published |
-| Skydive Default | 276 ms mean (p95 376) | 210 cpm | published |
-| **Skydive Fastest** | **178 ms mean** (p95 217) | **322 cpm** | published |
-| Skydive OSWorld | ~120 s / task average | — | published |
+| OpenAI Skydive Default | 276 ms mean (p95 376) | 210 cpm | published |
+| **OpenAI Skydive Fastest** | **178 ms mean** (p95 217) | **322 cpm** | published |
+| OpenAI Skydive OSWorld | ~120 s / task average | — | published |
 | DeepSeek V4.1 Flash 1214 OSWorld | 83.3 % score | — | published *(coincides numerically with our C 83.3 %; the two are unrelated)* |
 | Opensky (Gemini Live) | 1,235 ms end-of-speech → action | — | published |
 | Opensky (Qwen3-VL 2B, M3 Max) | 1,142 ms local pointing | — | published |

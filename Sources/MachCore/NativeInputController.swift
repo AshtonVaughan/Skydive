@@ -347,12 +347,12 @@ public final class NativeInputController: Sendable {
     private let clicks: Mutex<ClickGate>
     private let takeover: TakeoverMonitor
     private let origin: Origin
-    private let overlay: SkydiveCursorOverlay?
+    private let overlay: SlipstreamCursorOverlay?
     private var fence: InputFence { takeover.fence }
 
     public init(minReclickMs: Int = 25, movementThreshold: CGFloat = 6,
                 mouseMoveTakeoverPx: CGFloat = 14,
-                overlay: SkydiveCursorOverlay? = nil) {
+                overlay: SlipstreamCursorOverlay? = nil) {
         self.overlay = overlay
         let fence = InputFence(mouseMoveThreshold: mouseMoveTakeoverPx, post: { $0.post(tap: .cghidEventTap) }) { [weak overlay] in
             if let overlay { Task { @MainActor in overlay.hide() } }

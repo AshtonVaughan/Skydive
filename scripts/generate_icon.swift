@@ -1,5 +1,5 @@
 #!/usr/bin/env swift
-// Generates a high-resolution 1024x1024 macOS app icon (iconset) for Skydive.app
+// Generates a high-resolution 1024x1024 macOS app icon (iconset) for Slipstream.app
 // featuring a translucent glowing six-lobed cyan-blue orb + precision pointer mark.
 import AppKit
 import CoreGraphics
@@ -83,7 +83,7 @@ func renderIcon(size px: Int) -> Data? {
     )!
     cg.drawRadialGradient(auraGrad, startCenter: center, startRadius: 0, endCenter: center, endRadius: s * 0.44, options: [])
 
-    // Six-lobed translucent glowing Skydive orb
+    // Six-lobed translucent glowing Slipstream orb
     let orbRadius = s * 0.275
     let lobeAmp = s * 0.028
     let orbPath = CGMutablePath()
@@ -125,7 +125,7 @@ func renderIcon(size px: Int) -> Data? {
     cg.setLineWidth(max(1.0, s * 0.012))
     cg.strokePath()
 
-    // Precision white Skydive cursor arrow centred slightly right-down
+    // Precision white Slipstream cursor arrow centred slightly right-down
     let ptr = CGMutablePath()
     let ox = center.x - s * 0.065
     let oy = center.y + s * 0.115
