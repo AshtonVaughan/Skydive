@@ -15,7 +15,7 @@
   <img alt="MIT License" src="https://img.shields.io/badge/License-MIT-30D158?style=flat-square" />
 </p>
 
-[Product Screenshots](#product-screenshots) · [Local-Only Setup](#install--run-100-local) · [Providers (Local + Optional BYOK)](#providers-local-first--optional-byok) · [MCP Setup](#connect-claude-code-codex-cursor--gemini-cli-via-mcp) · [Verified Benchmarks](#verified-m6-benchmarks) · [Privacy Model](#architecture--privacy-model)
+[Live Demos](#live-demos) · [Product Screenshots](#product-screenshots) · [Local-Only Setup](#install--run-100-local) · [Providers (Local + Optional BYOK)](#providers-local-first--optional-byok) · [MCP Setup](#connect-claude-code-codex-cursor--gemini-cli-via-mcp) · [Verified Benchmarks](#verified-m6-benchmarks) · [Privacy Model](#architecture--privacy-model)
 
 ---
 
@@ -27,6 +27,23 @@ Slipstream is an open-source native macOS computer-use app and Model Context Pro
 - **Optional Cloud BYOK** — OpenAI, Anthropic, OpenRouter, DeepSeek, or any Custom OpenAI-compatible endpoint are strictly opt-in and only reachable if you explicitly disable Local-Only Mode in Settings (`⌘,`).
 
 > **Platform note:** Built with the Swift 6 toolchain targeting **macOS 15+ on Apple Silicon (`arm64`)**. Metal 4 compute paths require **macOS 26+ on supported Apple Silicon**.
+
+---
+
+## Live Demos
+
+Recorded live on **Apple M6 (24 GB)** at 1920×1080 @ 75 Hz — 100% local, zero edits, zero cloud calls:
+
+<p align="center">
+  <img src="assets/slipstream-overlay-cursor-demo.gif" alt="Slipstream floating capsule, six-lobed voice orb, streaming click-through annotations, instant green recolor, and glowing cyan cursor" width="96%">
+  <br>
+  <em>Floating capsule, six-lobed voice orb, streaming click-through overlays with instant recolor, and glowing cyan pointer with target ring.</em>
+</p>
+
+| Visual Reaction Grid (16×16, Live) | Zero-Key Interactive Practice Sandbox |
+|---|---|
+| <img src="assets/slipstream-reaction-demo.gif" alt="Slipstream hitting 598 targets with 0 misses and 13.1 ms p50 reaction on a 16x16 grid" width="100%"> | <img src="assets/slipstream-practice-demo.gif" alt="Slipstream zero-key practice sandbox highlighting Export PDF, swapping to Save Draft, clicking Save Draft, and stopping" width="100%"> |
+| **598 / 598 hits · 0 misses** · **13.1 ms p50** · **14.2 ms mean** · **1.37 ms** detect-to-click · 0 dropped frames (runs 100% locally via Metal 4). | **0 bytes sent · 0 API key** — `highlight Export PDF` → `actually, the other one` → `click Save Draft` → `stop` (`0.04–0.14 ms` local response). |
 
 ---
 
